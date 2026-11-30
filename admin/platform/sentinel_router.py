@@ -19,12 +19,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
 
 from admin import sentinel
 from admin.db import get_db
@@ -117,6 +120,24 @@ def sentinel_status(platform: str = Query(default=""),
             logger.debug("哨兵预警发送失败", exc_info=True)
     return data
 
+
+@router.get("/tripped")
+def sentinel_tripped(platform: str = Query(default=""),
+                     window: int = Query(default=300, ge=30, le=3600),
+                     _: bool = Depends(require_admin)):
+    """轻量角标：只回 tripped / accounts_affected。
+
+    外壳每 60s 轮询一次「有没有批次封控」。走 /status 太重：它要算 by_code、
+    拉 recent 明细、附带 traffic 快照，还会顺带触发预警通知。这里只跑核心判定，
+    不发预警、不带 traffic —— 预警仍只由 /status 负责，语义不变。
+    """
+    try:
+        data = sentinel.status(str(platform or ""), window)
+    except Exception:  # noqa: BLE001 - 角标失败不影响任何功能
+        logger.debug("哨兵角标判定失败", exc_info=True)
+        return {"tripped": False, "partial": True}
+    return {"tripped": bool(data.get("tripped")),
+            "accounts_affected": int(data.get("accounts_affected") or 0)}
 
 @router.get("/events")
 def sentinel_events(platform: str = Query(default=""),
