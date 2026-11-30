@@ -379,3 +379,6 @@ temp/
 !tests/test_marvis_device_single_source.py
 # Marvis quota cooldown + per-account start pacing (2026-11-29)
 !tests/test_marvis_quota_cooldown.py
+
+# 运行时锁文件（本地生成，勿入库）
+admin/platform/marvis/core/qimei_state.lock
