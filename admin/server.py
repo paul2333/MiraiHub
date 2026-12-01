@@ -29,6 +29,7 @@ from admin.ratelimit import (clear_login_delay, client_ip_from_request,
                              record_failure, reserve_login_delay)
 from admin.security import (
     create_admin_token,
+    decode_admin_token,
     hash_password,
     password_weakness,
     require_admin,
@@ -220,11 +221,17 @@ async def _join_gate_middleware(request: Request, call_next):
 #: 构建产物里**没有** eval / new Function / Worker（构建后逐文件 grep 过），
 #: 所以不需要 `'unsafe-eval'`，也不需要单独的 `worker-src`。
 #:
+#: `script-src` 不带 `'unsafe-inline'`（2026-11-28 审查收紧）：三份入口
+#: HTML（dist 的 index/login/join.html）全部是外链 `<script type=module>`、
+#: 无内联脚本与内联事件处理器，`'self'` 即可满足。CSP 曾是 XSS 事故的
+#: 最后一道闸，inline 放行等于把它拆了 —— 以后如果前端要加内联脚本，
+#: 应该走 nonce/hash，而不是把这个放回来。
+#:
 #: 抽成常量的另一个原因：新版路由在响应上**显式**带上它，这样即使以后有人
 #: 改了中间件的路径分支，新版页面也不会静默丢掉 CSP。
 _ADMIN_CSP = (
     "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline'; "
+    "script-src 'self'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
     "font-src 'self' data:; "
@@ -259,10 +266,12 @@ async def _security_headers(request: Request, call_next):
     # `fetch('//ntfy.sh/xxx')` 外带。`connect-src 'self'` 直接掐死这条通道 ——
     # 不管 XSS 有没有复发，数据都出不去。这是纵深防御里最便宜的一层。
     #
-    # 保留 `'unsafe-inline'` 的原因：index.html 里有 120 个内联 onclick
-    # （历史包袱），一次性改成 addEventListener 风险太大；而 'unsafe-inline'
-    # 只放行内联代码，**不会**放行 chrome-extension:// 这类跨源 src。
-    # 我们自己没有任何 eval / new Function（已逐文件核查），故不需要 'unsafe-eval'。
+    # `script-src` 不带 `'unsafe-inline'`（2026-11-28 审查收紧）：旧控制台
+    # （120 个内联 onclick 的那版 index.html）已下线，现行三份入口 HTML
+    # 全部是外链 `<script type=module>`、无内联脚本与内联事件处理器。
+    # CSP 曾是 XSS 事故的最后一道闸，inline 放行等于把它拆了 ——
+    # 以后前端要加内联脚本应该走 nonce/hash，而不是把这个放回来。
+    # 桌面壳分支的 'unsafe-eval' 是 pywebview 桥接的实测需求（见下），保留。
     _p = request.url.path
     _is_html_doc = (
         (_p.startswith("/admin")
@@ -282,7 +291,7 @@ async def _security_headers(request: Request, call_next):
     # CSP 带上 'unsafe-eval'。现在判据见 `_desktop_shell_request()`。
     _desktop_shell = _desktop_shell_request(request)
     _script_src = ("script-src 'self' 'unsafe-inline' 'unsafe-eval'"
-                   if _desktop_shell else "script-src 'self' 'unsafe-inline'")
+                   if _desktop_shell else "script-src 'self'")
     _admin_csp = ("default-src 'self'; "
                   + _script_src + "; "
                   "style-src 'self' 'unsafe-inline'; "
@@ -1209,10 +1218,29 @@ try:
 except Exception:  # noqa: BLE001 - astudio 目录被裁剪时降级为不挂载
     logger.exception("AStudio 管理接口挂载失败（其它功能不受影响）")
 try:
+    # AStudio 计费端点：客户端 turnBillingApi 直连
+    # （/v1/billing/turns/complete、/v1/billing/usage/query）+ 控制台用量查询
+    # （/api/astudio/usage）。不挂载就没有「消息下面的 N 积分」，用量记录也
+    # 只有 token 没有积分。
+    from admin.platform.astudio.routers import billing as astudio_billing_router
+    app.include_router(astudio_billing_router.router)
+except Exception:  # noqa: BLE001 - astudio 目录被裁剪时降级为不挂载
+    logger.exception("AStudio 计费接口挂载失败（其它功能不受影响）")
+try:
     from admin.platform.codar.routers import accounts as codar_accounts_router
     app.include_router(codar_accounts_router.router)
 except Exception:  # noqa: BLE001 - codar 目录被裁剪时降级为不挂载
     logger.exception("科搭 Codar 管理接口挂载失败（其它功能不受影响）")
+try:
+    from admin.platform.mobileclaw.routers import accounts as mobileclaw_accounts_router
+    app.include_router(mobileclaw_accounts_router.router)
+except Exception:  # noqa: BLE001 - mobileclaw 目录被裁剪时降级为不挂载
+    logger.exception("移动云 MobileClaw 管理接口挂载失败（其它功能不受影响）")
+try:
+    from admin.platform.quwork.routers import accounts as quwork_accounts_router
+    app.include_router(quwork_accounts_router.router)
+except Exception:  # noqa: BLE001 - quwork 目录被裁剪时降级为不挂载
+    logger.exception("QuWork 管理接口挂载失败（其它功能不受影响）")
 if os.getenv("WORKBUDDY_ANDROID") != "1" and not env_guard.IS_PROD:
     # 逆向产物管理（任意目录创建 + 递归读取）：**生产不挂载**。
     # 中间件还有一道 404，双保险 —— 见 env_guard.PROD_BLOCKED_PREFIXES。
@@ -1640,6 +1668,38 @@ def _issue_admin_session(request: Request, *, ip: str, fingerprint: str | None,
     return token, row
 
 
+def _session_cookie_max_age(token: str) -> int:
+    """会话 Cookie 的寿命（秒）。**决定客户端会不会「4 小时死一次」**。
+
+    两条分支：
+
+    * **普通登录**（密码 / 分享链接）：与 JWT 同寿 `JWT_EXPIRE_HOURS`（默认 4
+      小时）。凭证一旦泄露，暴露窗口就是这个数，故意压短。
+    * **本机壳**（桌面 EXE / 安卓 WebView 签的 `local_shell` 令牌）：令牌
+      **不带 `exp`**、服务端不落会话表，所以「过期」只由 Cookie 决定。它此前
+      跟着 4 小时走，表现就是**控制台超过 4 小时死一次**（Cookie 被浏览器/WebView
+      丢掉 → 全部 API 401 → 前端跳 `/admin`）。这里改用
+      `LOCAL_SHELL_COOKIE_DAYS`（默认 30 天）。
+
+    只在 `env_guard.local_runtime()` 成立时才可能走壳分支：生产下本地壳令牌在
+    `verify_admin_token` 就被拒，压根到不了下发 Cookie 这一步。
+    """
+    default = settings.JWT_EXPIRE_HOURS * 3600
+    if not env_guard.local_runtime():
+        return default
+    try:
+        payload = decode_admin_token(token)
+    except Exception:  # noqa: BLE001 - 令牌坏了按普通会话处理，鉴权那层会拒
+        return default
+    if not isinstance(payload, dict) or payload.get("local_shell") is not True:
+        return default
+    try:
+        days = int(getattr(settings, "LOCAL_SHELL_COOKIE_DAYS", 30) or 30)
+    except (TypeError, ValueError):
+        days = 30
+    return max(1, days) * 86400
+
+
 def _attach_auth_cookies(response, request: Request, token: str,
                          device_id: str, new_device: bool,
                          rotate_csrf: bool = False) -> None:
@@ -1649,9 +1709,12 @@ def _attach_auth_cookies(response, request: Request, token: str,
       这种顶层导航要能带上，`Strict` 会让"从收藏夹/文档点过来"变成未登录。
     * 设备 Cookie：只做绑定，不承载权限；180 天，让"同一台浏览器"可识别。
     * CSRF Cookie：**必须**允许 JS 读（双提交模式），`SameSite=Strict`。
+
+    寿命按令牌类型区分（本机壳 30 天 / 普通登录 4 小时），见
+    `_session_cookie_max_age` —— 两者混用就是「客户端 4 小时死一次」的根因。
     """
     https = _is_https(request)
-    max_age = settings.JWT_EXPIRE_HOURS * 3600
+    max_age = _session_cookie_max_age(token)
     response.set_cookie(
         key=session_store.SESSION_COOKIE, value=token, httponly=True,
         samesite="lax", secure=https, path="/", max_age=max_age)

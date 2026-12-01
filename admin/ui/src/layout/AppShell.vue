@@ -1,10 +1,12 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { appearance } from '@/theme/useAppearance'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { NSpin, useDialog } from 'naive-ui'
 import SideNav from './SideNav.vue'
 import TopBar from './TopBar.vue'
 import MobileDrawer from './MobileDrawer.vue'
+import MobileTabBar from './MobileTabBar.vue'
 import CommandPalette from './CommandPalette.vue'
 import {
   closeMobileNav,
@@ -27,6 +29,7 @@ import { consumeNextHash } from '@/api/auth'
 import { logout } from '@/api/session'
 import { initWindowChrome } from '@/platform/nativeWindow'
 import { ensureDesktopSession, isDesktop } from '@/platform/desktop'
+import { startShellSessionRenewal } from '@/platform/sessionRenewal'
 import { pageTitle, useI18n } from '@/i18n'
 import { prefetchGroupIdle } from '@/router/pageLoaders'
 import { silentRefreshing } from '@/composables/useRevisit'
@@ -86,6 +89,8 @@ const sessionsOpenModel = computed({
 })
 
 let offPlatformChange: (() => void) | null = null
+/** 壳内会话续期的停止函数（浏览器里是空函数，见 platform/sessionRenewal）。 */
+let stopSessionRenewal: (() => void) | null = null
 
 /**
  * 版本号 / 是否有更新是顶栏的"锦上添花"，不是首屏内容。
@@ -128,12 +133,31 @@ function guardPlatformOnlyPage(): void {
   if (fallback && '/' + fallback !== route.path) void router.replace('/' + fallback)
 }
 
+/**
+ * 浮岛已经 teleport 到 body（为了 z-index 能压过右侧抽屉 / 弹层），
+ * 于是它不再受外层布局约束：`left:0` 指的是整个视口，有侧栏时会往左
+ * 偏半个侧栏宽、和内容列对不齐。
+ *
+ * 这里把「侧栏实际占位」发布成根元素上的 `--shell-side`，浮岛用它做锚点。
+ * 侧栏收起 / 展开 / 断点切换都会重算，不写死像素。
+ */
+watchEffect(() => {
+  if (typeof document === 'undefined') return
+  const offset = isMobile.value
+    ? '0px'
+    : sideCollapsed.value ? 'var(--side-w-collapsed)' : 'var(--side-w)'
+  document.documentElement.style.setProperty('--shell-side', offset)
+})
+
 onMounted(async () => {
-  initShellViewport()
-  // 桌面壳免登必须先于心跳：没有会话时第一拍就 401 → 重载循环（1.1.6 起的
+  initShellViewport()  // 桌面壳免登必须先于心跳：没有会话时第一拍就 401 → 重载循环（1.1.6 起的
   // 「一直闪 + 未登录」。安卓侧由 WBMobile.initialize 兜住，桌面壳走这里）。
   // 失败不阻塞外壳 —— 心跳会按未登录处理，用户至少能看到页面状态。
   await ensureDesktopSession()
+  // 壳内会话续期（2026-12-01）：服务端已把壳的会话 Cookie 从 4 小时抬到 30 天，
+  // 这一层兜住「Cookie 被系统清理 / 跨过 30 天」——不用重载页面也能续上。
+  // 普通浏览器登录不走这里（`startShellSessionRenewal` 里判 `isNativeShell`）。
+  stopSessionRenewal = startShellSessionRenewal()
   // 心跳第一拍同时是「会话检查」：401 由 http 层统一回 /admin（带 hash 暂存）。
   heartbeat.start()
   scheduleAppInfo()
@@ -159,6 +183,8 @@ onMounted(async () => {
 onBeforeUnmount(() => {
   heartbeat.stop()
   stopShellBadgePolling()
+  stopSessionRenewal?.()
+  stopSessionRenewal = null
   offPlatformChange?.()
   offPlatformChange = null
 })
@@ -240,7 +266,7 @@ function confirmLogout(): void {
     />
 
     <div class="shell-main">
-      <CosmicBackdrop />
+      <CosmicBackdrop v-if="appearance.decorationsEnabled" />
       <TopBar @open-mobile-nav="toggleMobileNav" />
       <main ref="surfaces" class="shell-content" :data-layout-mode="layout.mode.value" :aria-busy="layout.loading.value || undefined" :style="{ minHeight: layout.reservedHeight.value }">
         <!-- KeepAlive :max=6：二次进入不出骨架；页面用 useRevisit 在回来时静默刷新 -->
@@ -264,6 +290,8 @@ function confirmLogout(): void {
       </div>
     </div>
 
+    <MobileTabBar v-if="isMobile" />
+
     <MobileDrawer
       v-model:open="mobileOpen"
       @open-sessions="openSessionsDrawer"
@@ -283,6 +311,14 @@ function confirmLogout(): void {
   min-height: 100vh;
   width: 100%;
   background: var(--bg);
+  /* 状态栏让位（2026-12-01 用户反馈）。
+     原来是让 `.topbar` 用 `position:sticky; top:var(--wb-safe-top)` 自己往下挪 ——
+     sticky 的元素**流程位置不动**，于是它被推下去的同时盖住了内容区顶部，
+     而且顶上那条空白不属于任何人：打开抽屉遮罩时只有内容变暗、那条空白不变，
+     看起来像裂成两块。改成整列从上往下让出一块，背景连续、遮罩覆盖完整。
+     `--wb-safe-top` 由安卓壳注入（已换成 CSS px）；桌面壳没有这个变量，
+     `env()` 兜底为 0，行为不变。 */
+  padding-top: var(--wb-safe-top, env(safe-area-inset-top, 0px));
 }
 
 /* 主列：内容区顶部 240px 叠一层极淡的品牌光晕（只在这里出现，10-visual-refresh §1.1） */
@@ -340,7 +376,7 @@ function confirmLogout(): void {
   .shell-content {
     --content-pad: 16px;
     padding-top: var(--sp-4);
-    padding-bottom: var(--sp-8);
+    padding-bottom: calc(var(--sp-8) + 88px + var(--wb-safe-bottom, env(safe-area-inset-bottom, 0px)));
   }
 }
 </style>
