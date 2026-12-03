@@ -20,7 +20,7 @@
  * meta 显示「N 个账号 · N 个冷却」。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { NDropdown, type DropdownOption } from 'naive-ui'
+import { NDropdown, NInput, NInputNumber, NModal, NSwitch, type DropdownOption } from 'naive-ui'
 import { ChevronDown, Download, MoreHorizontal, Plus } from 'lucide-vue-next'
 import PageHeader from '@/layout/PageHeader.vue'
 import { Btn, ErrorBlock, JobProgress, type JobItem, type SorterPayload } from '@/components'
@@ -29,7 +29,7 @@ import { registerCommand } from '@/layout/commandRegistry'
 import { usePlatformStore } from '@/stores/platform'
 import { fmtCredit, fmtInt } from '@/utils/format'
 import { failureText } from '@/utils/error'
-import { ApiError, isAbortError, download } from '@/api/http'
+import { ApiError, isAbortError, download, http } from '@/api/http'
 import {
   accountFeatures,
   accountTabCounts,
@@ -53,8 +53,9 @@ import {
   type AccountStatusTab,
   type AccountUsageToday,
 } from '@/api/accounts'
-import { addMethodsFor, methodEnabled, type AddMethodKey } from '@/api/account-add'
+import { addMethodsFor, methodOf, type AddMethodKey } from '@/api/account-add'
 import { useI18n } from '@/i18n'
+import { useRoute } from 'vue-router'
 import AccountsToolbar from './accounts/AccountsToolbar.vue'
 import AccountsTable from './accounts/AccountsTable.vue'
 import { useRevisit } from '@/pages/_shared/useRevisit'
@@ -73,6 +74,7 @@ const { t } = useI18n()
 const helpText = computed(() => t('page.accounts.help'))
 const confirm = useConfirm()
 const platformStore = usePlatformStore()
+const route = useRoute()
 
 const table = useTableQuery('accounts', {
   pageSize: 50,
@@ -324,6 +326,8 @@ async function exportFiltered(): Promise<void> {
  * ------------------------------------------------------------------ */
 
 const jobVisible = ref(false)
+/** 完成后自动收起浮层的定时器（null = 没有待执行的收起）。 */
+let autoHideTimer: number | null = null
 const jobDetailOpen = ref(false)
 const pendingExport = ref(false)
 
@@ -334,6 +338,16 @@ const job = useJob(undefined, {
     const data = snapshot as unknown as AccountJobSnapshot
     if (data.status === 'failed') toast.error(jobDoneText(data, t))
     else toast.success(jobDoneText(data, t))
+    // 星驰批量注册这类长任务：跑完留 6 秒（够点「查看详情」）再收起浮层，
+    // 不然会一直挡在右下角。用户点 × 或「隐藏」仍然立即消失。
+    const finishedTitle = String((snapshot as { title?: string } | null)?.title || '')
+    if (finishedTitle.includes('星驰') || finishedTitle.includes('批量注册')) {
+      if (autoHideTimer !== null) window.clearTimeout(autoHideTimer)
+      autoHideTimer = window.setTimeout(() => {
+        jobVisible.value = false
+        autoHideTimer = null
+      }, 6000)
+    }
     if (pendingExport.value) {
       pendingExport.value = false
       const token = exportTokenOf(data)
@@ -437,12 +451,23 @@ const platformName = computed(
 )
 
 const addOptions = computed<DropdownOption[]>(() =>
-  addMethodsFor(platformSpec.value, t).map((method) => ({
+  addMethodsFor(platformSpec.value, t, addMethodContext.value).map((method) => ({
     key: method.key,
     label: method.label,
     disabled: Boolean(method.disabledReason),
   })),
 )
+
+/**
+ * 部署级前置条件（当前只有「本机扫描是否可用」）。
+ *
+ * `APP_ENV=prod` 时后端把 scan-local / import-local / inject 打成 404，
+ * 前端必须跟着禁用并给出原因 —— 否则点下去只有「扫描本机失败：Not Found」。
+ */
+const addMethodContext = computed(() => ({
+  localScanAllowed: platformStore.localScanAllowed,
+  localScanReason: platformStore.localScanReason,
+}))
 
 const addOpen = ref(false)
 const addKind = ref<AddDrawerKind>('manual')
@@ -452,10 +477,99 @@ function openAddDrawer(kind: AddDrawerKind): void {
   addOpen.value = true
 }
 
+/**
+ * 批量注册：平台声明了 batch-register 才有这个入口。
+ *
+ * 后端把任务交给通用的 `jobrunner`，所以进度直接复用页面已有的 JobProgress 条
+ * 与详情抽屉（`/api/accounts/job/{id}`）—— 这里只要 `job.start(job_id)`。
+ * 结束回调已经在 `useJob(... onFinish)` 里统一处理（弹提示 + 重载列表）。
+ */
+async function openBatchRegister(): Promise<void> {
+  batchOpen.value = true
+}
+
+/** 批量注册参数：数量 / 邮箱位数 / 后缀 / 密码 / 建号后自动签到+建 key */
+const batchOpen = ref(false)
+const batchBusy = ref(false)
+const batchForm = ref({
+  count: 1,
+  email_digits: 10,
+  email_suffix: '@qq.com',
+  password: '',
+  provision: true,
+})
+
+async function submitBatchRegister(): Promise<void> {
+  const form = batchForm.value
+  const count = Number(form.count)
+  if (!Number.isFinite(count) || count < 1 || count > 50) {
+    toast.warning(t('page.accounts.batchRegisterBadCount'))
+    return
+  }
+  batchBusy.value = true
+  try {
+    const started = await http<{ job_id?: string }>('POST', '/api/xingchi/batch-register', {
+      body: {
+        count,
+        email_digits: Number(form.email_digits) || 10,
+        email_suffix: form.email_suffix || '@qq.com',
+        password: form.password ? form.password : null,
+        provision: Boolean(form.provision),
+      },
+      timeoutMs: 30000,
+    })
+    const jobId = started?.job_id
+    if (!jobId) {
+      toast.error(t('page.accounts.jobNoId'))
+      return
+    }
+    batchOpen.value = false
+    jobVisible.value = true
+    job.start(jobId)
+    toast.info(t('page.accounts.batchRegisterStarted', { count }))
+  } catch (error) {
+    toast.error(failureText(t('add.method.batchRegister'), error))
+  } finally {
+    batchBusy.value = false
+  }
+}
+
+/** 单号并发上限：改完立刻生效（后端写 settings + 让缓存失效）。 */
+async function editAccountConcurrency(): Promise<void> {
+  try {
+    const current = await http<{ account_inflight?: number }>('GET', '/api/xingchi/concurrency')
+    const raw = window.prompt(
+      t('page.accounts.concurrencyPrompt'),
+      String(current?.account_inflight ?? 1),
+    )
+    if (raw === null) return
+    const value = Number(raw)
+    if (!Number.isFinite(value) || value < 1 || value > 50) {
+      toast.warning(t('page.accounts.concurrencyBadValue'))
+      return
+    }
+    await http('PUT', '/api/xingchi/concurrency', { body: { account_inflight: value } })
+    toast.success(t('page.accounts.concurrencySaved', { value }))
+  } catch (error) {
+    toast.error(failureText(t('page.accounts.concurrencySetting'), error))
+  }
+}
+
 function onAddMode(key: string): void {
   const mode = key as AddMethodKey
-  if (!methodEnabled(platformSpec.value, mode)) {
+  // 批量注册不是「添加方式」抽屉，直接拉起后台任务，不走 spec 的方法表。
+  if (mode === 'batch-register') {
+    void openBatchRegister()
+    return
+  }
+  const method = methodOf(platformSpec.value, mode, addMethodContext.value, t)
+  if (!method) {
     toast.warning(t('page.accounts.addUnsupported', { key }))
+    return
+  }
+  if (method.disabledReason) {
+    // 不是「这个平台不支持」，而是「这个部署关掉了」：把原因原样说出来。
+    toast.warning(method.disabledReason)
     return
   }
   openAddDrawer(mode as AddDrawerKind)
@@ -470,6 +584,7 @@ const moreOptions = computed<DropdownOption[]>(() => {
     { key: 'check-all', label: t('page.accounts.toolbarCheckAll') },
     { key: 'limits', label: t('page.accounts.toolbarLimits') },
     { key: 'dedupe', label: t('page.accounts.dedupe.menu') },
+    { key: 'concurrency', label: t('page.accounts.concurrencySetting') },
   ]
   if (features.value.growth || features.value.catTravel) {
     list.push({ type: 'divider', key: 'divider-wb' })
@@ -489,6 +604,7 @@ function onMore(key: string | number): void {
   else if (name === 'check-all') void checkAll()
   else if (name === 'limits') limitsOpen.value = true
   else if (name === 'dedupe') dedupeOpen.value = true
+  else if (name === 'concurrency') void editAccountConcurrency()
   else if (name === 'growth') void runGrowth()
   else if (name === 'cat') void runCatTravel()
   else if (name === 'job') {
@@ -513,9 +629,38 @@ let lastSelector = platformStore.selector
 let offAddCommand: (() => void) | null = null
 let offImportCommand: (() => void) | null = null
 
+/**
+ * 刷新页面后把还在跑的任务接回来。
+ *
+ * 进度状态只在前端内存里，刷新就没了；但后端的 jobrunner 还在跑。
+ * 查一次「当前 running 的星驰任务」，有就 `job.start()` —— 进度条立刻回来，
+ * 用户不用猜任务是不是还在跑。
+ */
+async function restoreRunningJob(): Promise<void> {
+  if (jobRunning.value) return
+  try {
+    const data = await http<{ jobs?: Array<{ job_id?: string; title?: string }> }>(
+      'GET',
+      '/api/xingchi/jobs/running',
+    )
+    const first = data?.jobs?.[0]
+    if (!first?.job_id) return
+    jobVisible.value = true
+    job.start(first.job_id)
+    toast.info(t('page.accounts.jobRestored', { title: first.title || '' }))
+  } catch {
+    // 恢复失败不影响主流程（可能压根没有任务，或后端没挂这个平台）
+  }
+}
+
 onMounted(() => {
+  void restoreRunningJob()
   lastSelector = platformStore.selector
   void load()
+  // 从平台卡片「更多 → batch-register」跳过来时，直接拉起批量注册
+  if (String(route.query.mode || '') === 'batch-register') {
+    void openBatchRegister()
+  }
   offAddCommand = registerCommand({
     id: 'accounts.add',
     title: t('page.accounts.commandAdd'),
@@ -540,6 +685,10 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (autoHideTimer !== null) {
+    window.clearTimeout(autoHideTimer)
+    autoHideTimer = null
+  }
   offAddCommand?.()
   offAddCommand = null
   offImportCommand?.()
@@ -680,6 +829,8 @@ watch(statusTab, () => {
       :kind="addKind"
       :spec="platformSpec"
       :platform-name="platformName"
+      :local-scan-allowed="platformStore.localScanAllowed"
+      :local-scan-reason="platformStore.localScanReason"
       @added="load()"
       @job="(snapshot: AccountJobSnapshot) => startJob(snapshot)"
     />
@@ -688,8 +839,77 @@ watch(statusTab, () => {
     <JobDetailDrawer v-model:show="jobDetailOpen" :snapshot="jobSnapshot" />
 
     <JobProgress :jobs="jobVisible && jobItem ? [jobItem] : []" @hide="hideJobBar" @view="showJobDetail" />
+
+    <n-modal
+      :show="batchOpen"
+      preset="card"
+      :title="t('add.method.batchRegister')"
+      :bordered="false"
+      :mask-closable="!batchBusy"
+      :closable="!batchBusy"
+      :style="{ width: 'min(460px, calc(100vw - 32px))' }"
+      @update:show="(value: boolean) => { if (!batchBusy) batchOpen = value }"
+    >
+      <div class="acc-batch">
+        <label class="acc-batch__row">
+          <span class="acc-batch__label">数量</span>
+          <n-input-number v-model:value="batchForm.count" :min="1" :max="50" style="width: 120px" />
+        </label>
+        <label class="acc-batch__row">
+          <span class="acc-batch__label">邮箱位数</span>
+          <n-input-number v-model:value="batchForm.email_digits" :min="4" :max="12" style="width: 120px" />
+        </label>
+        <label class="acc-batch__row">
+          <span class="acc-batch__label">邮箱后缀</span>
+          <n-input v-model:value="batchForm.email_suffix" placeholder="@qq.com" style="width: 180px" />
+        </label>
+        <label class="acc-batch__row">
+          <span class="acc-batch__label">密码</span>
+          <n-input v-model:value="batchForm.password" placeholder="留空自动生成" style="width: 180px" />
+        </label>
+        <label class="acc-batch__row">
+          <span class="acc-batch__label">建号后自动签到 + 建 key</span>
+          <n-switch v-model:value="batchForm.provision" />
+        </label>
+        <p class="acc-batch__hint">会拉起本机浏览器过 Cloudflare Turnstile，首次建议先建 1 个。</p>
+      </div>
+      <template #footer>
+        <div class="acc-batch__footer">
+          <Btn variant="default" :disabled="batchBusy" @click="batchOpen = false">取消</Btn>
+          <Btn :disabled="batchBusy" @click="submitBatchRegister">{{ batchBusy ? '提交中…' : '开始注册' }}</Btn>
+        </div>
+      </template>
+    </n-modal>
   </div>
 </template>
+
+<style scoped>
+.acc-batch {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-3);
+}
+.acc-batch__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-3);
+}
+.acc-batch__label {
+  font-size: 13px;
+  color: var(--fg-2);
+}
+.acc-batch__hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--fg-3);
+}
+.acc-batch__footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--sp-2);
+}
+</style>
 
 <style scoped>
 .acc-page {
