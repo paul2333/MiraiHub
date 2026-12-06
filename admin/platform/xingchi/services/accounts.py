@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
@@ -44,15 +45,68 @@ DEFAULT_ROUND_LIMIT = 100
 
 #: 一个账号同时能接几个在途请求。**默认 1 = 每个并发独占一个账号**。
 XINGCHI_ACCOUNT_INFLIGHT = "XINGCHI_ACCOUNT_INFLIGHT"
+
+#: 导入时从记录里认的字段（除幂等键 `email` 与展示字段 `user_id` 外的凭据/状态）。
+_CREDENTIAL_KEYS = ("password", "refresh_token", "access_token", "key", "key_id",
+                    "group", "group_id", "user_id", "balance")
 #: system_settings 里存并发配置的 key（控制台可改，改完立刻生效）
 INFLIGHT_SETTING_KEY = "xingchi:concurrency"
 
 # 并发槽（进程内）。MiraiHub 是单进程单 worker，进程内计数就是全局真相；
 # 重启归零可以接受 —— 槽只活在一次请求的生命周期内。
 _INFLIGHT: dict[int, int] = {}
+#: 读-改-写必须原子：hold/release 会被多个线程（流式收尾、批处理）调用，
+#: 不加锁会丢计数 —— 槽漏放或漏占，单号并发上限就被绕过。
+_INFLIGHT_LOCK = threading.Lock()
 # 会话粘性：sessionKey -> (account_id, monotonic 时间)
 _STICKY: dict[str, tuple[int, float]] = {}
 _STICKY_TTL_S = 1800.0
+
+#: 每个账号一把 RLock。**所有 auth_json 的读改写都必须拿它**：
+#: refresh_token 是一次性的，mark_used / refresh / checkin 交错时
+#: 整列覆盖写会把新 token 覆盖成旧值，账号直接报废。
+_ACCOUNT_LOCKS: dict[int, threading.RLock] = {}
+_ACCOUNT_LOCKS_GUARD = threading.Lock()
+
+
+def account_lock(account_id: int) -> threading.RLock:
+    """返回该账号的进程内写锁（可重入，refresh 与调用方嵌套安全）。"""
+    try:
+        aid = int(account_id or 0)
+    except (TypeError, ValueError):
+        aid = 0
+    with _ACCOUNT_LOCKS_GUARD:
+        lock = _ACCOUNT_LOCKS.get(aid)
+        if lock is None:
+            lock = threading.RLock()
+            _ACCOUNT_LOCKS[aid] = lock
+        return lock
+
+
+def _fresh(db, acc: Account) -> Account:
+    """在写锁内重新读一次行，避免用选号时的 detached 快照覆盖新 token。
+
+    `db.get()` 可能命中 identity map 的旧对象；MySQL 默认 REPEATABLE READ 下，
+    不结束当前事务甚至看不到别的事务刚提交的新 token。所以先 rollback 结束
+    旧快照，再 SELECT + refresh；重读失败时**抛错而不是退回旧对象** ——
+    宁可这次计数/刷新失败，也不能用旧快照整列写回毁号。
+    """
+    if not getattr(acc, "id", None):
+        return acc
+    try:
+        # 调用方在锁内、写之前调用；这里不应有需要保留的未提交业务写入。
+        db.rollback()
+        try:
+            db.expire(acc)
+        except Exception:  # noqa: BLE001 - detached / 测试桩
+            pass
+        fresh = db.get(Account, acc.id)
+        if fresh is None:
+            raise LookupError("account row disappeared")
+        db.refresh(fresh)
+        return fresh
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("账号写锁内重读失败，拒绝用旧快照写回") from exc
 
 #: 并发配置的内存缓存（避免每个请求都读一次 settings）
 _inflight_cache: dict = {"value": None, "at": 0.0}
@@ -179,22 +233,25 @@ def clear_all_overrides(db) -> int:
 
 
 def inflight_of(account_id: int) -> int:
-    return _INFLIGHT.get(account_id, 0)
+    with _INFLIGHT_LOCK:
+        return _INFLIGHT.get(account_id, 0)
 
 
 def hold(account_id: int) -> int:
     """占用一个并发槽，返回占用后的在途数。"""
-    n = _INFLIGHT.get(account_id, 0) + 1
-    _INFLIGHT[account_id] = n
-    return n
+    with _INFLIGHT_LOCK:
+        n = _INFLIGHT.get(account_id, 0) + 1
+        _INFLIGHT[account_id] = n
+        return n
 
 
 def release(account_id: int) -> None:
-    n = _INFLIGHT.get(account_id, 0) - 1
-    if n <= 0:
-        _INFLIGHT.pop(account_id, None)
-    else:
-        _INFLIGHT[account_id] = n
+    with _INFLIGHT_LOCK:
+        n = _INFLIGHT.get(account_id, 0) - 1
+        if n <= 0:
+            _INFLIGHT.pop(account_id, None)
+        else:
+            _INFLIGHT[account_id] = n
 
 
 def sticky_get(key: str) -> int | None:
@@ -328,6 +385,22 @@ def reset_round(db, acc: Account) -> None:
     _save(db, acc, info)
 
 
+def reactivate(db, acc: Account) -> Account:
+    """登录抓取 / 重新登录成功后显式恢复账号（用户动作，不是自动复活）。"""
+    if acc is None or not getattr(acc, "id", None):
+        return acc
+    with account_lock(acc.id):
+        fresh = _fresh(db, acc)
+        fresh.status = "active"
+        fresh.cool_until = None
+        fresh.cool_kind = ""
+        fresh.breaker_until = None
+        fresh.last_err_msg = ""
+        db.add(fresh)
+        db.commit()
+        return fresh
+
+
 def reset_all_rounds(db) -> int:
     n = 0
     for acc in list_accounts(db):
@@ -369,10 +442,14 @@ def upsert(db, record: dict) -> tuple[Account, bool]:
     if created:
         acc = Account(platform=PLATFORM, uid=email, name=email, auth_json="{}")
     info = _load(acc)
-    for k in ("password", "refresh_token", "access_token", "key", "key_id",
-              "group", "group_id", "user_id", "balance"):
+    for k in _CREDENTIAL_KEYS:
         if record.get(k) is not None:
             info[k] = record[k]
+    # `email` 必须进 auth_json：幂等键存在 `accounts.uid` 里，而导出走的是
+    # `auth_json` 原文（admin/routers/accounts.py:_export_items）。不写进来的话
+    # 「导出 → 再导入」拿到的记录没有 email，整批报 `email required`，
+    # 也就是 issue #155 里「导不进去」的那一半。
+    info["email"] = email
     acc.auth_json = json.dumps(info, ensure_ascii=False)
     if record.get("balance") is not None:
         acc.balance_remain = int(record["balance"] or 0)
@@ -383,6 +460,116 @@ def upsert(db, record: dict) -> tuple[Account, bool]:
     db.commit()
     db.refresh(acc)
     return acc, created
+
+
+def import_batch(db, text: str, *, on_progress=None) -> dict:
+    """批量导入：控制台「导入账号」/ 备份文件 / `POST /api/accounts/import-async` 的入口。
+
+    为什么这个函数必须存在：通用导入端 `admin/routers/accounts.py::import_accounts_async`
+    对非 WorkBuddy 平台只做一件事 —— 把原文解析成记录后交给
+    `<平台>.services.accounts.import_batch`。星驰原来**没有**这个名字，
+    于是 `storage=xingchi` 直接被 `_platform_import_module` 判成
+    「不支持的导入平台：xingchi」400，用户看到的就是 issue #155 的
+    「星驰公益站怎么导入账号」—— 界面上有「导入账号」入口，点下去必失败。
+
+    支持三种形态（与其它平台一致）：JSON 数组 / 单个 JSON 对象 / 逐行 JSON（JSONL）。
+    """
+    import json as _json
+
+    body = (text or "").strip()
+    if not body:
+        return {"ok": False, "added": 0, "updated": 0, "failed": 0,
+                "total": 0, "errors": ["没有提供任何凭证"]}
+
+    parsed = None
+    try:
+        parsed = _json.loads(body)
+    except Exception:  # noqa: BLE001 - 不是整段 JSON，按 JSONL 逐行解析
+        parsed = None
+
+    if isinstance(parsed, list):
+        items = [row for row in parsed if isinstance(row, dict)]
+        # 也接受 `{"accounts":[...]}` 这类包装（站点备份导出常见）
+    elif isinstance(parsed, dict):
+        inner = parsed.get("accounts") or parsed.get("items")
+        items = ([row for row in inner if isinstance(row, dict)]
+                 if isinstance(inner, list) else [parsed])
+    else:
+        items = []
+        for line in body.splitlines():
+            line = line.strip().rstrip(",")
+            if not line or line in ("[", "]"):
+                continue
+            try:
+                obj = _json.loads(line)
+            except Exception:  # noqa: BLE001 - 坏行跳过，交给下面报失败
+                items.append({"__parse_error__": line[:80]})
+                continue
+            if isinstance(obj, dict):
+                items.append(obj)
+            else:
+                items.append({"__parse_error__": str(obj)[:80]})
+
+    if not items:
+        return {"ok": False, "added": 0, "updated": 0, "failed": 0,
+                "total": 0,
+                "errors": ["没有解析出任何账号记录（应为 JSONL 或 JSON 数组）"]}
+
+    added = updated = failed = 0
+    errors: list[str] = []
+    total = len(items)
+    for index, item in enumerate(items, 1):
+        if "__parse_error__" in item:
+            failed += 1
+            errors.append("跳过一条：无法解析 %s" % item["__parse_error__"])
+        else:
+            try:
+                # 裸密钥行（只给了 sk-… / 只给了 refresh_token）也要能进池：
+                # 站点控制台里复制到的经常就是一段 key，不是整包备份。
+                record = _record_of(item)
+                _account, created = upsert(db, record)
+                if created:
+                    added += 1
+                else:
+                    updated += 1
+            except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余
+                failed += 1
+                errors.append("跳过一条：%s" % str(exc)[:120])
+        if on_progress is not None:
+            try:
+                on_progress(index, total, "")
+            except Exception:  # noqa: BLE001 - 进度回调失败不能中断导入
+                pass
+    return {"ok": failed == 0, "added": added, "updated": updated,
+            "failed": failed, "total": total, "errors": errors[:20]}
+
+
+def _record_of(item: dict) -> dict:
+    """把一条导入记录归一成 `upsert()` 认识的形状。
+
+    认三种写法，其余原样透传（`upsert` 只挑它认识的键）：
+      * 已经带 `email` 的备份记录 → 直接用；
+      * 带 `key_id`/`key` 但没有 email 的 → 用 key_id 兜一个稳定标识；
+      * 只给了 `key`（`sk-…`）的裸行 → 用 key 自身做标识。
+    """
+    record = dict(item)
+    email = str(record.get("email") or record.get("account") or "").strip()
+    if not email:
+        key = str(record.get("key") or "").strip()
+        key_id = record.get("key_id")
+        if key_id not in (None, ""):
+            email = "xingchi-key-%s" % key_id
+        elif key:
+            email = "xingchi-key-%s" % key
+        else:
+            raise ValueError("缺少 email（也没有 key / key_id 可作标识）")
+    record["email"] = email
+    return record
+
+
+def import_record(db, record: dict) -> tuple[Account, bool]:
+    """导入单条（平台网关 `AccountOps.import_record` 的落点）。"""
+    return upsert(db, _record_of(record))
 
 
 def export_record(acc: Account) -> dict:
@@ -399,4 +586,170 @@ def export_record(acc: Account) -> dict:
         "balance": acc.balance_remain,
         "round_used": int(info.get("round_used") or 0),
         "status": acc.status,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 边封边蹬（自动补号）
+# ---------------------------------------------------------------------------
+#: 配置写在 system_settings，控制台「星驰公益站 → 边封边蹬」读写
+AUTOFILL_SETTING_KEY = "xingchi:autofill"
+
+_AUTOFILL_DEFAULTS: dict = {
+    "enabled": False,          # 默认关：要人工在控制台点开才会自动建号
+    "target": 10,              # 维持多少个**真实可用**的号
+    "max_per_round": 10,       # 单次最多补几个
+    "min_interval_s": 300,     # 两次补号的最小间隔（防止站点清号时无脑刷）
+    "cleanup_inactive": True,  # 边封边蹬同时清理被上游停用的号
+    "cleanup_mode": "disable", # disable=标停用（可逆）/ delete=直接删
+    "last_register_at": 0.0,   # 上次建号时间戳（内部用）
+}
+
+_AUTOFILL_LIMITS = {
+    "target": (1, 200),
+    "max_per_round": (1, 50),
+    "min_interval_s": (0, 86400),
+}
+
+
+def _normalize_autofill(cfg: dict) -> dict:
+    out = dict(_AUTOFILL_DEFAULTS)
+    out.update({k: v for k, v in (cfg or {}).items() if v is not None})
+    out["enabled"] = bool(out.get("enabled"))
+    for key, (low, high) in _AUTOFILL_LIMITS.items():
+        try:
+            value = int(out.get(key))
+        except (TypeError, ValueError):
+            value = _AUTOFILL_DEFAULTS[key]
+        out[key] = max(low, min(high, value))
+    mode = str(out.get("cleanup_mode") or "disable").strip().lower()
+    out["cleanup_mode"] = mode if mode in ("disable", "delete") else "disable"
+    out["cleanup_inactive"] = bool(out.get("cleanup_inactive", True))
+    try:
+        out["last_register_at"] = float(out.get("last_register_at") or 0.0)
+    except (TypeError, ValueError):
+        out["last_register_at"] = 0.0
+    return out
+
+
+def get_autofill_config(db) -> dict:
+    """读「边封边蹬」配置；缺项用默认值补齐，越界值就地纠正。"""
+    return _normalize_autofill(_read_setting(db, AUTOFILL_SETTING_KEY))
+
+
+def set_autofill_config(db, patch: dict) -> dict:
+    """改配置（只覆盖传入字段）。控制台改完立刻生效，不用重启。"""
+    cfg = get_autofill_config(db)
+    for key in _AUTOFILL_DEFAULTS:
+        if key in (patch or {}):
+            cfg[key] = patch[key]
+    cfg = _normalize_autofill(cfg)
+    _write_setting(db, AUTOFILL_SETTING_KEY, cfg)
+    return cfg
+
+
+def touch_autofill_register_at(db) -> None:
+    """记下「本轮尝试过建号」的时间（节流用，成功失败都记）。"""
+    import time as _time
+
+    cfg = get_autofill_config(db)
+    cfg["last_register_at"] = _time.time()
+    _write_setting(db, AUTOFILL_SETTING_KEY, cfg)
+
+
+def probe_usability(db, *, timeout: float = 12.0, workers: int = 3) -> dict:
+    """真实探活：拿每个 active 号的 key 打一次上游 `/v1/models`。
+
+    `usable()` 只看 DB 字段（status / cool_until / round_used / inflight）——
+    账号被上游标成 `USER_INACTIVE` 时它**依然算可用**。补号判断必须用这个函数，
+    否则号全废了池子还显示「满员」，永远不会触发补号。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    from admin.platform.xingchi.core import client as xclient
+
+    accs = [a for a in list_accounts(db) if a.status == "active"]
+
+    def _one(acc):
+        info = _load(acc)
+        key = info.get("key") or ""
+        if not key:
+            return acc.id, "no_key"
+        try:
+            xclient.list_models(key, timeout=timeout)
+            return acc.id, "ok"
+        except Exception as exc:  # noqa: BLE001
+            text = str(exc)
+            return acc.id, "inactive" if "USER_INACTIVE" in text else f"error:{text[:60]}"
+
+    if not accs:
+        return {"total": 0, "usable": 0, "inactive": 0, "details": {},
+                "inactive_ids": [], "no_key_ids": []}
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        results = list(pool.map(_one, accs))
+    details: dict = {}
+    inactive_ids: list[int] = []
+    no_key_ids: list[int] = []
+    for acc_id, tag in results:
+        details[tag] = details.get(tag, 0) + 1
+        if tag == "inactive":
+            inactive_ids.append(acc_id)
+        elif tag == "no_key":
+            no_key_ids.append(acc_id)
+    return {
+        "total": len(accs),
+        "usable": details.get("ok", 0),
+        "inactive": details.get("inactive", 0),
+        "details": details,
+        "inactive_ids": inactive_ids,
+        "no_key_ids": no_key_ids,
+    }
+
+
+def cleanup_inactive_accounts(db, account_ids, *, mode: str = "disable") -> dict:
+    """清理被上游停用（或压根没有 key）的号。
+
+    `mode="disable"`（默认，可逆）：标 `disabled` + `site_status=banned`，
+        `usable()` 立刻不再把它放进候选；
+    `mode="delete"`：直接从库里删掉，号池不会越攒越长。
+
+    只动传进来的 id；按固定顺序持有账号锁，重读后单批提交。
+    """
+    from contextlib import ExitStack
+
+    ids = {int(i) for i in (account_ids or [])}
+    if not ids:
+        return {"mode": mode, "disabled": 0, "deleted": 0, "accounts": []}
+    touched: list[dict] = []
+    with ExitStack() as locks:
+        for account_id in sorted(ids):
+            locks.enter_context(account_lock(account_id))
+        # 探活可能已在同一 Session 中读取旧行；先结束旧快照，再重读全部目标。
+        # 此时尚未产生清理写入，避免逐号 rollback 丢掉同批前面的修改。
+        db.rollback()
+        db.expire_all()
+        with db.no_autoflush:
+            accounts = [acc for acc in list_accounts(db) if acc.id in ids]
+        for acc in accounts:
+            touched.append({"id": acc.id, "email": acc.uid})
+            if mode == "delete":
+                db.delete(acc)
+                continue
+            acc.status = "disabled"
+            try:
+                info = _load(acc)
+                info["site_status"] = "banned"
+                info["ban_reason"] = "上游 USER_INACTIVE（边封边蹬探活）"
+                acc.auth_json = json.dumps(info, ensure_ascii=False)
+            except Exception:  # noqa: BLE001 - 字段坏了也别挡清理
+                pass
+        db.commit()
+        # 仅在持久化成功后使账号粘性资源失效。
+        for item in touched:
+            sticky_drop_account(item["id"])
+    return {
+        "mode": mode,
+        "disabled": 0 if mode == "delete" else len(touched),
+        "deleted": len(touched) if mode == "delete" else 0,
+        "accounts": touched,
     }

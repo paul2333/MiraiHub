@@ -20,17 +20,27 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import http.client
 import json
 import logging
+import os
 import time
+import urllib.error
 
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from admin.db import SessionLocal
 from admin.platform import shared
+from admin.platform.xingchi import compaction
+from admin.platform.xingchi import observe
+from admin.platform.xingchi.response_stream import (
+    MAX_EVENT_BYTES as _SSE_MAX_EVENT_BYTES, RESPONSE_TERMINALS as _RESPONSE_TERMINALS,
+    SSEDecoder as _SSEDecoder, SSEProtocolError as _SSEProtocolError,
+    terminal_status as _terminal_status,
+)
 from admin.platform.xingchi.core import client
 from admin.platform.xingchi.services import accounts as xaccounts
-from admin.platform.xingchi.services import history
 
 logger = logging.getLogger("admin.platform.xingchi.gateway")
 
@@ -50,10 +60,12 @@ PATHS = frozenset({
 _SWITCH_STATUS = frozenset({401, 402, 403, 429})
 
 
-def _err(status: int, code: str, message: str, *, typ: str = "api_error") -> JSONResponse:
+def _err(status: int, code: str, message: str, *, typ: str = "api_error",
+         param: str | None = None) -> JSONResponse:
     return JSONResponse(
         status_code=status,
-        content={"error": {"message": message, "type": typ, "code": code}},
+        content={"error": {"message": message, "type": typ, "code": code,
+                           **({"param": param} if param is not None else {})}},
     )
 
 
@@ -74,9 +86,17 @@ def _extract_usage(obj) -> dict:
     raw = obj.get("usage")
     if not isinstance(raw, dict):
         return {}
+
+    def count(primary, alias):
+        value = raw.get(primary)
+        # 合法整数零不是缺失；其余旧值域/回退行为留给原有契约。
+        if type(value) is int and value == 0:
+            return value
+        return value or raw.get(alias) or 0
+
     return {
-        "prompt_tokens": raw.get("input_tokens") or raw.get("prompt_tokens") or 0,
-        "completion_tokens": raw.get("output_tokens") or raw.get("completion_tokens") or 0,
+        "prompt_tokens": count("input_tokens", "prompt_tokens"),
+        "completion_tokens": count("output_tokens", "completion_tokens"),
         "total_tokens": raw.get("total_tokens")
         or ((raw.get("input_tokens") or 0) + (raw.get("output_tokens") or 0)),
     }
@@ -110,6 +130,9 @@ def _bill(request, acc, model: str, usage: dict, *, started: float | None = None
                 use_case="xingchi-chat", seq=1,
                 ttfb_ms=ttfb, latency_ms=latency,
                 reasoning_effort=shared.reasoning_effort_of_request(request),
+                # 站点自己按 key 结算额度，本地账号余额只是展示；再扣一次会
+                # 和站点侧的真实余额越差越多。Key 侧预算仍然要累计。
+                deduct=False, charge_key=True,
             )
     except Exception:  # noqa: BLE001
         logger.exception("星驰记账失败")
@@ -165,90 +188,306 @@ def _session_key_of(request, body: dict) -> str:
 # ---------------------------------------------------------------------------
 # chat/completions → responses 的请求体转换
 # ---------------------------------------------------------------------------
-def chat_to_responses(body: dict) -> dict:
-    """把 chat/completions 请求改写成 Responses 请求。
+def _chat_response_format_to_text(value):
+    """Translate Chat JSON/text formatting to the Responses `text.format` shape."""
+    if not isinstance(value, dict):
+        raise _ChatConversionError("response_format", "expected a format object")
+    kind = str(value.get("type") or "").strip().lower()
+    if kind == "text":
+        _chat_fields(value, {"type"}, "response_format")
+        return {"type": "text"}
+    if kind == "json_schema":
+        _chat_fields(value, {"type", "json_schema"}, "response_format")
+        source = value.get("json_schema")
+        _chat_fields(source, {"name", "description", "schema", "strict"}, "response_format.json_schema")
+        result = {"type": "json_schema"}
+        for key in ("name", "description", "schema", "strict"):
+            if key in source:
+                result[key] = source[key]
+        return result
+    if kind == "json_object":
+        _chat_fields(value, {"type"}, "response_format")
+        # Responses-compatible permissive object schema for Chat's JSON mode.
+        return {"type": "json_schema", "name": "json_object",
+                "schema": {"type": "object", "additionalProperties": True},
+                "strict": False}
+    raise _ChatConversionError("response_format.type", "format has no verified equivalent")
 
-    只转上游真正需要的字段：`input`（消息数组）、`instructions`（system）、
-    `max_output_tokens`、`tools`（function 形态两边一致，直接搬）。
+
+class _ChatConversionError(ValueError):
+    """A visible capability boundary, never a partially converted request."""
+
+    def __init__(self, param: str, reason: str):
+        self.param = param
+        super().__init__(
+            f"Cannot safely convert {param}: {reason}. "
+            "Request was not forwarded; the original payload was not modified. "
+            "Native /v1/responses input requires provider support for that form.")
+
+
+def _chat_fields(value, allowed, path):
+    if not isinstance(value, dict):
+        raise _ChatConversionError(path, "expected an object")
+    for key in value:
+        if key not in allowed and value[key] is not None:
+            raise _ChatConversionError(path + "." + key, "no equivalent Responses field")
+
+
+def _chat_string(value, path, *, nonempty=False):
+    if not isinstance(value, str) or (nonempty and not value):
+        raise _ChatConversionError(path, "expected a nonempty string" if nonempty else "expected a string")
+    return value
+
+
+def _chat_parts(content, role, path):
+    """Translate native media, retaining blocks, order, and image detail.
+
+    Easy input messages retain assistant image history in its original role.
+    This is a wire representation, not a claim that a provider/model accepts it.
+    Audio/video/opaque extensions have no verified equivalent here: fail closed
+    rather than dropping them or pretending their JSON is visible media.
     """
-    out: dict = {}
-    msgs = body.get("messages") or []
-    systems: list[str] = []
-    items: list[dict] = []
-    for m in msgs:
+    if isinstance(content, str):
+        content = [{"type": "text", "text": content}]
+    if not isinstance(content, list):
+        raise _ChatConversionError(path, "expected text or a content-block array")
+    parts = []
+    for index, part in enumerate(content):
+        at = f"{path}[{index}]"
+        if not isinstance(part, dict):
+            raise _ChatConversionError(at, "expected a content-block object")
+        kind = part.get("type")
+        if kind in ("text", "input_text", "output_text"):
+            _chat_fields(part, {"type", "text", "annotations"}, at)
+            text = _chat_string(part.get("text"), at + ".text")
+            parts.append({**part, "type": "output_text" if role == "assistant" else "input_text", "text": text})
+        elif kind == "image_url":
+            _chat_fields(part, {"type", "image_url"}, at)
+            image = part.get("image_url")
+            if isinstance(image, str):
+                image = {"url": image}
+            _chat_fields(image, {"url", "detail"}, at + ".image_url")
+            image_part = {"type": "input_image", "image_url": _chat_string(
+                image.get("url"), at + ".image_url.url", nonempty=True)}
+            if "detail" in image:
+                image_part["detail"] = image["detail"]
+            parts.append(image_part)
+        elif kind in ("file", "input_file", "input_image"):
+            if kind == "file":
+                _chat_fields(part, {"type", "file"}, at)
+                media, target = part.get("file"), "input_file"
+            else:
+                media, target = part, kind
+            keys = ({"type", "file_id", "file_data", "file_url", "filename"}
+                    if target == "input_file" else {"type", "image_url", "file_id", "detail"})
+            _chat_fields(media, keys, at)
+            sources = ("file_id", "file_data", "file_url") if target == "input_file" else ("image_url", "file_id")
+            if sum(isinstance(media.get(k), str) and bool(media[k]) for k in sources) != 1:
+                raise _ChatConversionError(at, "media requires exactly one nonempty source")
+            parts.append({**media, "type": target})
+        elif kind == "refusal" and role == "assistant":
+            _chat_fields(part, {"type", "refusal"}, at)
+            parts.append({"type": "refusal", "refusal": _chat_string(part.get("refusal"), at + ".refusal")})
+        else:
+            raise _ChatConversionError(at + ".type", "unverified or unsupported content modality; it cannot be discarded or flattened")
+    if role == "assistant" and any(p["type"] in ("input_image", "input_file") for p in parts):
+        if any(p["type"] == "refusal" or "annotations" in p for p in parts):
+            raise _ChatConversionError(path, "mixed assistant input media and output-only fields have no equivalent message shape")
+        parts = [{**p, "type": "input_text"} if p["type"] == "output_text" else p for p in parts]
+    return parts
+
+
+def _chat_tool(value, path, *, choice=False):
+    if not isinstance(value, dict) or value.get("type") not in ("function", "custom"):
+        raise _ChatConversionError(path, "only function/custom tools have an equivalent Chat mapping")
+    kind = value["type"]
+    if kind in value:
+        _chat_fields(value, {"type", kind}, path)
+        definition = value[kind]
+    else:
+        definition = {k: v for k, v in value.items() if k != "type"}
+    keys = {"name"} if choice else ({"name", "description", "parameters", "strict"}
+                                        if kind == "function" else {"name", "description", "format"})
+    _chat_fields(definition, keys, path + "." + kind)
+    _chat_string(definition.get("name"), path + "." + kind + ".name", nonempty=True)
+    return {"type": kind, **definition}
+
+
+def _chat_tool_choice(value, path):
+    if isinstance(value, str) and value in ("none", "auto", "required"):
+        return value
+    if isinstance(value, dict) and value.get("type") == "allowed_tools":
+        nested = value.get("allowed_tools", value)
+        _chat_fields(value, {"type", "allowed_tools"} if "allowed_tools" in value else {"type", "mode", "tools"}, path)
+        _chat_fields(nested, {"type", "mode", "tools"}, path + ".allowed_tools")
+        if nested.get("type") not in (None, "allowed_tools"):
+            raise _ChatConversionError(path + ".allowed_tools.type", "invalid allowed_tools type")
+        if nested.get("mode") not in ("auto", "required") or not isinstance(nested.get("tools"), list):
+            raise _ChatConversionError(path, "invalid allowed_tools selection")
+        return {"type": "allowed_tools", "mode": nested["mode"], "tools": [
+            _chat_tool(t, f"{path}.tools[{i}]", choice=True) for i, t in enumerate(nested["tools"])]}
+    return _chat_tool(value, path, choice=True)
+
+
+def chat_to_responses(body: dict) -> dict:
+    """Lossless supported Chat conversion; never silently drop unknown content.
+
+    Preserve instruction roles in place, native image/file blocks, tool identity
+    and schemas. Unsupported forms fail before account selection/network IO.
+    Successful conversion alone does not establish upstream/model capability.
+    """
+    passthrough = {"model", "temperature", "top_p", "presence_penalty", "frequency_penalty",
+                   "seed", "parallel_tool_calls", "user", "metadata", "reasoning", "text",
+                   "instructions", "include", "truncation", "service_tier", "safety_identifier",
+                   "prompt_cache_key", "prompt_cache_retention"}
+    mapped = {"messages", "store", "stream", "max_tokens", "max_completion_tokens", "max_output_tokens",
+              "tools", "tool_choice", "functions", "function_call", "response_format", "reasoning_effort",
+              "n", "modalities", "logprobs", "top_logprobs", "stream_options", "verbosity"}
+    _chat_fields(body, passthrough | mapped, "body")
+    if body.get("stream") is not None and not isinstance(body["stream"], bool):
+        raise _ChatConversionError("stream", "expected a boolean")
+    for key, default in (("n", 1), ("modalities", ["text"]), ("logprobs", False), ("top_logprobs", 0)):
+        if body.get(key) is not None and body[key] != default:
+            raise _ChatConversionError(key, "requested output feature has no equivalent Chat response conversion")
+    if body.get("stream_options") is not None:
+        _chat_fields(body["stream_options"], {"include_usage"}, "stream_options")
+        if body["stream_options"].get("include_usage") is not None and not isinstance(body["stream_options"]["include_usage"], bool):
+            raise _ChatConversionError("stream_options.include_usage", "expected a boolean")
+    msgs = body.get("messages")
+    if not isinstance(msgs, list) or not msgs:
+        raise _ChatConversionError("messages", "expected a nonempty message array")
+    # Detach retained nested schema/media/metadata from the caller as well.
+    body = copy.deepcopy(body)
+    msgs = body["messages"]
+    out = {key: body[key] for key in passthrough if key in body and body[key] is not None}
+    items, calls, completed, legacy = [], {}, set(), {}
+    explicit_ids = {tc.get("id") for m in msgs if isinstance(m, dict) and isinstance(m.get("tool_calls"), list)
+                    for tc in m["tool_calls"] if isinstance(tc, dict) and isinstance(tc.get("id"), str)}
+    for index, m in enumerate(msgs):
+        at = f"messages[{index}]"
+        if not isinstance(m, dict):
+            raise _ChatConversionError(at, "expected a message object")
         role = m.get("role")
-        content = m.get("content")
-        if role in ("system", "developer"):
-            if isinstance(content, str):
-                systems.append(content)
-            elif isinstance(content, list):
-                systems.append("".join(p.get("text", "") for p in content if isinstance(p, dict)))
-            continue
+        if role not in ("system", "developer", "user", "assistant", "tool", "function"):
+            raise _ChatConversionError(at + ".role", "unknown role cannot be reassigned")
+        allowed = {"role", "content", "id"}
         if role == "assistant":
-            text = content if isinstance(content, str) else "".join(
-                p.get("text", "") for p in (content or []) if isinstance(p, dict)
-            )
-            if text:
-                items.append({"type": "message", "role": "assistant",
-                              "content": [{"type": "output_text", "text": text}]})
-            for tc in (m.get("tool_calls") or []):
-                fn = tc.get("function") or {}
-                items.append({
-                    "type": "function_call",
-                    "call_id": tc.get("id") or fn.get("name") or "",
-                    "name": fn.get("name") or "",
-                    "arguments": fn.get("arguments") or "{}",
-                })
+            allowed |= {"tool_calls", "function_call", "refusal"}
+        elif role == "tool":
+            allowed |= {"tool_call_id", "name"}
+        elif role == "function":
+            allowed |= {"name"}
+        _chat_fields(m, allowed, at)
+        content = m.get("content")
+        if role in ("tool", "function"):
+            cid = m.get("tool_call_id")
+            if role == "function":
+                name = _chat_string(m.get("name"), at + ".name", nonempty=True)
+                pending = [c for c in legacy.get(name, []) if c not in completed]
+                if len(pending) != 1:
+                    raise _ChatConversionError(at, "legacy function result has no unique preceding call")
+                cid = pending[0]
+            _chat_string(cid, at + ".tool_call_id", nonempty=True)
+            if cid not in calls or cid in completed:
+                raise _ChatConversionError(at + ".tool_call_id", "result requires one matching preceding, unanswered call")
+            kind, name = calls[cid]
+            if m.get("name") is not None and m["name"] != name:
+                raise _ChatConversionError(at + ".name", "tool result name conflicts with the referenced call")
+            item = {"type": kind + "_call_output" if kind == "function" else "custom_tool_call_output",
+                    "call_id": cid, "output": content if isinstance(content, str) else _chat_parts(content, "tool", at + ".content")}
+            completed.add(cid)
+            if "id" in m:
+                item["id"] = m["id"]
+            items.append(item)
             continue
-        if role == "tool":
-            items.append({
-                "type": "function_call_output",
-                "call_id": m.get("tool_call_id") or "",
-                "output": content if isinstance(content, str) else json.dumps(content, ensure_ascii=False),
-            })
-            continue
-        # user（可能带图）
-        if isinstance(content, str):
-            items.append({"type": "message", "role": "user",
-                          "content": [{"type": "input_text", "text": content}]})
-        elif isinstance(content, list):
-            parts = []
-            for p in content:
-                if not isinstance(p, dict):
-                    continue
-                if p.get("type") == "text":
-                    parts.append({"type": "input_text", "text": p.get("text", "")})
-                elif p.get("type") == "image_url":
-                    url = (p.get("image_url") or {}).get("url") if isinstance(p.get("image_url"), dict) else None
-                    if url:
-                        parts.append({"type": "input_image", "image_url": url})
-            if parts:
-                items.append({"type": "message", "role": "user", "content": parts})
-    out["input"] = items
-    if systems:
-        out["instructions"] = "\n\n".join(s for s in systems if s)
-    if body.get("model"):
-        out["model"] = body["model"]
-    if body.get("max_tokens") or body.get("max_completion_tokens"):
-        out["max_output_tokens"] = body.get("max_tokens") or body.get("max_completion_tokens")
-    if body.get("tools"):
-        tools = []
-        for t in body["tools"]:
-            fn = t.get("function") if isinstance(t, dict) else None
-            if fn:
-                tools.append({
-                    "type": "function",
-                    "name": fn.get("name"),
-                    "description": fn.get("description") or "",
-                    "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
-                })
-        if tools:
-            out["tools"] = tools
-    if body.get("tool_choice") is not None:
-        out["tool_choice"] = body["tool_choice"]
-    if body.get("temperature") is not None:
-        out["temperature"] = body["temperature"]
-    out["stream"] = bool(body.get("stream"))
+        parts = _chat_parts(content, role, at + ".content") if content is not None else []
+        if m.get("refusal") is not None:
+            parts += _chat_parts([{"type": "refusal", "refusal": m["refusal"]}], role, at + ".refusal")
+            # Revalidate the complete assistant message, including output-only refusal.
+            if any(p["type"] in ("input_image", "input_file") for p in parts):
+                raise _ChatConversionError(at, "assistant media and refusal cannot share an equivalent message shape")
+        tool_calls = m.get("tool_calls")
+        if tool_calls is not None and not isinstance(tool_calls, list):
+            raise _ChatConversionError(at + ".tool_calls", "expected an array")
+        if parts or content is not None or "id" in m:
+            items.append({"type": "message", "role": role, "content": parts,
+                          **({"id": m["id"]} if "id" in m else {})})
+        elif role != "assistant" or not (tool_calls or m.get("function_call")):
+            raise _ChatConversionError(at + ".content", "missing message content")
+        if m.get("function_call") is not None:
+            if tool_calls:
+                raise _ChatConversionError(at, "legacy and modern tool calls cannot be combined in one message")
+            _chat_fields(m["function_call"], {"name", "arguments"}, at + ".function_call")
+            legacy_name = _chat_string(m["function_call"].get("name"), at + ".function_call.name", nonempty=True)
+            cid = f"chat_function_call_{index}"
+            while cid in explicit_ids:
+                cid += "_"
+            tool_calls = [{"id": cid, "type": "function", "function": m["function_call"]}]
+            legacy.setdefault(legacy_name, []).append(cid)
+        for slot, tc in enumerate(tool_calls or []):
+            where = f"{at}.tool_calls[{slot}]"
+            _chat_fields(tc, {"id", "type", "function", "custom"}, where)
+            kind = tc.get("type", "function" if "function" in tc else None)
+            if kind not in ("function", "custom"):
+                raise _ChatConversionError(where + ".type", "tool-call type has no equivalent mapping")
+            if ("custom" if kind == "function" else "function") in tc:
+                raise _ChatConversionError(where, "conflicting tool-call payloads")
+            call = tc.get(kind)
+            value_key = "arguments" if kind == "function" else "input"
+            _chat_fields(call, {"name", value_key}, where + "." + kind)
+            cid = _chat_string(tc.get("id"), where + ".id", nonempty=True)
+            if cid in calls:
+                raise _ChatConversionError(where + ".id", "duplicate call identity")
+            name = _chat_string(call.get("name"), where + "." + kind + ".name", nonempty=True)
+            value = _chat_string(call.get(value_key), where + "." + kind + "." + value_key)
+            calls[cid] = (kind, name)
+            items.append({"type": "function_call" if kind == "function" else "custom_tool_call",
+                          "call_id": cid, "name": name, value_key: value})
+    out.update(input=items, store=False, stream=bool(body.get("stream")))
+    limits = [body[k] for k in ("max_completion_tokens", "max_tokens", "max_output_tokens") if body.get(k) is not None]
+    if limits:
+        if any(v != limits[0] for v in limits):
+            raise _ChatConversionError("max_completion_tokens", "conflicting output-token limits")
+        out["max_output_tokens"] = limits[0]
+    if body.get("tools") is not None and body.get("functions") is not None:
+        raise _ChatConversionError("tools", "legacy and modern tool definitions conflict")
+    tools = body.get("tools")
+    if body.get("functions") is not None:
+        if not isinstance(body["functions"], list):
+            raise _ChatConversionError("functions", "expected an array")
+        tools = [{"type": "function", "function": fn} for fn in body["functions"]]
+    if tools is not None:
+        if not isinstance(tools, list):
+            raise _ChatConversionError("tools", "expected an array")
+        out["tools"] = [_chat_tool(t, f"tools[{i}]") for i, t in enumerate(tools)]
+    if body.get("response_format") is not None:
+        converted = _chat_response_format_to_text(body["response_format"])
+        text = out.setdefault("text", {})
+        if not isinstance(text, dict) or ("format" in text and text["format"] != converted):
+            raise _ChatConversionError("response_format", "conflicting text format constraints")
+        text["format"] = converted
+    if body.get("verbosity") is not None:
+        text = out.setdefault("text", {})
+        if not isinstance(text, dict) or ("verbosity" in text and text["verbosity"] != body["verbosity"]):
+            raise _ChatConversionError("verbosity", "conflicting text verbosity constraints")
+        text["verbosity"] = body["verbosity"]
+    if body.get("reasoning_effort") is not None:
+        effort = _chat_string(body["reasoning_effort"], "reasoning_effort", nonempty=True).strip().lower()
+        if not effort:
+            raise _ChatConversionError("reasoning_effort", "expected a nonempty effort")
+        reasoning = out.setdefault("reasoning", {})
+        if not isinstance(reasoning, dict) or ("effort" in reasoning and reasoning["effort"] != effort):
+            raise _ChatConversionError("reasoning_effort", "conflicting reasoning constraints")
+        reasoning["effort"] = effort
+    choice = body.get("tool_choice")
+    if body.get("function_call") is not None:
+        if choice is not None:
+            raise _ChatConversionError("tool_choice", "legacy and modern tool selections conflict")
+        choice = body["function_call"]
+        if isinstance(choice, dict):
+            choice = {"type": "function", "function": choice}
+    if choice is not None:
+        out["tool_choice"] = _chat_tool_choice(choice, "tool_choice")
     return out
 
 
@@ -261,174 +500,854 @@ def _sse(obj) -> bytes:
     return ("data: " + str(obj) + "\n\n").encode("utf-8")
 
 
-class _ChatStreamShim:
-    """把 Responses 的事件流翻译成 chat.completion.chunk 流。"""
+def _upstream_error(raw=None, *, code="upstream_error", message="upstream failed") -> dict:
+    raw = raw if isinstance(raw, dict) else {}
+    error = {k: raw[k] for k in ("message", "type", "code", "param") if k in raw}
+    error["message"] = error.get("message") or message
+    error["type"] = error.get("type") or "api_error"
+    error["code"] = error.get("code") or code
+    return error
 
-    def __init__(self, model: str, *, want_reasoning: bool = True):
+
+def _mark_response_error(state: dict, error: dict, *, status="error") -> None:
+    if not state.get("terminal_received"):
+        state["status"] = status
+    state.setdefault("terminal_received", False)
+    state["error"] = error
+    state["error_kind"] = error["code"]
+
+
+def _capture_response_event(event: dict, usage_sink, state: dict) -> None:
+    """Certify one semantic terminal, shared by relay, aggregation and billing."""
+    if state.get("terminal_received"):
+        return
+    try:
+        status = _terminal_status(event)
+    except _SSEProtocolError as exc:
+        _mark_response_error(state, _upstream_error(code="upstream_protocol_error", message=str(exc)))
+        return
+    if status is None:
+        return
+    response = event.get("response") or {}
+    if not isinstance(response, dict):
+        response = {}
+    if usage_sink is not None:
+        usage_sink.update(_extract_usage(response))
+    state.update(status=status, terminal_received=True, error_kind="",
+                 response_has_error=bool(response.get("error")))
+    if status in {"failed", "cancelled", "error"}:
+        raw = response.get("error") if status != "error" else event.get("error")
+        if not isinstance(raw, dict) and status == "error":
+            raw = {k: event[k] for k in ("code", "message", "param") if k in event}
+        _mark_response_error(state, _upstream_error(raw,
+            code="upstream_cancelled" if status == "cancelled" else "upstream_error"))
+    elif status == "incomplete":
+        details = response.get("incomplete_details") or {}
+        state["incomplete_reason"] = details.get("reason") if isinstance(details, dict) else None
+
+
+def _chat_usage(usage: dict) -> dict:
+    result = {k: usage.get(k, 0) for k in ("prompt_tokens", "completion_tokens", "total_tokens")}
+    if "cached_tokens" in usage:
+        result["prompt_tokens_details"] = {"cached_tokens": usage["cached_tokens"]}
+    return result
+
+
+class _ChatStreamShim:
+    """把 Responses 事件翻译成 Chat；工具参数必须按显式身份关联。"""
+
+    def __init__(self, model: str, *, want_reasoning: bool = True, response_state=None,
+                 include_usage: bool = False):
         self.model = model
         self.want_reasoning = want_reasoning
         self.started = False
         self.tool_index = -1
         self.finish = None
-        #: 上游在 response.completed 里给的 usage，流结束后记账用
         self.usage: dict = {}
+        self.error = None
+        self.done = False
+        self.state = response_state if response_state is not None else {}
+        self.include_usage = include_usage is True
+        self._tool_ids: dict[tuple, int] = {}
+        self._tools: list[dict] = []
+        self._text_parts: list[str] = []
+        self._content_length = 0
+        self._content_has_astral = False
+        self._refusal_parts: list[str] = []
+        self._reasoning_summary_parts: list[str] = []
+        self._reasoning_text_parts: list[str] = []
+        self._text_slots: list[dict] = []
+        self._text_ids: dict[tuple, int] = {}
+        self._output_items: list[dict] = []
+        self._output_ids: dict[tuple, int] = {}
 
     def _chunk(self, delta: dict, finish=None) -> dict:
-        return {
-            "id": "chatcmpl-xingchi",
-            "object": "chat.completion.chunk",
-            "created": int(time.time()),
-            "model": self.model,
+        obj = {
+            "id": "chatcmpl-xingchi", "object": "chat.completion.chunk",
+            "created": int(time.time()), "model": self.model,
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
         }
+        if self.include_usage:
+            obj["usage"] = None
+        return obj
+
+    def _ending(self) -> list[bytes]:
+        out = []
+        if self.include_usage and self.usage:
+            obj = self._chunk({})
+            obj.update(choices=[], usage=_chat_usage(self.usage))
+            out.append(_sse(obj))
+        return out + [b"data: [DONE]\n\n"]
+
+    def fail(self, error: dict) -> list[bytes]:
+        if self.done:
+            return []
+        self.done, self.error = True, error
+        if error.get("code") == "upstream_protocol_error":
+            # A syntactic completed event cannot certify an invalid tool call.
+            self.state.update(status="error", terminal_received=False)
+        _mark_response_error(self.state, error)
+        return [_sse({"error": error})] + self._ending()
+
+    def end(self) -> list[bytes]:
+        return self.fail(_upstream_error(code="upstream_incomplete_stream",
+                                        message="upstream stream ended without a terminal response"))
+
+    @staticmethod
+    def _identities(event, item=None) -> dict:
+        pairs = [(k, event[k]) for k in ("item_id", "output_index", "call_id") if k in event]
+        if item is not None:
+            pairs += [("item_id", item["id"])] if "id" in item else []
+            pairs += [("call_id", item["call_id"])] if "call_id" in item else []
+        ids = {}
+        for key, value in pairs:
+            valid = (isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                     if key == "output_index" else isinstance(value, str) and bool(value.strip()))
+            if not valid or (key in ids and ids[key] != value):
+                raise _SSEProtocolError("invalid or conflicting function-call identity")
+            ids[key] = value
+        if not ids:
+            raise _SSEProtocolError("function-call identity is missing")
+        return ids
+
+    def _tool(self, event, item=None):
+        ids = self._identities(event, item)
+        known = {self._tool_ids[(k, v)] for k, v in ids.items() if (k, v) in self._tool_ids}
+        if len(known) > 1 or (item is None and (not known or any(
+                (k, v) not in self._tool_ids for k, v in ids.items()))):
+            raise _SSEProtocolError("unknown or conflicting function-call identity")
+        new = not known
+        if new:
+            if len(self._tools) >= 4096:
+                raise _SSEProtocolError("too many function calls in one response")
+            index = len(self._tools)
+            slot = {"ids": {}, "payload": "", "name": "", "kind": ""}
+            self._tools.append(slot)
+            self.tool_index = index
+        else:
+            index = next(iter(known))
+            slot = self._tools[index]
+        if any(k in slot["ids"] and slot["ids"][k] != v for k, v in ids.items()):
+            raise _SSEProtocolError("conflicting function-call identity")
+        slot["ids"].update(ids)
+        for key, value in ids.items():
+            self._tool_ids[(key, value)] = index
+        return index, slot, new
+
+    def _remember_output(self, event, item, *, final=False):
+        if not isinstance(item.get("type"), str):
+            raise _SSEProtocolError("upstream output item type must be a string")
+        fields = {
+            "message": {"role", "content"},
+            "reasoning": {"summary", "content"},
+            "function_call": {"call_id", "name", "arguments"},
+            "custom_tool_call": {"call_id", "name", "input"},
+        }.get(item["type"])
+        metadata = set()
+        if item["type"] == "reasoning":
+            metadata.add("encrypted_content")
+            if item.get("encrypted_content") not in (None, ""):
+                raise _SSEProtocolError("encrypted reasoning cannot be represented as Chat text")
+        if item["type"] in {"function_call", "custom_tool_call"}:
+            metadata.update({"caller", "async", "namespace"})
+            if (item.get("caller") not in (None, {"type": "direct"})
+                    or item.get("async") is not None and item.get("async") is not False
+                    or item.get("namespace") not in (None, "")):
+                raise _SSEProtocolError("unsupported upstream tool execution metadata for Chat")
+        if fields is None or set(item) - fields - metadata - {"type", "id", "status"}:
+            raise _SSEProtocolError("unsupported upstream output item fields for Chat")
+        ids = self._identities(event, item)
+        known = {self._output_ids[(key, value)] for key, value in ids.items() if (key, value) in self._output_ids}
+        if len(known) > 1:
+            raise _SSEProtocolError("conflicting output item identity")
+        if known:
+            index = next(iter(known))
+            slot = self._output_items[index]
+            if slot["kind"] != item.get("type") or any(
+                    key in slot["ids"] and slot["ids"][key] != value for key, value in ids.items()):
+                raise _SSEProtocolError("conflicting output item kind or identity")
+        else:
+            if len(self._output_items) >= 4096:
+                raise _SSEProtocolError("too many output items in one response")
+            index = len(self._output_items)
+            slot = {"ids": {}, "kind": item.get("type"), "status": None}
+            self._output_items.append(slot)
+        if "status" in item:
+            status = item["status"]
+            if not isinstance(status, str) or status not in {"in_progress", "completed", "incomplete", "failed", "cancelled"}:
+                raise _SSEProtocolError("invalid output item status")
+            slot["status"] = status
+        elif final and slot["status"] == "in_progress":
+            slot["status"] = None
+        slot["ids"].update(ids)
+        for key, value in ids.items():
+            self._output_ids[(key, value)] = index
+
+    @staticmethod
+    def _validate_arguments(arguments):
+        # Only Responses function_call -> Chat function arguments are JSON
+        # objects. Native custom_tool_call input remains opaque and untouched.
+        try:
+            def invalid_constant(_value):
+                raise ValueError("non-JSON number")
+            value = json.loads(arguments, parse_constant=invalid_constant)
+        except (ValueError, TypeError) as exc:
+            raise _SSEProtocolError("completed function-call arguments are not valid JSON") from exc
+        if not isinstance(value, dict):
+            raise _SSEProtocolError("completed function-call arguments must be a JSON object")
+
+    def _tool_payload(self, index, slot, value, out, *, final=False):
+        if not isinstance(value, str):
+            raise _SSEProtocolError("tool-call payload must be a string")
+        if final:
+            if not value.startswith(slot["payload"]):
+                raise _SSEProtocolError("tool-call final payload conflicts with emitted payload")
+            value = value[len(slot["payload"]):]
+        if value:
+            slot["payload"] += value
+            field = "arguments" if slot["kind"] == "function" else "input"
+            out.append(_sse(self._chunk({"tool_calls": [{
+                "index": index, slot["kind"]: {field: value},
+            }]})))
+
+    def _tool_item(self, event, item, out, *, final=False):
+        index, slot, new = self._tool(event, item)
+        kind = {"function_call": "function", "custom_tool_call": "custom"}.get(item.get("type"))
+        if kind is None or (slot["kind"] and slot["kind"] != kind):
+            raise _SSEProtocolError("unsupported or conflicting tool-call kind")
+        slot["kind"] = kind
+        call_id = item.get("call_id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            raise _SSEProtocolError("tool-call call_id is missing")
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise _SSEProtocolError("tool-call name is missing")
+        if slot["name"] and slot["name"] != name:
+            raise _SSEProtocolError("tool-call name conflicts with emitted name")
+        slot["name"] = name
+        field = "arguments" if kind == "function" else "input"
+        value = item.get(field)
+        if not isinstance(value, str):
+            raise _SSEProtocolError("tool-call payload must be a string")
+        if new:
+            out.append(_sse(self._chunk({"tool_calls": [{
+                "index": index, "id": call_id,
+                "type": kind, kind: {"name": name, field: ""},
+            }]})))
+        if final:
+            self._tool_payload(index, slot, value, out, final=True)
+        elif new:
+            self._tool_payload(index, slot, value, out)
+        elif value and value != slot["payload"]:
+            raise _SSEProtocolError("duplicate tool-call item has conflicting payload")
+
+    @staticmethod
+    def _part_text(part, *, summary=False, reasoning=False):
+        if not isinstance(part, dict):
+            raise _SSEProtocolError("upstream content part must be an object")
+        typ = part.get("type")
+        if not isinstance(typ, str):
+            raise _SSEProtocolError("upstream content part type must be a string")
+        fields = ({"summary_text": "text"} if summary else {"reasoning_text": "text"}
+                  if reasoning else {"output_text": "text", "refusal": "refusal"})
+        field = fields.get(typ)
+        if field is None:
+            raise _SSEProtocolError("unsupported upstream content part for Chat")
+        if set(part) - {"type", field, "annotations", "logprobs"}:
+            raise _SSEProtocolError("unsupported upstream content part fields for Chat")
+        _ChatStreamShim._text_metadata(part)
+        if typ != "output_text" and any(part.get(k) for k in ("annotations", "logprobs")):
+            raise _SSEProtocolError("unsupported metadata on upstream non-content text")
+        value = part.get(field)
+        if not isinstance(value, str):
+            raise _SSEProtocolError("upstream text content must be a string")
+        return value
+
+    @staticmethod
+    def _text_metadata(value):
+        for key in ("annotations", "logprobs"):
+            if key in value and value[key] is not None and not isinstance(value[key], list):
+                raise _SSEProtocolError("upstream text metadata must be an array")
+
+    @staticmethod
+    def _annotation(value):
+        fields = {"type", "start_index", "end_index", "title", "url"}
+        if not isinstance(value, dict) or set(value) != fields or value["type"] != "url_citation":
+            raise _SSEProtocolError("unsupported upstream annotation for Chat")
+        start, end = value["start_index"], value["end_index"]
+        if any(not isinstance(v, int) or isinstance(v, bool) or v < 0 for v in (start, end)) or end < start:
+            raise _SSEProtocolError("invalid upstream citation offsets")
+        if not all(isinstance(value[k], str) for k in ("title", "url")):
+            raise _SSEProtocolError("invalid upstream citation text")
+        return {"type": "url_citation", "url_citation": {k: value[k] for k in ("start_index", "end_index", "title", "url")}}
+
+    @staticmethod
+    def _logprob(value, *, top=False):
+        fields = {"token", "logprob", "bytes"} | (set() if top else {"top_logprobs"})
+        if not isinstance(value, dict) or set(value) - fields or not isinstance(value.get("token"), str):
+            raise _SSEProtocolError("unsupported upstream token logprob for Chat")
+        number = value.get("logprob")
+        if not isinstance(number, (int, float)) or isinstance(number, bool) or not (-float("inf") < number < float("inf")):
+            raise _SSEProtocolError("invalid upstream token logprob")
+        raw = value.get("bytes")
+        if raw is not None and (not isinstance(raw, list) or any(
+                not isinstance(v, int) or isinstance(v, bool) or not 0 <= v <= 255 for v in raw)):
+            raise _SSEProtocolError("invalid upstream token bytes")
+        result = dict(value)
+        if not top:
+            alternatives = value.get("top_logprobs", [])
+            if not isinstance(alternatives, list):
+                raise _SSEProtocolError("invalid upstream top logprobs")
+            result["top_logprobs"] = [_ChatStreamShim._logprob(v, top=True) for v in alternatives]
+        return result
+
+    def _metadata(self, event, slot, out, *, final=False, annotation_index=None):
+        self._text_metadata(event)
+        for key, convert in (("annotations", self._annotation), ("logprobs", self._logprob)):
+            if key not in event or event[key] is None:
+                continue
+            values = [convert(v) for v in event[key]]
+            emitted = slot.setdefault(key, [])
+            if key == "annotations" and annotation_index is not None:
+                if not isinstance(annotation_index, int) or isinstance(annotation_index, bool) or annotation_index < 0:
+                    raise _SSEProtocolError("invalid upstream annotation index")
+                if annotation_index > len(emitted) or len(values) != 1:
+                    raise _SSEProtocolError("unknown upstream annotation index")
+                if annotation_index < len(emitted):
+                    if emitted[annotation_index] != values[0]:
+                        raise _SSEProtocolError("conflicting upstream annotation")
+                    continue
+            elif final or key == "annotations":
+                if values[:len(emitted)] != emitted:
+                    raise _SSEProtocolError("completed text metadata conflicts with emitted metadata")
+                values = values[len(emitted):]
+            if values:
+                emitted.extend(values)
+            if values and key == "logprobs":
+                obj = self._chunk({})
+                obj["choices"][0]["logprobs"] = {"content": values}
+                out.append(_sse(obj))
+        self._flush_annotations(slot, out, final=final)
+
+    def _flush_annotations(self, slot, out, *, final=False):
+        annotations = slot.get("annotations", [])
+        if not annotations:
+            return
+        if slot.get("multiple_text_parts"):
+            raise _SSEProtocolError("citation offsets across multiple text parts are ambiguous")
+        if slot.get("content_contiguous") is False:
+            raise _SSEProtocolError("upstream citation text is not contiguous in Chat content")
+        # The official schemas say index "in the message" but do not fix
+        # code-point versus UTF-16 units. Never guess a non-BMP prefix shift.
+        if slot.get("base_units_ambiguous"):
+            raise _SSEProtocolError("citation offset units after a non-BMP prefix are ambiguous")
+        length = slot.get("final_text_limit", sum(2 if ord(c) > 0xffff else 1 for c in slot["payload"]))
+        if final and any(a["url_citation"]["end_index"] > length for a in annotations):
+            raise _SSEProtocolError("upstream citation exceeds its text part")
+        if "content_base" not in slot:
+            if final:
+                raise _SSEProtocolError("upstream citation has no verified text position")
+            return
+        count = slot.get("annotation_count", 0)
+        values = []
+        for annotation in annotations[count:]:
+            citation = annotation["url_citation"]
+            if citation["end_index"] > length:
+                break
+            values.append({"type": "url_citation", "url_citation": {**citation,
+                "start_index": citation["start_index"] + slot["content_base"],
+                "end_index": citation["end_index"] + slot["content_base"]}})
+        if values:
+            slot["annotation_count"] = count + len(values)
+            out.append(_sse(self._chunk({"annotations": values})))
+
+    def _text_slot(self, event, channel):
+        content_index = event.get("content_index", event.get("summary_index", 0))
+        if not isinstance(content_index, int) or isinstance(content_index, bool) or content_index < 0:
+            raise _SSEProtocolError("invalid text content identity")
+        ids = {key: event[key] for key in ("item_id", "output_index") if key in event}
+        for key, ident in ids.items():
+            valid = (isinstance(ident, int) and not isinstance(ident, bool) and ident >= 0
+                     if key == "output_index" else isinstance(ident, str) and bool(ident.strip()))
+            if not valid:
+                raise _SSEProtocolError("invalid text output identity")
+        if ids:
+            self._remember_output(ids, {"type": "reasoning" if channel.startswith("reasoning_") else "message"})
+        aliases = [(channel, content_index, key, ident) for key, ident in ids.items()]
+        fallback = (channel, content_index, "unidentified", 0)
+        known = {self._text_ids[key] for key in aliases if key in self._text_ids}
+        if not known and fallback in self._text_ids:
+            candidate = self._text_ids[fallback]
+            if not ids or not self._text_slots[candidate]["ids"]:
+                known = {candidate}
+        if len(known) > 1:
+            raise _SSEProtocolError("conflicting text output identity")
+        if known:
+            index = next(iter(known))
+            slot = self._text_slots[index]
+        else:
+            if len(self._text_slots) >= 4096:
+                raise _SSEProtocolError("too many text parts in one response")
+            index = len(self._text_slots)
+            slot = {"ids": {}, "payload": ""}
+            self._text_slots.append(slot)
+        if any(key in slot["ids"] and slot["ids"][key] != ident for key, ident in ids.items()):
+            raise _SSEProtocolError("conflicting text output identity")
+        slot["ids"].update(ids)
+        for key in aliases or [fallback]:
+            self._text_ids[key] = index
+        return slot
+
+    def _text_value(self, event, value, out, field, *, final=False, summary=False):
+        if not isinstance(value, str):
+            raise _SSEProtocolError("upstream text must be a string")
+        if field == "reasoning_content" and not self.want_reasoning:
+            return
+        channel = ("reasoning_summary" if summary else "reasoning_text") if field == "reasoning_content" else field
+        slot = self._text_slot(event, channel)
+        if event.get("_multiple_text_parts"):
+            slot["multiple_text_parts"] = True
+        if field != "content" and any(event.get(k) for k in ("annotations", "logprobs")):
+            raise _SSEProtocolError("unsupported metadata on upstream non-content text")
+        if final:
+            if not value.startswith(slot["payload"]):
+                raise _SSEProtocolError("completed text conflicts with emitted text")
+            value = value[len(slot["payload"]):]
+        if value:
+            if field == "content":
+                slot.setdefault("content_base", self._content_length)
+                slot.setdefault("base_units_ambiguous", self._content_has_astral)
+                if slot["content_base"] + len(slot["payload"]) != self._content_length:
+                    slot["content_contiguous"] = False
+                self._content_length += len(value)
+                self._content_has_astral |= any(ord(c) > 0xffff for c in value)
+            slot["payload"] += value
+            parts = (self._text_parts if field == "content" else self._refusal_parts if field == "refusal"
+                     else self._reasoning_summary_parts if summary else self._reasoning_text_parts)
+            parts.append(value)
+            out.append(_sse(self._chunk({field: value})))
+        if field == "content":
+            if event.get("content_index", 0) != 0 and (event.get("annotations") or slot.get("annotations")):
+                raise _SSEProtocolError("citation offsets across multiple text parts are ambiguous")
+            if final:
+                slot.setdefault("content_base", self._content_length - len(slot["payload"]))
+                slot.setdefault("base_units_ambiguous", self._content_has_astral and not slot["payload"])
+            self._metadata(event, slot, out, final=final)
+
+    def _message_item(self, event, item, out):
+        if item.get("role") != "assistant" or not isinstance(item.get("content"), list):
+            raise _SSEProtocolError("upstream message must contain assistant content parts")
+        for index, part in enumerate(item["content"]):
+            value = self._part_text(part)
+            identity = {**event, "content_index": index, "_multiple_text_parts": len(item["content"]) > 1}
+            if "id" in item:
+                identity["item_id"] = item["id"]
+            self._text_value({**identity, **{k: part[k] for k in ("annotations", "logprobs") if k in part}},
+                             value, out, "refusal" if part["type"] == "refusal" else "content", final=True)
+
+    def _reasoning_item(self, event, item, out):
+        for key in ("summary", "content"):
+            parts = item.get(key, [])
+            if not isinstance(parts, list):
+                raise _SSEProtocolError("unsupported upstream reasoning content for Chat")
+            for index, part in enumerate(parts):
+                summary = key == "summary"
+                identity = {**event, "summary_index" if summary else "content_index": index}
+                if "id" in item:
+                    identity["item_id"] = item["id"]
+                self._text_value(identity, self._part_text(part, summary=summary, reasoning=not summary),
+                                 out, "reasoning_content", final=True, summary=summary)
+
+    def _reconcile_text(self, values, emitted, out, field):
+        text, prefix = "".join(values), "".join(emitted)
+        if not text.startswith(prefix):
+            raise _SSEProtocolError("terminal output text conflicts with emitted text")
+        suffix = text[len(prefix):]
+        if suffix:
+            emitted.append(suffix)
+            if field == "content":
+                self._content_length += len(suffix)
+                self._content_has_astral |= any(ord(c) > 0xffff for c in suffix)
+            out.append(_sse(self._chunk({field: suffix})))
+
+    def _terminal_output(self, response, out):
+        output = response.get("output")
+        if output is None:
+            return
+        if not isinstance(output, list):
+            raise _SSEProtocolError("terminal output must be an array")
+        def checked_slot(item, output_index, part_index, value, channel):
+            identity = {"output_index": output_index,
+                        "summary_index" if channel == "reasoning_summary" else "content_index": part_index}
+            if "id" in item:
+                identity["item_id"] = item["id"]
+            slot = self._text_slot(identity, channel)
+            if not value.startswith(slot["payload"]):
+                raise _SSEProtocolError("terminal text conflicts with emitted text in the same part")
+            return slot
+
+        final_text, refusal, summary, reasoning = [], [], [], []
+        has_text = has_refusal = has_summary = has_reasoning = False
+        content_offset = 0
+        prefix_has_astral = False
+        for output_index, item in enumerate(output):
+            if not isinstance(item, dict):
+                raise _SSEProtocolError("upstream output item must be an object")
+            self._remember_output({"output_index": output_index}, item, final=True)
+            typ = item.get("type")
+            if typ in {"function_call", "custom_tool_call"}:
+                self._tool_item({"output_index": output_index}, item, out, final=True)
+            elif typ == "message":
+                if item.get("role") != "assistant" or not isinstance(item.get("content"), list):
+                    raise _SSEProtocolError("upstream message must contain assistant content parts")
+                for content_index, part in enumerate(item["content"]):
+                    value = self._part_text(part)
+                    slot = checked_slot(item, output_index, content_index, value,
+                                        "refusal" if part["type"] == "refusal" else "content")
+                    if part["type"] == "refusal":
+                        has_refusal = True
+                        refusal.append(value)
+                    else:
+                        has_text = True
+                        final_text.append(value)
+                        slot["multiple_text_parts"] = len(item["content"]) > 1
+                        if slot["multiple_text_parts"] and (part.get("annotations") or slot.get("annotations")):
+                            raise _SSEProtocolError("citation offsets across multiple text parts are ambiguous")
+                        if "content_base" in slot and slot["content_base"] != content_offset:
+                            raise _SSEProtocolError("terminal text position conflicts with emitted text")
+                        slot.update(content_base=content_offset, base_units_ambiguous=prefix_has_astral,
+                                    final_text_limit=sum(2 if ord(c) > 0xffff else 1 for c in value))
+                        self._metadata(part, slot, out, final=True)
+                        content_offset += len(value)
+                        prefix_has_astral |= any(ord(c) > 0xffff for c in value)
+            elif typ == "reasoning":
+                parts = item.get("summary", [])
+                content = item.get("content", [])
+                if not isinstance(parts, list) or not isinstance(content, list):
+                    raise _SSEProtocolError("unsupported upstream reasoning content for Chat")
+                for index, part in enumerate(parts):
+                    has_summary = True
+                    value = self._part_text(part, summary=True)
+                    checked_slot(item, output_index, index, value, "reasoning_summary")
+                    summary.append(value)
+                for index, part in enumerate(content):
+                    has_reasoning = True
+                    value = self._part_text(part, reasoning=True)
+                    checked_slot(item, output_index, index, value, "reasoning_text")
+                    reasoning.append(value)
+            else:
+                raise _SSEProtocolError("unsupported upstream output item for Chat")
+        if has_text:
+            self._reconcile_text(final_text, self._text_parts, out, "content")
+        if has_refusal:
+            self._reconcile_text(refusal, self._refusal_parts, out, "refusal")
+        if has_summary and self.want_reasoning:
+            self._reconcile_text(summary, self._reasoning_summary_parts, out, "reasoning_content")
+        if has_reasoning and self.want_reasoning:
+            self._reconcile_text(reasoning, self._reasoning_text_parts, out, "reasoning_content")
 
     def feed(self, event: dict) -> list[bytes]:
+        if self.done:
+            return []
+        if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+            return self.fail(_upstream_error(code="upstream_protocol_error",
+                message="upstream event must have a string type"))
         out: list[bytes] = []
         etype = event.get("type") or ""
         if not self.started:
             self.started = True
             out.append(_sse(self._chunk({"role": "assistant"})))
-        if etype in ("response.output_text.delta", "response.refusal.delta"):
-            text = event.get("delta") or ""
-            if text:
-                out.append(_sse(self._chunk({"content": text})))
-        elif etype.startswith("response.reasoning") and etype.endswith(".delta"):
-            if self.want_reasoning:
-                text = event.get("delta") or ""
-                if text:
-                    out.append(_sse(self._chunk({"reasoning_content": text})))
-        elif etype == "response.output_item.added":
-            item = event.get("item") or {}
-            if item.get("type") == "function_call":
-                self.tool_index += 1
-                out.append(_sse(self._chunk({"tool_calls": [{
-                    "index": self.tool_index,
-                    "id": item.get("call_id") or item.get("id") or "",
-                    "type": "function",
-                    "function": {"name": item.get("name") or "", "arguments": ""},
-                }]})))
-        elif etype == "response.function_call_arguments.delta":
-            if self.tool_index >= 0:
-                out.append(_sse(self._chunk({"tool_calls": [{
-                    "index": self.tool_index,
-                    "function": {"arguments": event.get("delta") or ""},
-                }]})))
-        elif etype == "response.completed":
-            resp = event.get("response") or {}
-            self.usage = _extract_usage(resp)
-            if resp.get("status") == "incomplete":
-                self.finish = "length"
-            else:
-                self.finish = "tool_calls" if self.tool_index >= 0 else "stop"
-            out.append(_sse(self._chunk({}, self.finish)))
-            usage = resp.get("usage") or {}
-            if usage:
-                out.append(_sse({
-                    "id": "chatcmpl-xingchi",
-                    "object": "chat.completion.chunk",
-                    "created": int(time.time()),
-                    "model": self.model,
-                    "choices": [],
-                    "usage": {
-                        "prompt_tokens": usage.get("input_tokens") or 0,
-                        "completion_tokens": usage.get("output_tokens") or 0,
-                        "total_tokens": usage.get("total_tokens")
-                        or ((usage.get("input_tokens") or 0) + (usage.get("output_tokens") or 0)),
-                    },
-                }))
-            out.append(b"data: [DONE]\n\n")
-        elif etype == "response.failed":
-            err = (event.get("response") or {}).get("error") or {}
-            out.append(_sse({"error": {"message": err.get("message") or "upstream failed",
-                                       "type": "api_error"}}))
-            out.append(b"data: [DONE]\n\n")
+        if not self.state.get("terminal_received"):
+            _capture_response_event(event, None, self.state)
+        if etype in _RESPONSE_TERMINALS | {"error"} and self.state.get("terminal_received"):
+            # drain may already have certified this same terminal and sink.
+            # Derive local wire usage without recertifying or accounting again.
+            self.usage.update(_extract_usage(event.get("response")))
+        if self.state.get("error_kind"):
+            return out + self.fail(self.state["error"])
+        try:
+            self._text_metadata(event)
+            if etype in ("response.output_text.delta", "response.refusal.delta"):
+                self._text_value(event, event.get("delta"), out,
+                                 "refusal" if etype == "response.refusal.delta" else "content")
+            elif etype in {"response.reasoning_summary_text.delta", "response.reasoning_text.delta"}:
+                self._text_value(event, event.get("delta"), out, "reasoning_content",
+                                 summary=etype.startswith("response.reasoning_summary"))
+            elif etype in {"response.output_item.added", "response.output_item.done"}:
+                item = event.get("item")
+                if not isinstance(item, dict):
+                    raise _SSEProtocolError("upstream output item must be an object")
+                self._remember_output(event, item, final=etype.endswith(".done"))
+                if item.get("type") in {"function_call", "custom_tool_call"}:
+                    self._tool_item(event, item, out, final=etype.endswith(".done"))
+                elif item.get("type") == "message":
+                    self._message_item(event, item, out)
+                elif item.get("type") == "reasoning":
+                    self._reasoning_item(event, item, out)
+                elif item.get("type") not in {"message", "reasoning"}:
+                    raise _SSEProtocolError("unsupported upstream output item for Chat")
+            elif etype in {"response.function_call_arguments.delta", "response.function_call_arguments.done",
+                           "response.custom_tool_call_input.delta", "response.custom_tool_call_input.done"}:
+                index, slot, _ = self._tool(event)
+                kind = "custom" if etype.startswith("response.custom_tool_call_input.") else "function"
+                if slot["kind"] != kind:
+                    raise _SSEProtocolError("tool-call payload event conflicts with tool kind")
+                field = "input" if kind == "custom" else "arguments"
+                value = event.get("delta" if etype.endswith(".delta") else field)
+                self._tool_payload(index, slot, value, out, final=etype.endswith(".done"))
+            elif etype in _RESPONSE_TERMINALS | {"error"}:
+                if self.state.get("error"):
+                    return out + self.fail(self.state["error"])
+                self._terminal_output(event.get("response") or {}, out)
+                for slot in self._text_slots:
+                    self._flush_annotations(slot, out, final=True)
+                if self.state["status"] == "incomplete":
+                    reason = self.state["incomplete_reason"]
+                    if not isinstance(reason, str):
+                        raise _SSEProtocolError("upstream incomplete reason must be a string")
+                    self.finish = {"max_output_tokens": "length", "max_messages": "length",
+                                   "content_filter": "content_filter"}.get(reason)
+                    if self.finish is None:
+                        return out + self.fail(_upstream_error(code="upstream_incomplete_response",
+                            message="upstream incomplete reason cannot be represented as a Chat finish reason"))
+                else:
+                    if any(item["status"] not in {None, "completed"} for item in self._output_items):
+                        raise _SSEProtocolError("completed response contains an unfinished output item")
+                    for slot in self._tools:
+                        if slot["kind"] == "function":
+                            self._validate_arguments(slot["payload"])
+                    self.finish = "tool_calls" if self.tool_index >= 0 else "stop"
+                self.done = True
+                out.append(_sse(self._chunk({}, self.finish)))
+                out.extend(self._ending())
+            elif etype in {"response.content_part.added", "response.content_part.done"}:
+                part = event.get("part")
+                value = self._part_text(part)
+                self._text_value({**event, **{k: part[k] for k in ("annotations", "logprobs") if k in part}},
+                                 value, out, "refusal" if part["type"] == "refusal" else "content", final=True)
+            elif etype == "response.output_text.annotation.added":
+                if "annotation_index" not in event:
+                    raise _SSEProtocolError("upstream annotation index is missing")
+                if event.get("content_index", 0) != 0:
+                    raise _SSEProtocolError("citation offsets across multiple text parts are ambiguous")
+                self._metadata({"annotations": [event.get("annotation")]},
+                               self._text_slot(event, "content"), out, annotation_index=event["annotation_index"])
+            elif etype in {"response.reasoning_summary_part.added", "response.reasoning_summary_part.done"}:
+                self._text_value(event, self._part_text(event.get("part"), summary=True), out,
+                                 "reasoning_content", final=True, summary=True)
+            elif etype in {"response.output_text.done", "response.refusal.done",
+                           "response.reasoning_summary_text.done", "response.reasoning_text.done"}:
+                field = "refusal" if etype == "response.refusal.done" else "text"
+                target = ("refusal" if etype == "response.refusal.done" else "reasoning_content"
+                          if etype.startswith("response.reasoning") else "content")
+                self._text_value(event, event.get(field), out, target, final=True,
+                                 summary=etype.startswith("response.reasoning_summary"))
+            elif etype not in {"response.created", "response.in_progress", "response.queued"}:
+                raise _SSEProtocolError("unsupported upstream event for Chat")
+        except _SSEProtocolError as exc:
+            out.extend(self.fail(_upstream_error(code="upstream_protocol_error", message=str(exc))))
         return out
 
 
-def _drain(resp) -> bytes:
-    """在线程里把上游响应读完并关闭（同步 IO，不能占事件循环）。"""
+def _read_upstream_chunk(resp) -> bytes:
+    # read1 returns available bytes without waiting for LF or a full buffer.
+    read1 = getattr(resp, "read1", None)
+    if callable(read1):
+        return read1(64 * 1024)
+    readline = getattr(resp, "readline", None)
+    return readline() if callable(readline) else resp.read(64 * 1024)
+
+
+def _drain(resp, *, response_state=None, usage_sink=None, observation=None, close_source=True) -> bytes:
+    """Read JSON/SSE off-loop, retaining partial bytes and stopping at a terminal."""
+    state = response_state if response_state is not None else {}
+    raw, decoder, is_sse = bytearray(), _SSEDecoder(max_event_bytes=_SSE_MAX_EVENT_BYTES), None
     try:
-        return resp.read()
+        while True:
+            fault = None
+            try:
+                chunk = _read_upstream_chunk(resp)
+            except (OSError, TimeoutError, urllib.error.URLError, http.client.HTTPException) as exc:
+                fault = exc
+                observe.safe(observation, "transport_error", exc, stage="drain")
+                partial = getattr(exc, "partial", b"")
+                chunk = bytes(partial) if isinstance(partial, (bytes, bytearray)) else b""
+            raw.extend(chunk)
+            final = fault is not None or not chunk
+            if is_sse is None:
+                start = raw.lstrip()
+                if not start and not final:
+                    continue
+                is_sse = not start.startswith(b"{")
+                chunk = bytes(raw)
+            try:
+                if is_sse:
+                    for event, end_offset in decoder.feed_with_offsets(chunk, final=final):
+                        _capture_response_event(event, usage_sink, state)
+                        if state.get("error_kind") == "upstream_protocol_error":
+                            del raw[end_offset:]
+                            return bytes(raw)
+                        if state.get("terminal_received"):
+                            del raw[end_offset:]
+                            return bytes(raw)
+                elif final:
+                    obj = json.loads(bytes(raw).decode("utf-8"))
+                    if not isinstance(obj, dict):
+                        raise _SSEProtocolError("upstream response must be an object")
+                    status = obj.get("status")
+                    if isinstance(status, str) and status in {"completed", "incomplete", "failed", "cancelled"}:
+                        _capture_response_event({"type": "response." + obj["status"], "response": obj}, usage_sink, state)
+                    elif isinstance(obj.get("error"), dict):
+                        _capture_response_event({"type": "error", "error": obj["error"]}, usage_sink, state)
+                    if state.get("terminal_received"):
+                        return bytes(raw)
+            except (ValueError, UnicodeError) as exc:
+                message = str(exc) if isinstance(exc, _SSEProtocolError) else "upstream contains invalid JSON/UTF-8"
+                _mark_response_error(state, _upstream_error(code="upstream_protocol_error", message=message))
+                if is_sse:
+                    del raw[decoder.consumed_bytes:]
+                return bytes(raw)
+            if final:
+                if not state.get("terminal_received") and not state.get("error_kind"):
+                    code = "upstream_transport_error" if fault is not None else "upstream_incomplete_stream"
+                    _mark_response_error(state, _upstream_error(code=code,
+                        message="upstream transport failed while reading the response" if fault is not None
+                        else "upstream stream ended without a terminal response"))
+                return bytes(raw)
     finally:
-        try:
-            resp.close()
-        except Exception:  # noqa: BLE001
-            pass
+        if close_source:
+            try:
+                resp.close()
+            except Exception:  # noqa: BLE001
+                pass
 
 
 def _aggregate(raw: bytes, body: dict, mode: str, model: str,
-               usage_sink: dict | None = None) -> JSONResponse:
-    """把整段响应聚合成一条非流式回复。"""
-    text = raw.decode("utf-8", "replace")
-    if mode == "responses":
-        # 上游对 stream:false 直接回 Responses JSON；带 stream:true 时是 SSE
-        stripped = text.lstrip()
-        if stripped.startswith("{"):
-            try:
-                obj = json.loads(stripped)
-                if obj.get("id") or obj.get("object") == "response":
-                    if usage_sink is not None:
-                        usage_sink.update(_extract_usage(obj))
-                    return JSONResponse(content=obj)
-            except Exception:  # noqa: BLE001
-                pass
-        for line in text.splitlines():
-            s = line.strip()
-            if s.startswith("data:"):
-                p = s[5:].strip()
-                if p and p != "[DONE]":
-                    try:
-                        ev = json.loads(p)
-                    except Exception:  # noqa: BLE001
-                        continue
-                    if ev.get("type") == "response.completed":
-                        if usage_sink is not None:
-                            usage_sink.update(_extract_usage(ev.get("response")))
-                        return JSONResponse(content=ev.get("response") or {})
-        return JSONResponse(content={"raw": text[:4000]})
+               usage_sink: dict | None = None, response_state: dict | None = None) -> JSONResponse:
+    """Aggregate only a certified response; HTTP200 and EOF cannot invent success."""
+    state = response_state if response_state is not None else {}
 
-    # chat 非流式：用 shim 把 SSE 聚合成一条完整回复
-    shim = _ChatStreamShim(model)
-    content_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    tool_by_index: dict[int, dict] = {}
-    for line in text.splitlines():
-        s = line.strip()
-        if not s.startswith("data:"):
-            continue
-        p = s[5:].strip()
-        if not p or p == "[DONE]":
-            continue
+    def failed(error):
+        _mark_response_error(state, error)
+        return JSONResponse(status_code=502, content={"error": error})
+
+    if state.get("error_kind") and not state.get("terminal_received"):
+        return failed(state["error"])
+    if raw.lstrip().startswith(b"{"):
         try:
-            ev = json.loads(p)
-        except Exception:  # noqa: BLE001
+            obj = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            return failed(_upstream_error(code="upstream_protocol_error", message="upstream contains invalid JSON/UTF-8"))
+        if mode == "responses" and isinstance(obj, dict):
+            status = obj.get("status")
+            if isinstance(status, str) and status in {"completed", "incomplete", "failed", "cancelled"}:
+                _capture_response_event({"type": "response." + status, "response": obj}, usage_sink, state)
+                if state.get("error_kind") != "upstream_protocol_error":
+                    return JSONResponse(content=obj)
+                return failed(state["error"])
+        if isinstance(obj, dict) and isinstance(obj.get("error"), dict):
+            _capture_response_event({"type": "error", "error": obj["error"]}, usage_sink, state)
+            return failed(state["error"])
+        return failed(_upstream_error(code="upstream_incomplete_stream",
+            message="upstream stream ended without a terminal response"))
+    if mode == "responses":
+        try:
+            for event in _SSEDecoder(max_event_bytes=_SSE_MAX_EVENT_BYTES).feed(raw, final=True):
+                _capture_response_event(event, usage_sink, state)
+                if state.get("error_kind") == "upstream_protocol_error":
+                    return failed(state["error"])
+                if event.get("type") in _RESPONSE_TERMINALS:
+                    # Keep original native fields and explicit semantic status,
+                    # including a native failed or incomplete response object.
+                    return JSONResponse(content=event["response"])
+                if event.get("type") == "error":
+                    return failed(state["error"])
+        except _SSEProtocolError as exc:
+            return failed(_upstream_error(code="upstream_protocol_error", message=str(exc)))
+        return failed(_upstream_error(code="upstream_incomplete_stream",
+            message="upstream stream ended without a terminal response"))
+
+    # Chat aggregates the same lossless supported deltas as the streaming path.
+
+    shim = _ChatStreamShim(model, response_state=state)
+    content_parts: list[str] = []
+    refusal_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    annotations: list[dict] = []
+    logprobs: list[dict] = []
+    tool_by_index: dict[int, dict] = {}
+
+    def translated():
+        try:
+            for event in _SSEDecoder(max_event_bytes=_SSE_MAX_EVENT_BYTES).feed(raw, final=True):
+                yield from shim.feed(event)
+                if shim.done:
+                    break
+        except _SSEProtocolError as exc:
+            yield from shim.fail(_upstream_error(code="upstream_protocol_error", message=str(exc)))
+        yield from shim.end()
+
+    for chunk in translated():
+        try:
+            obj = json.loads(chunk.decode("utf-8")[5:].strip())
+        except (ValueError, UnicodeError):
             continue
-        for chunk in shim.feed(ev):
-            try:
-                obj = json.loads(chunk.decode("utf-8")[5:].strip())
-            except Exception:  # noqa: BLE001
-                continue
-            for ch in obj.get("choices") or []:
-                d = ch.get("delta") or {}
-                if d.get("content"):
-                    content_parts.append(d["content"])
-                if d.get("reasoning_content"):
-                    reasoning_parts.append(d["reasoning_content"])
-                for tc in d.get("tool_calls") or []:
-                    idx = tc.get("index", 0)
-                    slot = tool_by_index.setdefault(
-                        idx, {"id": tc.get("id") or "", "type": "function",
-                              "function": {"name": "", "arguments": ""}})
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        slot["function"]["name"] = fn["name"]
-                    if fn.get("arguments"):
-                        slot["function"]["arguments"] += fn["arguments"]
-    if usage_sink is not None and getattr(shim, "usage", None):
+        for ch in obj.get("choices") or []:
+            d = ch.get("delta") or {}
+            annotations.extend(d.get("annotations") or [])
+            logprobs.extend((ch.get("logprobs") or {}).get("content") or [])
+            if d.get("content"):
+                content_parts.append(d["content"])
+            if d.get("refusal"):
+                refusal_parts.append(d["refusal"])
+            if d.get("reasoning_content"):
+                reasoning_parts.append(d["reasoning_content"])
+            for tc in d.get("tool_calls") or []:
+                idx = tc.get("index", 0)
+                slot = tool_by_index.get(idx)
+                if slot is None:
+                    kind = tc["type"]
+                    field = "arguments" if kind == "function" else "input"
+                    slot = {"id": tc["id"], "type": kind, kind: {"name": "", field: ""}}
+                    tool_by_index[idx] = slot
+                kind = slot["type"]
+                field = "arguments" if kind == "function" else "input"
+                details = tc.get(kind) or {}
+                if details.get("name"):
+                    slot[kind]["name"] = details["name"]
+                if details.get(field):
+                    slot[kind][field] += details[field]
+    if usage_sink is not None and shim.usage and usage_sink != shim.usage:
         usage_sink.update(shim.usage)
+    if shim.error is not None:
+        return JSONResponse(status_code=502, content={"error": shim.error})
     msg = {"role": "assistant", "content": "".join(content_parts)}
+    if refusal_parts:
+        msg["refusal"] = "".join(refusal_parts)
     if reasoning_parts:
         msg["reasoning_content"] = "".join(reasoning_parts)
+    if annotations:
+        msg["annotations"] = annotations
     if tool_by_index:
         msg["tool_calls"] = [tool_by_index[k] for k in sorted(tool_by_index)]
     return JSONResponse(content={
@@ -436,97 +1355,561 @@ def _aggregate(raw: bytes, body: dict, mode: str, model: str,
         "object": "chat.completion",
         "created": int(time.time()),
         "model": model,
-        "choices": [{"index": 0, "message": msg, "finish_reason": shim.finish or "stop"}],
+        "choices": [{"index": 0, "message": msg, "finish_reason": shim.finish,
+                     **({"logprobs": {"content": logprobs}} if logprobs else {})}],
+        **({"usage": _chat_usage(shim.usage)} if shim.usage else {}),
     })
 
 
-async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None):
-    """把上游字节流转成客户端要的流。mode: `responses` 原样 / `chat` 翻译。
+async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None, observation=None, response_state=None, close_source=None, chat_include_usage=False):
+    """Relay native bytes; parse/observe off-loop and release before slow cleanup."""
+    from http.client import HTTPException
+    state = response_state if response_state is not None else {}
+    shim = _ChatStreamShim(model, response_state=state, include_usage=chat_include_usage) if mode == 'chat' else None
+    decoder = _SSEDecoder(max_event_bytes=_SSE_MAX_EVENT_BYTES)
+    accepted_wire_end = 0
+    observation_buffer = bytearray()
+    reason = 'eof'
 
-    `on_close` 在流真正结束（或异常）时调用一次 —— 用来释放账号并发槽，
-    必须等流写完再放，否则同一个号会被下一个请求抢走。
-    """
-    shim = _ChatStreamShim(model) if mode == "chat" else None
-    loop = asyncio.get_running_loop()
-    try:
-        while True:
-            line = await loop.run_in_executor(None, resp.readline)
-            if not line:
-                break
-            text = line.decode("utf-8", "replace")
-            if shim is None:
-                # responses 原样透传：顺手从 SSE 里捞 usage（只在含 usage 的行上解析）
-                if usage_sink is not None and "usage" in text:
-                    stripped = text.strip()
-                    if stripped.startswith("data:"):
-                        payload = stripped[5:].strip()
-                        if payload and payload != "[DONE]":
-                            try:
-                                ev = json.loads(payload)
-                            except Exception:  # noqa: BLE001
-                                ev = None
-                            if isinstance(ev, dict) and ev.get("type") == "response.completed":
-                                got = _extract_usage(ev.get("response"))
-                                if got:
-                                    usage_sink.update(got)
-                yield line
-                continue
-            stripped = text.strip()
-            if not stripped.startswith("data:"):
-                continue
-            payload = stripped[5:].strip()
-            if payload in ("", "[DONE]"):
-                continue
+    def accept(event):
+        if shim is not None:
+            return shim.feed(event)
+        _capture_response_event(event, usage_sink, state)
+        if state.get('error_kind') == 'upstream_protocol_error':
+            raise _SSEProtocolError(state['error']['message'])
+        return ()
+
+    def decode(raw=b'', *, final=False):
+        nonlocal decoder, accepted_wire_end
+        chunks = []
+        terminal_offset = None
+        if decoder is not None:
+            offset_base = decoder.received_bytes
+            rejected_event_start = None
             try:
-                event = json.loads(payload)
-            except Exception:  # noqa: BLE001
-                continue
-            for chunk in shim.feed(event):
+                for event, end_offset in decoder.feed_with_offsets(raw, final=final):
+                    rejected_event_start = accepted_wire_end
+                    chunks.extend(accept(event))
+                    if state.get('error_kind') == 'upstream_protocol_error' and (not state.get('terminal_received')):
+                        terminal_offset = max(0, rejected_event_start - offset_base)
+                        break
+                    accepted_wire_end = end_offset
+                    rejected_event_start = None
+                    if state.get('terminal_received') or (shim is not None and shim.done):
+                        terminal_offset = end_offset - offset_base
+                        break
+            except _SSEProtocolError as exc:
+                error = _upstream_error(code='upstream_protocol_error', message=str(exc))
+                if shim is not None:
+                    chunks.extend(shim.fail(error))
+                elif not state.get('terminal_received'):
+                    _mark_response_error(state, error)
+                terminal_offset = max(0, (rejected_event_start if rejected_event_start is not None else decoder.consumed_bytes) - offset_base)
+                decoder = None
+        return (chunks, terminal_offset)
+
+    def observe_bytes(raw, *, final=False):
+        """Feed complete SSE lines while accepting LF, CRLF, and bare CR."""
+        if observation is None:
+            return
+        observation_buffer.extend(raw)
+        while observation_buffer:
+            lf = observation_buffer.find(b'\n')
+            cr = observation_buffer.find(b'\r')
+            ends = [i for i in (lf, cr) if i >= 0]
+            if not ends:
+                break
+            end = min(ends)
+            if observation_buffer[end] == 13 and end + 1 == len(observation_buffer) and (not final):
+                break
+            width = 2 if observation_buffer[end:end + 2] == b'\r\n' else 1
+            line = bytes(observation_buffer[:end + width])
+            del observation_buffer[:end + width]
+            observe.safe(observation, 'feed_line', line)
+        if final and observation_buffer:
+            observe.safe(observation, 'feed_line', bytes(observation_buffer))
+            observation_buffer.clear()
+
+    def read_decode():
+        read1 = getattr(resp, 'read1', None)
+        if callable(read1):
+            raw = read1(64 * 1024)
+        else:
+            readline = getattr(resp, 'readline', None)
+            raw = readline() if callable(readline) else resp.read(64 * 1024)
+        if not raw:
+            return (b'', [], False)
+        chunks, terminal_offset = decode(raw)
+        terminal_seen = terminal_offset is not None
+        if terminal_seen:
+            raw = raw[:max(0, min(len(raw), terminal_offset))]
+        observe_bytes(raw, final=bool(terminal_seen))
+        return (raw, chunks, bool(terminal_seen))
+    try:
+        terminal_seen = False
+        while True:
+            line, chunks, terminal_seen = await asyncio.to_thread(read_decode)
+            if not line and (not chunks) and (not terminal_seen):
+                break
+            for chunk in chunks:
                 yield chunk
+            if shim is None and line:
+                yield line
+            if terminal_seen:
+                if shim is not None and shim.error is not None:
+                    reason = 'error'
+                break
+        if not terminal_seen:
+            final_chunks, _ = await asyncio.to_thread(decode, final=True)
+            observe_bytes(b'', final=True)
+            for chunk in final_chunks:
+                yield chunk
+            if shim is None and state.get('terminal_received'):
+                # The final data object may be complete without a blank line.
+                yield b'\n\n'
+        if shim is not None:
+            if not state.get('terminal_received'):
+                for chunk in await asyncio.to_thread(shim.end):
+                    yield chunk
+        elif not state.get('terminal_received'):
+            error = state.get('error')
+            if not isinstance(error, dict):
+                error = _upstream_error(code='upstream_incomplete_stream', message='upstream stream ended without a terminal response')
+            _mark_response_error(state, error, status='eof')
+            yield (b'\n\n' + _sse({'type': 'response.failed', 'response': {'status': 'failed', 'error': error}}))
+    except (asyncio.CancelledError, GeneratorExit):
+        reason = 'cancelled'
+        raise
+    except (OSError, TimeoutError, urllib.error.URLError, HTTPException) as exc:
+        reason = 'error'
+        observe.safe(observation, 'transport_error', exc, stage='read')
+        partial = getattr(exc, 'partial', b'')
+        partial = bytes(partial) if isinstance(partial, (bytes, bytearray)) else b''
+        final_chunks, terminal_offset = await asyncio.to_thread(decode, partial, final=True)
+        if terminal_offset is not None:
+            partial = partial[:max(0, min(len(partial), terminal_offset))]
+        observe_bytes(partial, final=True)
+        for chunk in final_chunks:
+            yield chunk
+        if shim is None and partial:
+            yield partial
+        if state.get('terminal_received'):
+            reason = 'eof'
+            if shim is None:
+                yield b'\n\n'
+        else:
+            error = state.get('error')
+            if not isinstance(error, dict):
+                error = _upstream_error(code='upstream_transport_error', message='upstream transport failed while reading the response')
+            _mark_response_error(state, error)
+            if shim is not None:
+                for chunk in shim.fail(error):
+                    yield chunk
+            else:
+                yield (b'\n\n' + _sse({'type': 'response.failed', 'response': {'status': 'failed', 'error': error}}))
+    except BaseException:
+        reason = 'error'
+        if not state.get('terminal_received'):
+            _mark_response_error(state, _upstream_error(code='gateway_internal_error', message='gateway stream processing failed'))
+        raise
     finally:
-        try:
-            await loop.run_in_executor(None, resp.close)
-        except Exception:  # noqa: BLE001
-            pass
-        if shim is not None and usage_sink is not None and getattr(shim, "usage", None):
+        if shim is not None and usage_sink is not None and getattr(shim, 'usage', None):
             usage_sink.update(shim.usage)
+        if not state.get('status'):
+            if reason == 'cancelled':
+                state.update(status='client_closed', error_kind='', client_closed=True)
+            else:
+                code = {'error': 'upstream_transport_error'}.get(reason, 'upstream_incomplete_stream')
+                _mark_response_error(state, _upstream_error(code=code, message='upstream stream ended without a terminal response'), status=reason)
+        cleanup = None
         if on_close is not None:
             try:
-                on_close()
-            except Exception:  # noqa: BLE001
+                cleanup = on_close()
+            except BaseException:
                 pass
+        observe.safe(observation, 'finish', 'client_closed' if state.get('client_closed') else reason, http_status=200, error_kind=state.get('error_kind', ''))
+        try:
+            if cleanup is not None:
+                await cleanup
+        finally:
+            if close_source is not None:
+                await close_source()
+            else:
+                try:
+                    await asyncio.to_thread(resp.close)
+                except Exception:
+                    pass
+
+
+# ---------------------------------------------------------------------------
+# Optional lossless history: default off; all modes have final-send guards.
+# ---------------------------------------------------------------------------
+COMPACT_TURNS_ENV = "XINGCHI_COMPACT_TURNS"
+COMPACTION_HEADER = "X-Xingchi-Compaction"
+
+
+class CompactionBlocked(RuntimeError):
+    """Cannot safely send this history; nothing is truncated or sent upstream."""
+
+
+def compact_turns_limit() -> int:
+    """Legacy opt-in target. Nonpositive/unset values do not enable folding."""
+    raw = (os.environ.get(COMPACT_TURNS_ENV) or "").strip()
+    try:
+        value = int(raw) if raw else 0
+    except (TypeError, ValueError):
+        logger.warning("%s is not an integer; optional folding remains off", COMPACT_TURNS_ENV)
+        value = 0
+    return min(value, compaction.GATEWAY_CALL_LIMIT) if value > 0 else 0
+
+
+def _compaction_policy() -> tuple[str, int]:
+    """Explicit MODE/file wins; otherwise only positive legacy TURNS opts in.
+
+    Disabled means no budget folding, never legacy history.pack. Structural
+    normalization and the native/reference/hard-budget send guard remain active.
+    """
+    mode = compaction.env_mode(default="fold" if compact_turns_limit() > 0 else "off")
+    return mode, compaction.env_turns() if mode in {"fold", "flatten_all"} else 0
+
+
+def _count_model_turns(upstream_body: dict) -> int:
+    """Conservative budget: native user + agent_message + native tool calls."""
+    items = upstream_body.get("input")
+    if isinstance(items, str):
+        return 1  # Canonical string input is one native user message.
+    if isinstance(items, list):
+        return compaction.count_model_turns(items, mode="turns")
+    msgs = upstream_body.get("messages")
+    if isinstance(msgs, list):
+        return compaction.count_model_turns(msgs, mode="turns")
+    return 0
+
+
+def _model_runs_of(upstream_body: dict) -> int:
+    """Diagnostic normalized segments; not a substitute for the request budget."""
+    items = upstream_body.get("input")
+    if isinstance(items, list):
+        return compaction.count_model_runs(items)
+    msgs = upstream_body.get("messages")
+    if isinstance(msgs, list):
+        return compaction.count_model_runs(msgs)
+    return 0
+
+
+def _fold_body(upstream_body: dict, max_turns: int, *,
+               aggressive: bool = False, compact_mode: str | None = None,
+               hard_limit: int | None = None) -> tuple[dict, dict]:
+    """把超限的历史折叠成「pinned + 历史转录 + 尾部 K 回合」。
+
+    不透明载荷、引用或预算不允许安全转换时返回 blocked_reason。
+    禁止通过裁掉正文或缩小字符预算来伪装成折叠成功。
+
+    `hard_limit` 默认 100（上游/网关硬限）；上游 400 收窄重试时传更小的
+    new_target，避免“≤100 就放行”的回退把重试又变成原样发送。
+    """
+    items = upstream_body.get("input")
+    if not isinstance(items, list) or not items:
+        return upstream_body, {}
+    normalized, normalization = compaction.normalize_native_history(items)
+    if normalization.get("blocked_reason"):
+        return upstream_body, normalization
+    if normalized is not items:
+        clean = dict(upstream_body)
+        clean["input"] = normalized
+        out, stats = _fold_body(clean, max_turns, aggressive=aggressive,
+            compact_mode=compact_mode, hard_limit=hard_limit)
+        stats = {**stats, **normalization,
+            "before": _count_model_turns(upstream_body), "after": _count_model_turns(out),
+            "folded": stats.get("folded", 0) + normalization["normalized"],
+            "preserved_incomplete": stats.get("preserved_incomplete", 0)
+                                      + normalization["preserved_incomplete"],
+            "model_runs_before": _model_runs_of(upstream_body),
+            "model_runs_after": _model_runs_of(out),
+            "tool_calls_before": compaction.count_tool_calls(items),
+            "tool_calls_after": compaction.count_tool_calls(out.get("input") or [])}
+        return out, stats
+    if max_turns <= 0:
+        return upstream_body, {}
+    try:
+        limit = int(hard_limit) if hard_limit is not None else compaction.GATEWAY_CALL_LIMIT
+    except (TypeError, ValueError):
+        limit = compaction.GATEWAY_CALL_LIMIT
+    limit = max(1, min(limit, compaction.GATEWAY_CALL_LIMIT))
+    if compaction.is_compaction_request(items):
+        logger.info("星驰收到 compaction_trigger：原样透传，不做折叠")
+        runs = compaction.count_model_runs(items)
+        # Native compact is exempt from the ordinary fold target, but the full
+        # upstream budget still includes user and agent messages, not just calls.
+        stats = {"skipped": "compaction_trigger", "model_runs_before": runs,
+                 "model_runs_after": runs, "before": _count_model_turns(upstream_body),
+                 "after": _count_model_turns(upstream_body)}
+        if _count_model_turns(upstream_body) > limit:
+            stats["blocked_reason"] = "compaction_trigger_exceeds_limit"
+        return upstream_body, stats
+
+    base_digest = compaction.env_digest_chars()
+    block = compaction.env_block_calls()
+    step_turns = compaction.env_step_turns()
+    tail = compaction.env_tail_calls()
+    flatten_all = (compact_mode or compaction.env_mode()) == "flatten_all"
+    step_enabled = (not flatten_all and not aggressive and step_turns > 0
+                    and step_turns < max_turns and limit == compaction.GATEWAY_CALL_LIMIT)
+    if step_enabled:
+        # The raw-turn staircase has its own unit. Keep the configured recent
+        # call tail fixed instead of clamping it again to a dynamic target.
+        resolved_tail, resolved_block = max(0, tail), max(1, block)
+    else:
+        # A softer target/retry limit cannot revoke the configured native-call
+        # tail. Only coordinate the block unit; refuse if protection prevents
+        # a safe result rather than silently exposing recent tool receipts as text.
+        _, resolved_block = compaction.fold_settings(max_turns, tail, block)
+        resolved_tail = max(0, tail)
+    if (tail, block) != (resolved_tail, resolved_block):
+        logger.warning("星驰折叠配置已协调：turns=%d tail=%d->%d block=%d->%d",
+                       max_turns, tail, resolved_tail, block, resolved_block)
+    new_items, stats = compaction.fold_items(
+        items, max_calls=max_turns, tail_calls=resolved_tail,
+        block_calls=resolved_block, digest_chars=base_digest,
+        line_chars=compaction.env_line_chars(),
+        aggressive=aggressive, flatten_all=flatten_all, count_mode="turns",
+        step_turns=step_turns,
+        hard_limit=limit,
+    )
+    runs_before = compaction.count_model_runs(items)
+    runs_after = compaction.count_model_runs(new_items)
+    budget_before = _count_model_turns(upstream_body)
+    budget_after = compaction.count_model_turns(new_items, mode="turns")
+    stats.update(before=budget_before, after=budget_after,
+                 model_runs_before=runs_before, model_runs_after=runs_after,
+                 tool_calls_before=compaction.count_tool_calls(items),
+                 tool_calls_after=compaction.count_tool_calls(new_items))
+    if (stats.get("blocked_reason") and budget_before > compaction.GATEWAY_CALL_LIMIT
+            and (compact_mode or compaction.env_mode()) == "fold"
+            and not any(upstream_body.get(key) for key in (
+                "previous_response_id", "conversation", "conversation_id"))
+            and not compaction.validate(items)):
+        # Ordinary selection (including bounded rejection recovery) always runs
+        # first. A rich fallback has a separate native-user cost and never calls
+        # fold_items recursively. It uses the original complete valid history,
+        # targets the hard limit, and protects at least 65 native call receipts.
+        rich_items, rich_stats = compaction.fold_rich_items(
+            items, hard_limit=limit, tail_calls=max(65, resolved_tail),
+            digest_chars=base_digest, line_chars=compaction.env_line_chars())
+        if not rich_stats.get("blocked_reason") and rich_stats.get("folded"):
+            prior_reason = stats["blocked_reason"]
+            stats = {**stats, **rich_stats}
+            stats.pop("blocked_reason", None)
+            stats.pop("quota_unavailable", None)
+            stats.pop("quota_unavailable_reason", None)
+            new_items = rich_items
+            budget_after = compaction.count_model_turns(new_items, mode="turns")
+            runs_after = compaction.count_model_runs(new_items)
+            stats.update(after=budget_after, model_runs_after=runs_after,
+                         tool_calls_after=compaction.count_tool_calls(new_items),
+                         target=min(max_turns, limit),
+                         target_unmet=budget_after > min(max_turns, limit),
+                         fallback_target=limit, fallback_reason=prior_reason)
+            if stats.get("step_turns"):
+                stats["step_fallback"] = True
+        else:
+            stats.update(rich_fallback_attempted=True,
+                         rich_fallback_reason=rich_stats.get("blocked_reason"))
+    if stats.get("blocked_reason"):
+        # Archive caps constrain generated transcripts, not a valid unchanged
+        # request already within the hard limit. A soft target must not turn
+        # an optional archive into a permanent rejection (also with step=0).
+        if (budget_before <= limit and stats.get("blocked_reason") in (
+                "line_budget_exceeded", "digest_budget_exceeded")
+                and not compaction.validate(items)):
+            stats = {**stats, "forwarded_unfolded": True}
+            stats.pop("blocked_reason", None)
+            return upstream_body, stats
+        # 目标 90 是软目标；硬限是 100。请求本身 <=limit 时，
+        # “折不到 90”不应变成 422（图片/富工具输出会话会被永久拒绝）。
+        if budget_before <= limit and stats.get("blocked_reason") in (
+                "protected_turns_exceed_target", "native_validation_failed"):
+            stats = {**stats, "forwarded_unfolded": True}
+            stats.pop("blocked_reason", None)
+            return upstream_body, stats
+        return upstream_body, stats
+    if stats.get("quota_unavailable") and budget_before <= limit:
+        # A stepped fold is all-or-nothing. Inside the upstream hard limit,
+        # preserve the caller payload byte-for-byte when a full safe step
+        # cannot be formed; do not rebuild an equivalent body object below.
+        stats["forwarded_unfolded"] = True
+        return upstream_body, stats
+    if budget_after > limit:
+        # The folder must exhaust safe candidates before declaring protection.
+        if budget_before <= limit:
+            return upstream_body, {**stats, "after": budget_before, "folded": 0,
+                                   "forwarded_unfolded": True}
+        return upstream_body, {"before": budget_before, "after": budget_before, "folded": 0,
+            "model_runs_before": runs_before, "model_runs_after": runs_before,
+            "blocked_reason": "protected_turns_exceed_limit"}
+    if budget_after > min(max_turns, limit):
+        if budget_after <= limit:
+            # 原始请求 >100 时，软目标 90 达不到但已压到硬限内：允许发送。
+            out = dict(upstream_body)
+            out["input"] = new_items
+            return out, stats
+        if budget_before <= limit:
+            return upstream_body, {**stats, "after": budget_before, "folded": 0,
+                                   "forwarded_unfolded": True}
+        return upstream_body, {"before": budget_before, "after": budget_before, "folded": 0,
+            "model_runs_before": runs_before, "model_runs_after": runs_before,
+            "blocked_reason": "protected_turns_exceed_target"}
+    if not stats.get("folded"):
+        return upstream_body, stats
+    if compaction.validate(new_items):
+        if budget_before <= limit:
+            return upstream_body, {**stats, "after": budget_before, "folded": 0,
+                                   "forwarded_unfolded": True}
+        return upstream_body, {"blocked_reason": "native_validation_failed"}
+    out = dict(upstream_body)
+    out["input"] = new_items
+    return out, stats
+
+
+def _send_guard(upstream_body: dict, stats: dict, *, hard_limit: int | None = None) -> dict:
+    """Check the actual outgoing history independently of archival mode.
+
+    A native compact control exempts only the soft fold target, never the
+    complete weighted hard limit or known native dependency validation.
+    Successful requests retain the same history and statistics objects.
+    """
+    if stats.get("blocked_reason"):
+        return stats
+    try:
+        limit = int(hard_limit) if hard_limit is not None else compaction.GATEWAY_CALL_LIMIT
+    except (TypeError, ValueError):
+        limit = compaction.GATEWAY_CALL_LIMIT
+    limit = max(1, min(limit, compaction.GATEWAY_CALL_LIMIT))
+    if _count_model_turns(upstream_body) > limit:
+        return {**stats, "blocked_reason": "request_turn_limit_exceeded"}
+    items = upstream_body.get("input")
+    if (not isinstance(items, list) or not items
+            or any(not isinstance(item, dict) for item in items)
+            or compaction.validate(items)):
+        return {**stats, "blocked_reason": "native_validation_failed"}
+    # Native item references must resolve to one real native object. Neither
+    # a call_id, an archived JSON string, nor str(non-string-id) is a referent.
+    native_ids, references = {}, []
+    for item in items:
+        typ = str(item.get("type") or "").strip().lower()
+        value = item.get("id")
+        if typ == "item_reference":
+            references.append(value)
+        elif isinstance(value, str) and value.strip():
+            native_ids[value] = native_ids.get(value, 0) + 1
+    if any(not isinstance(value, str) or not value.strip()
+           or native_ids.get(value, 0) != 1 for value in references):
+        return {**stats, "blocked_reason": "unresolved_item_reference"}
+    return stats
+
+
+def _compact_fold(body: dict, limit: int, *, hard_limit: int | None = None,
+                  compact_mode: str = "fold", aggressive: bool = False) -> tuple[dict, dict]:
+    """Prepare the actual native history, then guard it in every mode."""
+    prepared = body
+    if isinstance(body.get("input"), str):
+        prepared = dict(body)
+        prepared["input"] = [{"type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": body["input"]}]}]
+    target = limit if compact_mode in {"fold", "flatten_all"} else 0
+    sent, stats = _fold_body(prepared, target, hard_limit=hard_limit,
+                             compact_mode=compact_mode, aggressive=aggressive)
+    return sent, _send_guard(sent, stats, hard_limit=hard_limit)
+
+
+def _compaction_response_header(original: dict, sent: dict) -> dict[str, str]:
+    """Retain the original PR receipt for explicit positive TURNS or MODE opt-in."""
+    mode, _target = _compaction_policy()
+    if compact_turns_limit() <= 0 and mode not in {"fold", "flatten_all"}:
+        return {}
+    return {COMPACTION_HEADER: "%d/%d" % (_count_model_turns(sent), _count_model_turns(original))}
+
+
+async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
+                                    compact_mode: str = "fold"):
+    """Keep bounded same-account retries, with safety and progress before each send."""
+    packed, stats = _compact_fold(body, turn_limit, compact_mode=compact_mode)
+    if stats.get("blocked_reason"):
+        raise CompactionBlocked(stats["blocked_reason"])
+    send_limit = compaction.GATEWAY_CALL_LIMIT
+    for attempt in range(MAX_TIGHTEN + 1):
+        stats = _send_guard(packed, stats, hard_limit=send_limit)
+        if stats.get("blocked_reason"):
+            raise CompactionBlocked(stats["blocked_reason"])
+        try:
+            resp = await asyncio.to_thread(client.open_stream, "/v1/responses", packed, key)
+            return resp, packed
+        except client.UpstreamError as exc:
+            reported = compaction.parse_upstream_reported_turns(exc.body) or 0
+            if (compact_mode not in {"fold", "flatten_all"} or turn_limit <= 0
+                    or exc.status != 400 or attempt >= MAX_TIGHTEN or reported <= 0):
+                raise
+            sent = _count_model_turns(packed)
+            budget = max(1, min(turn_limit, reported, sent or reported) // 2)
+            tighter, tighter_stats = _compact_fold(body, budget, hard_limit=budget,
+                compact_mode=compact_mode, aggressive=True)
+            if tighter_stats.get("blocked_reason") or _count_model_turns(tighter) >= sent:
+                raise
+            packed, stats, send_limit = tighter, tighter_stats, budget
+    raise RuntimeError("unreachable")
 
 
 async def _open_upstream(key: str, body: dict):
-    """打开上游流；被「会话轮次上限」拒绝时折叠历史后重开。
+    """Single guarded history boundary; default off is lossless, not legacy packing.
 
-    星驰的 `/v1/responses` 没有服务端会话（`previous_response_id` 不可用），
-    它按**本次请求体里的条目数**现数轮次：一条工具密集的任务，`user` 消息只有
-    1 条，但 `function_call` 条目早就破百，client 看到的就是「当前会话已回复
-    100 轮」——跑到一半突然不能调工具，只能文字回复。
-
-    这里做两件事（细节见 `services/history.py`）：
-
-    1. 发之前先按预算折叠（默认 90 条），把较早的历史原样封进一条 user 消息；
-    2. 万一仍被拒，从上游报错里读出它数的数字，把预算折半再发一次。
-
-    返回 `(resp, 实际发送的 body)` —— 后者可能已被折叠，排障时对得上账。
+    Explicit MODE/MODE_FILE or positive TURNS selects folding. Off/shadow keep
+    valid history native and reject unsafe/over-budget history before any send.
+    SSE and Chat conversion remain outside this history-only change.
     """
-    packed = history.pack(body)
-    for attempt in range(MAX_TIGHTEN + 1):
-        try:
-            resp = await asyncio.to_thread(
-                client.open_stream, "/v1/responses", packed, key
-            )
-            return resp, packed
-        except client.UpstreamError as exc:
-            # 只有 400 且错误里确实有轮次数字时才值得折；其余照原样抛给上层
-            stricter = (history.tighten(exc.body, packed)
-                        if exc.status == 400 and attempt < MAX_TIGHTEN else None)
-            if stricter is None:
-                raise
-            packed = stricter
-    raise RuntimeError("unreachable")
+    if any(body.get(name) for name in ("previous_response_id", "conversation", "conversation_id")):
+        raise CompactionBlocked("stateful_history_unsupported")
+    mode, target = _compaction_policy()
+    return await _open_upstream_compaction(key, body, target, compact_mode=mode)
+
+
+# True requires a callable; False requires an exported value. Tests prove that
+# this explicit contract covers every compaction reference in this module.
+_COMPACTION_API_CONTRACT = {
+    "GATEWAY_CALL_LIMIT": False,
+    "count_model_turns": True,
+    "count_model_runs": True,
+    "count_tool_calls": True,
+    "env_mode": True,
+    "env_turns": True,
+    "env_digest_chars": True,
+    "env_block_calls": True,
+    "env_step_turns": True,
+    "env_tail_calls": True,
+    "env_line_chars": True,
+    "normalize_native_history": True,
+    "is_compaction_request": True,
+    "fold_settings": True,
+    "fold_items": True,
+    "fold_rich_items": True,
+    "parse_upstream_reported_turns": True,
+    "validate": True,
+}
+
+
+def validate_compaction_api() -> tuple[str, ...]:
+    """Check required exports and turn semantics without reading source files."""
+    invalid = sorted(name for name, must_call in _COMPACTION_API_CONTRACT.items()
+                     if not hasattr(compaction, name)
+                     or must_call and not callable(getattr(compaction, name)))
+    if invalid:
+        raise RuntimeError("xingchi compaction API missing/noncallable: " + ", ".join(invalid))
+    probes = [({"role": "user"}, 1), ({"type": "agent_message"}, 1),
+              ({"type": "function_call"}, 1), ({"type": "custom_tool_call"}, 1),
+              ({"role": "developer"}, 0), ({"role": "assistant"}, 0),
+              ({"type": "reasoning"}, 0), ({"type": "function_call_output"}, 0)]
+    if any(compaction.count_model_turns([item], mode="turns") != expected for item, expected in probes):
+        raise RuntimeError("xingchi compaction.count_model_turns turns contract is incomplete")
+    return tuple(sorted(_COMPACTION_API_CONTRACT))
 
 
 async def _forward(request, path: str, body: dict, *, mode: str) -> object:
@@ -534,16 +1917,40 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
     tried: set[int] = set()
     last_error = None
     started = time.perf_counter()
-    session_key = _session_key_of(request, body)
+    observation, observation_deferred = None, False
+
+    def failed(status: int, code: str, message: str, *, typ: str = "api_error",
+               param: str | None = None) -> JSONResponse:
+        """先落观测再返回错误；错误响应体与不观测时完全一致。"""
+        observe.safe(observation, "finish", "http_error", http_status=status, error_kind=code)
+        return _err(status, code, message, typ=typ, param=param)
+
     try:
+        if mode == "chat":
+            try:
+                prepared_chat = chat_to_responses(body)
+            except _ChatConversionError as exc:
+                return failed(422, "chat_conversion_unsupported", str(exc),
+                              typ="invalid_request_error", param=exc.param)
+        session_key = _session_key_of(request, body)
+        # 观测是旁路：只记有界元数据，任何失败都在 observe.safe 里被吞掉。
+        observation = observe.start(session_key, mode=mode, stream=bool(body.get("stream")))
+        observe.safe(observation, "request", {
+            "model": body.get("model"),
+            "stream": bool(body.get("stream")),
+            "tools": len(body.get("tools") or []),
+            "body": observe.body_stats(body.get("input") if isinstance(body.get("input"), list)
+                                       else body.get("messages") or []),
+        })
+
         for _ in range(MAX_ATTEMPTS):
             acc = xaccounts.pick(db, exclude=tried, session_key=session_key)
             if acc is None:
                 if last_error:
-                    return _err(503, "no_account", f"星驰号池无可用账号：{last_error}")
-                return _err(503, "no_account",
-                            "星驰号池为空、全部在冷却、或并发槽已满（每号同时只接 "
-                            f"{xaccounts.account_inflight_limit()} 个请求）")
+                    return failed(503, "no_account", f"星驰号池无可用账号：{last_error}")
+                return failed(503, "no_account",
+                              "星驰号池为空、全部在冷却、或并发槽已满（每号同时只接 "
+                              f"{xaccounts.account_inflight_limit()} 个请求）")
             tried.add(acc.id)
             info = xaccounts.export_record(acc)
             key = info.get("key")
@@ -554,14 +1961,17 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
             model = body.get("model") or "gpt-6.1-sol"
             upstream_body = dict(body)
             if mode == "chat":
-                upstream_body = chat_to_responses(body)
+                upstream_body = copy.deepcopy(prepared_chat)
                 upstream_body["model"] = model
                 # 强制上游走流式：chat 侧要按事件翻译，非 SSE 的整段 JSON 没法转。
                 # 客户端要非流式时在下面聚合，不把这条约束外泄。
                 upstream_body["stream"] = True
+            request_body = upstream_body
             try:
+                observe.safe(observation, "attempt")
                 resp, upstream_body = await _open_upstream(key, upstream_body)
             except client.UpstreamError as exc:
+                observe.safe(observation, "upstream_error", exc.status)
                 last_error = f"{exc.status} {exc.body[:120]}"
                 if exc.status in _SWITCH_STATUS:
                     xaccounts.cooldown(db, acc, 10, last_error)
@@ -569,10 +1979,16 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
                     continue
                 xaccounts.release(acc.id)
                 if exc.status == 400 and "client_not_allowed" in exc.body:
-                    return _err(403, "client_not_allowed", "上游要求 Codex 客户端指纹")
-                return _err(exc.status if exc.status >= 400 else 502,
-                            "upstream_error", exc.body[:400] or "upstream error")
+                    return failed(403, "client_not_allowed", "上游要求 Codex 客户端指纹")
+                return failed(exc.status if exc.status >= 400 else 502,
+                              "upstream_error", exc.body[:400] or "upstream error")
+            except CompactionBlocked as exc:
+                xaccounts.release(acc.id)
+                return failed(422, "compaction_unsupported",
+                              "无法安全折叠此请求（" + str(exc)
+                              + "）；原始历史未发送、未裁剪，请先生成可核验的检查点。")
             except Exception as exc:  # noqa: BLE001
+                observe.safe(observation, "transport_error", exc, stage="connect")
                 last_error = str(exc)[:160]
                 xaccounts.cooldown(db, acc, 3, last_error)
                 xaccounts.release(acc.id)
@@ -580,36 +1996,62 @@ async def _forward(request, path: str, body: dict, *, mode: str) -> object:
 
             xaccounts.mark_used(db, acc)
             xaccounts.sticky_set(session_key, acc.id)
+            fold_headers = _compaction_response_header(request_body, upstream_body)
             usage_sink: dict = {}
+            response_state: dict = {}
             if not body.get("stream"):
                 try:
-                    raw = await asyncio.to_thread(_drain, resp)
-                    out = _aggregate(raw, body, mode, model, usage_sink)
+                    raw = await asyncio.to_thread(_drain, resp, response_state=response_state,
+                                                  usage_sink=usage_sink, observation=observation)
+                    observe.safe(observation, "feed_response", raw)
+                    out = _aggregate(raw, body, mode, model, usage_sink, response_state=response_state)
                     # 非流式也要回执「这次用的哪个号」，否则并发验证与排障都看不见
                     out.headers["X-Xingchi-Account"] = str(acc.id)
                     out.headers["X-Xingchi-Round"] = str(xaccounts.export_record(acc).get("round_used") or 0)
                     out.headers["X-Xingchi-Inflight"] = str(xaccounts.inflight_of(acc.id))
-                    _bill(request, acc, model, usage_sink, started=started)
+                    out.headers.update(fold_headers)
+                    _bill(request, acc, model, usage_sink, started=started,
+                          error=response_state.get("error_kind", ""))
+                    observe.safe(observation, "finish",
+                                 "http_error" if out.status_code >= 400 else "eof",
+                                 http_status=out.status_code, error_kind=response_state.get("error_kind", ""))
                     return out
+                except (OSError, TimeoutError) as exc:
+                    # 只补一条观测，异常照原样抛出，槽位仍由下面的 finally 释放。
+                    observe.safe(observation, "transport_error", exc, stage="drain")
+                    raise
                 finally:
                     xaccounts.release(acc.id)
 
-            def _finish(_acc_id: int = acc.id, _acc=acc, _usage=usage_sink) -> None:
+            def _finish(_acc_id: int = acc.id, _acc=acc, _usage=usage_sink,
+                        _state=response_state) -> None:
                 # 流真正结束才记账 + 放槽：中途断开也要落一行，否则额度消耗看不见
                 try:
                     _bill(request, _acc, model, _usage, started=started,
+                          error=_state.get("error_kind", ""),
                           latency_ms=int((time.perf_counter() - started) * 1000))
                 finally:
                     xaccounts.release(_acc_id)
 
+            observation_deferred = True
             return StreamingResponse(
                 _relay(resp, mode=mode, model=model, usage_sink=usage_sink,
-                       on_close=_finish),
+                       on_close=_finish, observation=observation, response_state=response_state,
+                       chat_include_usage=mode == "chat" and (body.get("stream_options") or {}).get("include_usage") is True),
                 media_type="text/event-stream",
                 headers={"Cache-Control": "no-store",
                          "X-Xingchi-Account": str(acc.id),
-                         "X-Xingchi-Inflight": str(xaccounts.inflight_of(acc.id))})
+                         "X-Xingchi-Inflight": str(xaccounts.inflight_of(acc.id)),
+                         **fold_headers})
+    except asyncio.CancelledError:
+        observe.safe(observation, "finish", "cancelled")
+        raise
+    except BaseException:
+        observe.safe(observation, "finish", "error")
+        raise
     finally:
+        if not observation_deferred:
+            observe.safe(observation, "finish", "eof")
         db.close()
 
 
@@ -651,3 +2093,6 @@ async def dispatch(request, path: str):
     if path == "/v1/chat/completions":
         return await _forward(request, path, body, mode="chat")
     return _err(404, "not_found", f"unsupported path {path}")
+
+
+validate_compaction_api()

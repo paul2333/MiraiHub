@@ -3,8 +3,14 @@
     GET  /api/xingchi/status            平台 + 浏览器 + 并发配置状态
     GET  /api/xingchi/concurrency       读并发配置
     PUT  /api/xingchi/concurrency       改并发配置（改完立刻生效，不用重启）
+    POST /api/xingchi/login-capture   打开独立无痕浏览器，登录后抓取账号/key
+    POST /api/xingchi/open-site       无痕打开登录页，可预填已存账号（不提交）
     POST /api/xingchi/batch-register    批量注册（走通用 jobrunner，前端有进度条）
-    POST /api/xingchi/checkin-all       全部签到领额度
+    POST /api/xingchi/checkin-all       一键签到（全部账号，只签到）
+    POST /api/xingchi/redeem-all        一键兑奖（转盘 + 宝箱）
+    POST /api/xingchi/redeem/{id}       单号兑奖（同步，短任务）
+    GET  /api/xingchi/reward-status     账号奖励现状（签到/次数/余额/上次错误）
+    GET  /api/xingchi/reward-events     奖励动作流水（签到/抽奖/开盒）
     POST /api/xingchi/refresh-all       全部刷新（token + 余额）
     POST /api/xingchi/provision-all     全部补建 key
     POST /api/xingchi/reset-rounds      清零本轮轮次计数
@@ -45,6 +51,9 @@ from admin.models import Account
 from admin.platform.xingchi import platform_gateway as pg
 from admin.platform.xingchi.services import accounts as xaccounts
 from admin.platform.xingchi.services import browser as xbrowser
+from admin.platform.xingchi.services import login_capture as xlogin
+from admin.platform.xingchi.services import open_site as xopen
+from admin.platform.xingchi.services import rewards as xrewards
 from admin.security import require_admin
 
 logger = logging.getLogger("admin.platform.xingchi.routers")
@@ -57,10 +66,25 @@ _REGISTER_LOCK = threading.Lock()
 
 class BatchRegisterBody(BaseModel):
     count: int = Field(default=1, ge=1, le=50)
-    email_digits: int = Field(default=10, ge=4, le=12)
+    email_digits: int = Field(default=0, ge=0, le=12,
+                              description="邮箱号段位数；0 = 每次在 7~10 位之间随机")
     email_suffix: str = Field(default="@qq.com")
     password: str | None = None
     provision: bool = Field(default=True, description="建号后自动签到 + 建 key")
+
+
+class AutofillBody(BaseModel):
+    """「边封边蹬」可改字段（只传要改的）。"""
+
+    enabled: bool | None = Field(default=None, description="开关：关掉就不再自动建号")
+    target: int | None = Field(default=None, ge=1, le=200, description="维持多少个真实可用号")
+    max_per_round: int | None = Field(default=None, ge=1, le=50, description="单次最多补几个")
+    min_interval_s: int | None = Field(default=None, ge=0, le=86400,
+                                       description="两次补号最小间隔（秒）")
+    cleanup_inactive: bool | None = Field(
+        default=None, description="补号时顺手清理被上游停用的号")
+    cleanup_mode: str | None = Field(
+        default=None, description="disable=标停用（可逆）/ delete=直接删")
 
 
 class ConcurrencyBody(BaseModel):
@@ -76,6 +100,25 @@ class AccountConcurrencyBody(BaseModel):
         default=None, ge=1, le=50,
         description="单号覆盖值；null = 跟随统一设置",
     )
+
+
+class LoginCaptureBody(BaseModel):
+    """浏览器登录抓取：account_id 存在时是重新登录；mode=register 是单次随机注册。"""
+    account_id: int | None = None
+    email: str | None = None
+    mode: str = Field(default="login", pattern="^(login|register)$")
+    password: str | None = None
+
+
+class RedeemBody(BaseModel):
+    """一键兑奖的开关。默认两样都开，只消耗站点**已经发放**的次数。"""
+
+    draw: bool = Field(default=True, description="抽完可用转盘次数")
+    box: bool = Field(default=True, description="开完可用盲盒")
+    max_draws: int | None = Field(default=None, ge=1, le=xrewards.MAX_DRAWS_PER_RUN,
+                                 description="本轮最多抽几次（默认/上限 20）")
+    max_boxes: int | None = Field(default=None, ge=1, le=xrewards.MAX_BOXES_PER_RUN,
+                                  description="本轮最多开几个（默认/上限 20）")
 
 
 # ---------------------------------------------------------------------------
@@ -135,6 +178,57 @@ def concurrency_put(body: ConcurrencyBody, _=Depends(require_admin)):
     return {"ok": True, "account_inflight": value, "cleared_overrides": cleared}
 
 
+# ---------------------------------------------------------------------------
+# 边封边蹬（自动补号）—— 只针对星驰
+# ---------------------------------------------------------------------------
+@router.get("/autofill")
+def autofill_get(probe: bool = False, _=Depends(require_admin)):
+    """「边封边蹬」配置 + 当前可用数。
+
+    `probe=1` 走**真实探活**（每个 active 号的 key 打一次上游 /v1/models），
+    慢但准；默认只读 DB 的 usable —— 账号被上游 `USER_INACTIVE` 时后者会虚高。
+    """
+    db = SessionLocal()
+    try:
+        cfg = xaccounts.get_autofill_config(db)
+        db_usable = len(xaccounts.usable(db))
+        out = {
+            "ok": True,
+            "config": cfg,
+            "usable_db": db_usable,
+            "accounts": len(xaccounts.list_accounts(db)),
+            "gap": max(0, cfg["target"] - db_usable),
+            "task": "xingchi_autofill",
+            "note": "可用数默认取 DB 口径；probe=1 是真实探活口径。",
+        }
+        if probe:
+            out["probe"] = xaccounts.probe_usability(db)
+            out["usable"] = out["probe"]["usable"]
+            out["gap"] = max(0, cfg["target"] - out["usable"])
+        else:
+            out["usable"] = db_usable
+        return out
+    finally:
+        db.close()
+
+
+@router.put("/autofill")
+def autofill_put(body: AutofillBody, _=Depends(require_admin)):
+    """改「边封边蹬」配置（开关 / 目标数 / 单次上限 / 最小间隔 / 清理策略）。改完立刻生效。"""
+    db = SessionLocal()
+    try:
+        cfg = xaccounts.set_autofill_config(db, body.model_dump(exclude_none=True))
+        return {"ok": True, "config": cfg}
+    finally:
+        db.close()
+
+
+@router.post("/autofill/run")
+def autofill_run(_=Depends(require_admin)):
+    """立刻跑一轮边封边蹬（同步）：探活 → 清死号 → 不够就建号 → 再探活。"""
+    return {"ok": True, **_run_autofill()}
+
+
 @router.put("/accounts/{account_id}/concurrency")
 def account_concurrency_put(account_id: int, body: AccountConcurrencyBody,
                             _=Depends(require_admin)):
@@ -189,6 +283,43 @@ def browser_start(_=Depends(require_admin)):
         raise HTTPException(500, f"浏览器启动失败：{exc}") from exc
 
 
+class OpenSiteBody(BaseModel):
+    """无痕打开登录页；选定账号时仅预填已存邮箱和密码。"""
+
+    account_id: int | None = None
+
+
+@router.post("/open-site")
+def open_site(body: OpenSiteBody | None = None, _=Depends(require_admin)):
+    """独立无痕窗口，只预填、不提交、不抓登录态或修改账号。"""
+    email = password = None
+    if body is not None and body.account_id is not None:
+        db = SessionLocal()
+        try:
+            acc = db.get(Account, int(body.account_id))
+            if acc is None or acc.platform != xaccounts.PLATFORM:
+                raise HTTPException(404, "账号不存在")
+            info = xaccounts._load(acc)
+            info = info if isinstance(info, dict) else {}
+            email = info.get("email") or acc.uid
+            password = info.get("password")
+            if not isinstance(email, str) or not isinstance(password, str) or not email.strip() or not password:
+                return {"ok": False, "url": xopen.LOGIN_URL, "private": True, "prefilled": False,
+                        "code": "saved_credentials_missing",
+                        "error": "该账号没有完整的已存邮箱和密码，无法预填"}
+            email = email.strip()
+        finally:
+            db.close()
+    try:
+        return xopen.open_window(email=email, password=password)
+    except xopen.OpenSiteError as exc:
+        return {"ok": False, "url": xopen.LOGIN_URL, "private": True, "prefilled": False,
+                "code": exc.code, "error": str(exc)}
+    except Exception:  # Exception messages may contain CDP expressions or secrets.
+        return {"ok": False, "url": xopen.LOGIN_URL, "private": True, "prefilled": False,
+                "code": "private_browser_failed", "error": "无痕浏览器打开或预填失败，未确认完成"}
+
+
 # ---------------------------------------------------------------------------
 # 批量注册
 # ---------------------------------------------------------------------------
@@ -237,7 +368,11 @@ def _register_worker(job: jobrunner.Job, body: BatchRegisterBody) -> dict:
             job.beat("正在过 Turnstile")
             item: dict = {}
             try:
-                reg = xbrowser.register_one(page, password=body.password)
+                # 邮箱位数按请求体走：0 = 7~10 位随机（站方不校验号段）
+                reg = xbrowser.register_one(
+                    page,
+                    email=xbrowser._random_email(body.email_digits, body.email_suffix),
+                    password=body.password)
                 item.update({"email": reg["email"], "state": "ok", "user_id": reg.get("user_id")})
                 db = SessionLocal()
                 try:
@@ -274,6 +409,104 @@ def _register_worker(job: jobrunner.Job, body: BatchRegisterBody) -> dict:
     return {"ok": ok, "failed": failed, "total": body.count}
 
 
+class _NullJob:
+    """给定时任务用的空 job：`_register_worker` 只用这几个回调报进度。"""
+
+    def set_phase(self, *_a, **_k) -> None:
+        pass
+
+    def beat(self, *_a, **_k) -> None:
+        pass
+
+    def add_item(self, *_a, **_k) -> None:
+        pass
+
+
+def _run_autofill() -> dict:
+    """边封边蹬：**先清死号，再按缺口补号**。只针对星驰。
+
+    一轮做三件事：
+      1. 真实探活（每个 active 号的 key 打一次上游 /v1/models）；
+      2. 把被上游标成 `USER_INACTIVE` 或压根没有 key 的号清掉
+         （`cleanup_mode=disable` 标停用、`delete` 直接删）；
+      3. 清完如果可用数仍低于 `target`，按缺口自动建号。
+
+    控制台配置见 `xingchi:autofill`（`GET/PUT /api/xingchi/autofill`）。
+    定时跑（`xingchi_autofill`）与手动跑（`POST /api/xingchi/autofill/run`）
+    走同一套逻辑。
+    """
+    import time as _time
+
+    gap = 0
+    usable = 0
+    cleaned = {"mode": "disable", "disabled": 0, "deleted": 0, "accounts": []}
+
+    db = SessionLocal()
+    try:
+        cfg = xaccounts.get_autofill_config(db)
+        if not cfg["enabled"]:
+            return {"skipped": "disabled",
+                    "hint": "在控制台把「边封边蹬」打开才会自动清理与建号"}
+
+        probe = xaccounts.probe_usability(db)
+        usable = probe["usable"]
+
+        # ---- 1) 先清死号：被上游停用的 + 没有 key 的
+        if cfg.get("cleanup_inactive", True):
+            dead = list(probe.get("inactive_ids") or []) + list(probe.get("no_key_ids") or [])
+            if dead:
+                cleaned = xaccounts.cleanup_inactive_accounts(
+                    db, dead, mode=cfg.get("cleanup_mode") or "disable")
+
+        # ---- 2) 够数就收工
+        if usable >= cfg["target"]:
+            return {"cleaned": cleaned, "usable": usable, "target": cfg["target"],
+                    "skipped": "enough"}
+
+        # ---- 3) 按缺口补号（带节流）
+        gap = min(cfg["max_per_round"], cfg["target"] - usable)
+        waited = _time.time() - float(cfg.get("last_register_at") or 0)
+        if cfg["min_interval_s"] and waited < cfg["min_interval_s"]:
+            return {"cleaned": cleaned, "usable": usable, "target": cfg["target"],
+                    "skipped": "throttled",
+                    "retry_in_s": int(cfg["min_interval_s"] - waited)}
+    finally:
+        db.close()
+
+    if gap <= 0:
+        return {"cleaned": cleaned, "usable": usable, "skipped": "no_gap"}
+
+    # 先记「本轮尝试过」：建号失败（浏览器起不来 / 锁被占）也要受节流约束，
+    # 否则调度器每轮都会重试，浏览器一遍遍起不来会刷屏并拖慢整机。
+    db = SessionLocal()
+    try:
+        xaccounts.touch_autofill_register_at(db)
+    finally:
+        db.close()
+
+    body = BatchRegisterBody(count=gap, provision=True)
+    try:
+        created = _register_worker(_NullJob(), body)
+    except Exception as exc:  # noqa: BLE001 - 锁被占 / 浏览器起不来都只是本轮失败
+        return {"cleaned": cleaned, "usable_before": usable, "requested": gap,
+                "error": str(exc)[:200]}
+
+    db = SessionLocal()
+    try:
+        after = xaccounts.probe_usability(db)
+    finally:
+        db.close()
+    return {
+        "cleaned": cleaned,
+        "usable_before": usable,
+        "requested": gap,
+        "created": created,
+        "usable_after": after["usable"],
+        "target": cfg["target"],
+        "details": after["details"],
+    }
+
+
 @router.post("/batch-register")
 def batch_register(body: BatchRegisterBody, _=Depends(require_admin)):
     key = f"xingchi-register-{uuid.uuid4().hex[:8]}"
@@ -283,6 +516,24 @@ def batch_register(body: BatchRegisterBody, _=Depends(require_admin)):
 
     job = jobrunner.RUNNER.start(key, body.count, worker, title="批量注册账号（星驰公益站）")
     return {"ok": True, "job_id": job.id, "total": body.count}
+
+
+@router.post("/login-capture")
+def login_capture(body: LoginCaptureBody | None = None, _=Depends(require_admin)):
+    """打开独立无痕浏览器：手动登录，或单次随机注册，成功后抓取账号并建 key。"""
+    body = body or LoginCaptureBody()
+    key = f"xingchi-login-{uuid.uuid4().hex[:8]}"
+
+    def worker(job: jobrunner.Job) -> dict:
+        return xlogin.capture(job, account_id=body.account_id,
+                              email_hint=body.email or "",
+                              mode=body.mode, password_hint=body.password or "")
+
+    title = "浏览器随机注册（星驰）" if body.mode == "register" else "浏览器登录抓取（星驰）"
+    job = jobrunner.RUNNER.start(key, 1, worker, title=title)
+    return {"ok": True, "job_id": job.id, "total": 1,
+            "login_url": xlogin.REGISTER_URL if body.mode == "register" else xlogin.LOGIN_URL,
+            "mode": body.mode}
 
 
 # ---------------------------------------------------------------------------
@@ -320,34 +571,133 @@ def _bulk_job(title: str, fn) -> dict:
     return {"ok": True, "job_id": job.id, "total": len(ids)}
 
 
+def _active_ids() -> list[int]:
+    """所有 active 的星驰账号 id（批量任务的 total 与逐号循环都用它）。"""
+    db = SessionLocal()
+    try:
+        return [a.id for a in xaccounts.list_accounts(db) if a.status == "active"]
+    finally:
+        db.close()
+
+
+def _rewards_job(title: str, *, trigger: str, key: str, checkin_only: bool = False,
+                 checkin: bool = True, draw: bool = True, box: bool = True,
+                 max_draws: int | None = None,
+                 max_boxes: int | None = None) -> dict:
+    """把一轮奖励跑批包成控制台 job（进度条复用 `/api/accounts/job/{id}`）。
+
+    `key` 用**稳定**名字（`xingchi-checkin` / `xingchi-redeem`）：
+    连点两次按钮时 `jobrunner` 会把第二个请求并到正在跑的那个 job 上，
+    而不是再起一批并发去打上游。
+    """
+    ids = _active_ids()
+    # 号间隔：reward 跑批默认 2 号并发连打，控制台这个按钮同样是「一次性打整个
+    # 号池」，会和定时任务一样撞站点出口 IP 频控（39 个号 → 尾部 refresh 429）。
+    # 间隔沿用上游同一份 `XINGCHI_CHECKIN_GAP`（`pg.checkin_gap()`，设 0 关掉）；
+    # 有间隔时降到单并发，间隔才真的是「按号」而不是「按批」。
+    gap = pg.checkin_gap() if checkin else 0.0
+
+    def worker(job: jobrunner.Job) -> dict:
+        paced = {"n": 0}
+
+        def on_item(item: dict) -> None:
+            checkin_info = item.get("checkin") or {}
+            status = str(checkin_info.get("status") or "")
+            job.add_item({
+                "id": item.get("account_id"),
+                "email": item.get("email") or "",
+                "state": "ok" if item.get("ok") else "error",
+                "checkin": status,
+                "amount": checkin_info.get("amount"),
+                "drawn": item.get("drawn") or 0,
+                "boxes": item.get("boxes_opened") or 0,
+                "balance": item.get("balance"),
+                "error": (item.get("error") or "")[:200],
+            })
+            paced["n"] += 1
+            # 按号限速：单并发下这一跳就是「下一个号启动之前」。上游复盘是
+            # 39 个号连打 → 尾部 9 个全是 refresh 429，所以留 gap + 抖动。
+            if gap and paced["n"] < len(ids):
+                time.sleep(gap + random.random())
+
+        return xrewards.run_all(
+            trigger, account_ids=ids, checkin_only=checkin_only,
+            checkin=checkin, draw=draw, box=box,
+            max_draws=max_draws or xrewards.MAX_DRAWS_PER_RUN,
+            max_boxes=max_boxes or xrewards.MAX_BOXES_PER_RUN,
+            on_item=on_item,
+            concurrency=1 if gap else xrewards.RUN_CONCURRENCY)
+
+    job = jobrunner.RUNNER.start(key, len(ids), worker, title=title)
+    return {"ok": True, "job_id": job.id, "total": len(ids), "key": key}
+
+
 @router.post("/checkin-all")
 def checkin_all(_=Depends(require_admin)):
-    # 号间隔：定时任务那边已经限速（`_Ops.checkin`），但控制台这个按钮是直接
-    # 连打整个号池，同样会撞站点出口 IP 频控（39 个号 → 尾部全是 refresh 429）。
-    # 两条入口共用 `pg.checkin_with_retry` + 同一个 `XINGCHI_CHECKIN_GAP`。
-    paced = {"first": True}
+    """一键签到：只读签到状态、未签才签。不发签到以外的请求（不抽奖/不开盒）。
 
-    def one(db, aid, item):
-        if not paced["first"]:
-            time.sleep(pg.checkin_gap() + random.random())
-        paced["first"] = False
-        acc = db.get(Account, aid)
-        r = pg.checkin_with_retry(acc, db)
-        if r.get("new_refresh"):
-            info = json.loads(acc.auth_json or "{}")
-            info["refresh_token"] = r["new_refresh"]
-            info["token_updated_at"] = int(time.time() * 1000)
-            acc.auth_json = json.dumps(info, ensure_ascii=False)
-        if r.get("balance") is not None:
-            acc.balance_remain = int(round(float(r["balance"])))
-            acc.balance_total = acc.balance_remain
-        db.add(acc)
-        db.commit()
-        item.update({"state": "ok" if r.get("ok") else "error",
-                     "amount": r.get("amount"), "balance": acc.balance_remain,
-                     "already": bool(r.get("already")), "error": r.get("error", "")})
+    号间隔统一在 `_rewards_job()` 里施加：它走 `pg.checkin_gap()`，
+    即上游那份 `XINGCHI_CHECKIN_GAP`，和定时任务、行菜单单号签到共用同一口。
+    """
+    return _rewards_job("全部签到（星驰公益站）", trigger="checkin",
+                        key="xingchi-checkin", checkin_only=True)
 
-    return _bulk_job("全部签到（星驰公益站）", one)
+
+@router.post("/redeem-all")
+def redeem_all(body: RedeemBody | None = None, _=Depends(require_admin)):
+    """一键兑奖：把**已经发下来**的转盘次数抽完、盲盒开完（job 进度）。
+
+    不充值、不拿余额换次数；`LOTTERY_BUSY` 只退避 5 分钟，不重试风暴。
+    """
+    body = body or RedeemBody()
+    return _rewards_job("一键兑奖（星驰：转盘 + 宝箱）", trigger="redeem",
+                        key="xingchi-redeem", checkin=False,
+                        draw=body.draw, box=body.box,
+                        max_draws=body.max_draws, max_boxes=body.max_boxes)
+
+
+@router.post("/redeem/{account_id}")
+def redeem_one(account_id: int, body: RedeemBody | None = None,
+               _=Depends(require_admin)):
+    """单号兑奖（同步返回，通常 1~20 秒）。
+
+    比全量 job 短得多，所以直接同步返回逐次结果；要「点一下全跑完」用
+    `/redeem-all` 拿 job_id 看进度。
+    """
+    body = body or RedeemBody()
+    result = xrewards.run_account(
+        account_id, "redeem", checkin=False, draw=body.draw, box=body.box,
+        max_draws=body.max_draws or xrewards.MAX_DRAWS_PER_RUN,
+        max_boxes=body.max_boxes or xrewards.MAX_BOXES_PER_RUN)
+    if result.get("missing"):
+        raise HTTPException(404, "账号不存在")
+    return {"ok": bool(result.get("ok")), **result}
+
+
+@router.get("/reward-status")
+def reward_status(account_id: int | None = None, _=Depends(require_admin)):
+    """账号奖励现状（签到/可用次数/盲盒/余额/上次错误）。
+
+    `claimed_today` 以**站点 today** 为准（+08），不是本机日期：跨零点时
+    本地已经是第二天而站点还在前一天，用本地日期会把「今天已签」显示成「未签」。
+    """
+    db = SessionLocal()
+    try:
+        return {"items": xrewards.reward_status(db, account_id=account_id)}
+    finally:
+        db.close()
+
+
+@router.get("/reward-events")
+def reward_events(account_id: int | None = None, limit: int = 50,
+                  _=Depends(require_admin)):
+    """奖励动作流水（签到 / 抽奖 / 开盒），按时间倒序，最多 500 条。"""
+    db = SessionLocal()
+    try:
+        return {"items": xrewards.reward_events(db, account_id=account_id,
+                                                limit=limit)}
+    finally:
+        db.close()
 
 
 @router.post("/refresh-all")

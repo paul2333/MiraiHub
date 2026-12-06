@@ -92,6 +92,9 @@ scripts/*.py
 # 例外：Android 签名身份管理是 build_android.py 的**硬依赖** ——
 # 漏了它，全新克隆的仓库一打包就 ImportError（不再是「少个工具」）。
 !scripts/android_signing.py
+# 例外：docker 首启的 prod 必填项生成器 —— DEPLOY.md 的标准部署和
+# compose / env_guard 的报错信息都指向它。不入库 = 文档里的命令跑不起来。
+!scripts/docker_env.py
 
 # ===== 强制保留（即便以点开头也要提交） =====
 !.gitignore
@@ -174,6 +177,8 @@ docs/**
 # 但**锁真实 bug 的回归用例必须入库**，否则改动静默把它吞掉时毫无知觉。
 !tests/
 tests/*
+# 包初始化文件必须入库：两个用例写着 `from tests import assert_test_database`
+!tests/__init__.py
 !tests/test_android_signing.py
 !tests/test_qimei_rotation.py
 !tests/test_anthropic_tool_result_image.py
@@ -185,11 +190,30 @@ tests/*
 !tests/test_raccoon_quota_surface.py
 !tests/test_platform_rating.py
 !tests/test_workbuddy_credential_codec.py
+# 回归：docker（APP_ENV=prod）首启被启动断言拒绝的那一类事故。
+!tests/test_docker_env.py
 !tests/test_negative_credit_repair.py
+# 分诊合并补入的回归白名单：集中放这块，不再逐条插到 gateway 可靠性块末尾。
+# 每条 PR 的 .gitignore 改动都插在 `!tests/test_upstream_auth_guard.py` 后面，
+# 攒几条以后基线偏移，新 PR 就必然在同一处冲突（本地合一次要手解一次）。
+!tests/test_accounts_job_auth.py
+!tests/test_xingchi_inflight.py
+!tests/test_xingchi_cleanup_atomicity.py
+!tests/test_xingchi_model_catalog.py
+!tests/test_keepalive_schedule_next.py
+!tests/test_models_sync_skipped.py
+!tests/test_xingchi_observe_slice.py
+!tests/test_stats_pool_availability.py
+!tests/test_xingchi_relay_truncation.py
+# Trae 新模型同步/通道判定回归（锁「上游发了新模型但同步不到」这个故障）
+!tests/test_trae_new_model_routing.py
 # gateway 可靠性长期回归（PERSISTENT REGRESSION TESTS，见各文件头）
 !tests/test_gateway_reliability_pool.py
 !tests/test_gateway_reliability_dispatch.py
 !tests/test_gateway_reliability_models.py
+!tests/test_upstream_auth_guard.py
+# 星驰「导入账号」回归（issue #155：控制台入口画出来了、后端没接 import_batch）
+!tests/test_xingchi_import.py
 scripts/build_trae_catalog.py
 scripts/build_trae_icube.py
 
@@ -387,6 +411,7 @@ admin/platform/marvis/core/qimei_state.lock
 !tests/test_wb_multi_account.py
 # 个人版哨兵企业 ID（2026-12-03）：enterpriseId="personal" 不是企业，别按企业口径走
 !tests/test_enterprise_sentinel.py
+!tests/test_xingchi_rewards_slice.py
 # WPS 灵犀设备台账（运行期状态，含账号 uid，不入库）
 /admin/platform/wps_lingxi/core/device_pool.json
 /admin/platform/wps_lingxi/core/device_pool.json.tmp
