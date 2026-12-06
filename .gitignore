@@ -390,3 +390,11 @@ admin/platform/marvis/core/qimei_state.lock
 # WPS 灵犀设备台账（运行期状态，含账号 uid，不入库）
 /admin/platform/wps_lingxi/core/device_pool.json
 /admin/platform/wps_lingxi/core/device_pool.json.tmp
+
+# ===== 上游同步工作流（fork 自用，2026-12-04）=====
+# 这两个 python 是 scripts/*.py 的例外：它们属于固定同步流程，必须入库存。
+!scripts/upstream_delta.py
+!scripts/_gitignore_union.py
+
+# 同步工作流产出的增量清单（可随时重新生成）
+out/
