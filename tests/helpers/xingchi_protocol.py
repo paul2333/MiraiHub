@@ -42,6 +42,15 @@ def load_gateway():
         for name in ('pick', 'hold', 'release', 'mark_used', 'sticky_set', 'sticky_commit',
                      'cooldown', 'export_record', 'inflight_of', 'account_inflight_limit'):
             setattr(accounts, name, denied)
+        # Forward protocol tests use a synthetic account boundary. Actual
+        # affinity/CAS behavior is exercised with native account services.
+        accounts.sticky_commit = lambda *args, **kwargs: False
+        # Synthetic account I/O remains explicit here; native balance/locking
+        # behavior is covered by the temporary-database lease integration tests.
+        accounts.account_lock = lambda _account_id: threading.RLock()
+        accounts.revalidate_selection = lambda _db, account: account
+        accounts.hard_cap = lambda _account: 10
+        accounts.account_identity_of = lambda _account_id: 0
         native_start = threading.Thread.start
         suppressed = []
         def start(thread, *args, **kwargs):
