@@ -67,6 +67,7 @@ def test_context_is_derived_from_original_protocol_history(h, body, mode, expect
 @pytest.mark.parametrize('stream', [False, True])
 def test_fresh_request_does_not_reuse_shared_owner(h, identity, stream):
     gw, xa = lease.gw, lease.xa
+    h.mp.setenv('XINGCHI_CONCENTRATE', '0')
     h.reset_pool([dict(auth=dict(key='synthetic-a', balance=100)),
                   dict(auth=dict(key='synthetic-b', balance=1))])
     headers = {'x-session-id': 'synthetic-shared'} if identity == 'header' else {}

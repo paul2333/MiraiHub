@@ -16,11 +16,15 @@
 """
 from __future__ import annotations
 
+import email.message
+import io
 import json
 import os
 import urllib.error
 import urllib.request
 from urllib.parse import quote
+
+import urllib3
 
 BASE = "https://api.xingchiapi.com"
 
@@ -43,11 +47,116 @@ _UPSTREAM_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
 #: 站点认这个指纹；换成普通 UA 会被 `client_not_allowed` 拦掉。
-CODEX_UA = "codex_cli_rs/0.60.0 (Windows 10.0.26200; x86_64) vscode"
+CODEX_UA = "codex_cli_rs/0.171.0 (Windows 10.0.26200; x86_64) vscode"
 CODEX_HEADERS = {
     "User-Agent": CODEX_UA,
     "originator": "codex_cli_rs",
 }
+
+
+def _connect_timeout() -> float:
+    raw = (os.getenv("XINGCHI_CONNECT_TIMEOUT") or "").strip()
+    if not raw:
+        return 15.0
+    try:
+        return max(1.0, float(raw))
+    except (TypeError, ValueError):
+        return 15.0
+
+
+class _PooledStreamResponse:
+    """Adapter around urllib3.HTTPResponse matching HTTPResponse streaming + close contracts."""
+
+    def __init__(self, raw_resp: urllib3.HTTPResponse):
+        self._resp = raw_resp
+        self.status = raw_resp.status
+        self.headers = raw_resp.headers
+
+    @property
+    def fp(self):
+        return getattr(getattr(self._resp, "_fp", None), "fp", None)
+
+    def read(self, amt: int | None = None) -> bytes:
+        return self._resp.read(amt, decode_content=True)
+
+    def read1(self, amt: int = 65536) -> bytes:
+        return self._resp.read1(amt, decode_content=True)
+
+    def readline(self, limit: int = -1) -> bytes:
+        if hasattr(self._resp, "readline"):
+            return self._resp.readline(limit)
+        return self._resp.read(65536, decode_content=True)
+
+    def close(self) -> None:
+        try:
+            if not self._resp.isclosed():
+                self._resp.close()
+        finally:
+            try:
+                self._resp.release_conn()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+
+class _PooledOpener:
+    """Thread-safe keep-alive connection pool bypassing env proxies."""
+
+    def __init__(self):
+        self._pool = urllib3.PoolManager(
+            num_pools=8,
+            maxsize=64,
+            block=False,
+            retries=False,
+        )
+
+    def open(self, req: urllib.request.Request, *, timeout: float = 30.0):
+        url = req.full_url
+        method = req.get_method()
+        headers = {k: v for k, v in req.header_items()}
+        body = req.data
+        conn_timeout = min(_connect_timeout(), max(1.0, float(timeout)))
+        try:
+            resp = self._pool.request(
+                method,
+                url,
+                body=body,
+                headers=headers,
+                preload_content=False,
+                decode_content=True,
+                redirect=False,
+                timeout=urllib3.Timeout(connect=conn_timeout, read=float(timeout)),
+            )
+        except urllib3.exceptions.TimeoutError as exc:
+            raise TimeoutError(str(exc)) from exc
+        except urllib3.exceptions.HTTPError as exc:
+            raise OSError(str(exc)) from exc
+
+        if resp.status >= 400:
+            try:
+                raw = resp.read(decode_content=True) or b""
+            except Exception:  # noqa: BLE001
+                raw = b""
+            finally:
+                try:
+                    if not resp.isclosed():
+                        resp.close()
+                finally:
+                    resp.release_conn()
+            hdrs = email.message.Message()
+            for k, v in resp.headers.items():
+                hdrs[k] = v
+            raise urllib.error.HTTPError(url, resp.status, "", hdrs, io.BytesIO(raw))
+
+        return _PooledStreamResponse(resp)
+
+
+_DEFAULT_OPENER = _PooledOpener()
 
 
 class UpstreamError(Exception):
@@ -66,9 +175,9 @@ class UpstreamError(Exception):
             return {}
 
 
-def _opener() -> urllib.request.OpenerDirector:
-    # 显式空 ProxyHandler：容器里可能有 http_proxy，走上游会绕丢。
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+def _opener():
+    # Keep-alive pool without env proxies; tests can still monkeypatch _opener().
+    return _DEFAULT_OPENER
 
 
 def open_stream(path: str, body: dict, key: str, *, timeout: float = 600.0):

@@ -262,7 +262,8 @@ def test_503_wait_rechecks_real_zero_refresh_before_the_next_open(combined, pool
         response = await h.forward()
         assert response.status_code == (200 if pool_size == 2 else 503)
         assert [row['key'] for row in h.opens] == ['synthetic-key-1'] + (['synthetic-key-2'] if pool_size == 2 else [])
-        assert delays == [.25] and h.account().cool_until is None
+        expected_delays = [0.05] if pool_size == 1 else []
+        assert delays == expected_delays and h.account().cool_until is None
         assert xa.inflight_snapshot()['counts'] == {}
     h.run(check())
 
@@ -305,6 +306,7 @@ def test_503_cancel_and_worker_shutdown_keep_separate_owned_resources(combined):
 @pytest.mark.parametrize('history,scoped,expected', [(False, False, 2), (True, False, 1), (False, True, 1)])
 def test_real_refresh_changes_fresh_rank_but_preserves_context_and_key_scope(combined, history, scoped, expected):
     c, h, xa = combined, combined.h, lease.xa
+    h.mp.setenv('XINGCHI_CONCENTRATE', '0')
     with h.Session() as db:
         db.add(lease.Account(id=2, platform='xingchi', uid='synthetic-2', status='active',
                             auth_json=json.dumps(dict(key='synthetic-key-2', balance=1,

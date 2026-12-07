@@ -26,6 +26,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import socket
 import threading
 import time
@@ -50,8 +51,13 @@ from admin.platform.xingchi.services import accounts as xaccounts
 logger = logging.getLogger("admin.platform.xingchi.gateway")
 
 PLATFORM = "xingchi"
-MAX_ATTEMPTS = 3
-_PREOPEN_503_DELAYS = (0.25, 0.75)
+MAX_ATTEMPTS = 4
+_SAME_ACCOUNT_TRANSIENT_DELAYS = (0.05, 0.15, 0.30)
+_PREOPEN_503_DELAYS = _SAME_ACCOUNT_TRANSIENT_DELAYS
+SLOT_WAIT_SECONDS = 15.0
+_RATE_LIMIT_COOLDOWN_S = 3.0
+_TRANSPORT_COOLDOWN_S = 3.0
+_AUTH_COOLDOWN_MIN = 10
 _MAX_ERROR_CODE_CHARS = 16_384
 #: 命中「会话轮次上限」后，最多再折叠这么多次（预算每次都折半，两轮足够收敛）。
 MAX_TIGHTEN = 2
@@ -66,11 +72,84 @@ PATHS = frozenset({
 #: 这些上游状态表示「这个号不能用了」，换号重试没有副作用。
 _SWITCH_STATUS = frozenset({401, 402, 403, 429})
 
+_TRANSIENT_HTTP_STATUS = frozenset({500, 502, 503, 504, 520, 522, 524})
+_QUOTA_RE = re.compile(r"insufficient_quota|exceeded your current quota|余额不足|额度不足|额度用尽|额度耗尽", re.I)
+_TRANSIENT_400_RE = re.compile(
+    r"upstream request failed|upstream_error|request_loop_detected|looped back from upstream|loop detected|service temporarily unavailable",
+    re.I,
+)
+_TURN_OR_CTX_RE = re.compile(
+    r"session_turn_limit_exceeded|turn[_ ]?limit|context (?:length|window)|maximum context|too many tokens|已回复\s*\d+\s*轮|轮次?上限|达到上限",
+    re.I,
+)
+
+
+def _max_attempts() -> int:
+    raw = (os.environ.get("XINGCHI_MAX_ATTEMPTS") or "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except (TypeError, ValueError):
+            pass
+    return max(1, int(MAX_ATTEMPTS))
+
+
+def _slot_wait_seconds() -> float:
+    raw = (os.environ.get("XINGCHI_SLOT_WAIT_SECONDS") or "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            pass
+    return max(0.0, float(SLOT_WAIT_SECONDS))
+
+
+def _exceeds_json_depth(body: str, max_depth: int = 500) -> bool:
+    depth = 0
+    in_string = False
+    escaped = False
+    for ch in body:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch in "{[":
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in "}]":
+            depth = max(0, depth - 1)
+    return False
+
+
+def _bounded_json(body: str):
+    if len(body) > _MAX_ERROR_CODE_CHARS or _exceeds_json_depth(body):
+        return None
+    try:
+        return json.loads(body)
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
+def _has_insufficient_balance_code(body: str) -> bool:
+    payload = _bounded_json(body)
+    if not isinstance(payload, dict):
+        return False
+    return any(
+        isinstance(value, dict) and str(value.get("code") or "").strip().upper() == "INSUFFICIENT_BALANCE"
+        for value in (payload, payload.get("error"))
+    )
+
 
 def _retryable_preopen_503(exc: client.UpstreamError) -> bool:
     """Only an explicit pre-response 503 without a known balance failure."""
-    # Oversized/deep error bodies stay outside the automatic replay boundary.
-    if exc.status != 503 or len(exc.body) > _MAX_ERROR_CODE_CHARS:
+    if exc.status != 503 or len(exc.body) > _MAX_ERROR_CODE_CHARS or _exceeds_json_depth(exc.body):
         return False
     try:
         payload = json.loads(exc.body)
@@ -82,6 +161,34 @@ def _retryable_preopen_503(exc: client.UpstreamError) -> bool:
         return True
     return not any(isinstance(value, dict) and value.get("code") == "INSUFFICIENT_BALANCE"
                    for value in (payload, payload.get("error")))
+
+
+def _classify_preopen_error(exc: client.UpstreamError) -> str:
+    """Classify pre-open HTTP errors for fast failover without excessive cooldowns."""
+    body = exc.body or ""
+    low = body.lower()
+    if exc.status in (400, 403) and "client_not_allowed" in low:
+        return "client_not_allowed"
+    if _has_insufficient_balance_code(body):
+        return "balance_exhausted"
+    if exc.status == 402:
+        return "balance_exhausted"
+    if exc.status in (401, 403, 429) and len(body) <= _MAX_ERROR_CODE_CHARS and _QUOTA_RE.search(body):
+        return "balance_exhausted"
+    if exc.status in (401, 403):
+        if "user_inactive" in low or "user account is not active" in low:
+            return "user_inactive"
+        return "auth"
+    if exc.status == 429:
+        return "rate_limit"
+    if exc.status in _TRANSIENT_HTTP_STATUS and len(body) <= _MAX_ERROR_CODE_CHARS:
+        if exc.status == 503:
+            return "transient" if _retryable_preopen_503(exc) else "fatal"
+        return "transient"
+    if (exc.status == 400 and len(body) <= _MAX_ERROR_CODE_CHARS
+            and not _TURN_OR_CTX_RE.search(body) and _TRANSIENT_400_RE.search(body)):
+        return "transient"
+    return "fatal"
 
 
 def _err(status: int, code: str, message: str, *, typ: str = "api_error",
@@ -2072,7 +2179,10 @@ def _shutdown_and_close_source(resp):
     # Interrupt the owned socket first, then close the response in this thread.
     transport = None
     try:
-        raw = getattr(getattr(resp, "fp", None), "raw", None)
+        fp = getattr(resp, "fp", None)
+        if fp is None and getattr(resp, "_resp", None) is not None:
+            fp = getattr(getattr(resp._resp, "_fp", None), "fp", None)
+        raw = getattr(fp, "raw", None)
         transport = getattr(raw, "_sock", None)
     except Exception:
         pass
@@ -2187,6 +2297,10 @@ def _select_held_account(exclude, session_key, observation, key=None, *, reuse_o
                                  and not selection_state.get("borrowed") else "")
                     report_selection()
                     held = _AccountLease(acc.id, observation, affinity_key=owner_key) if info.get("key") else None
+                    if held is not None:
+                        ensure_focus = getattr(xaccounts, "ensure_focus_account", None)
+                        if ensure_focus is not None:
+                            ensure_focus(db, acc)
                 break
             info["affinity_borrowed"] = bool(selection_state.get("borrowed"))
             info["affinity_token"] = selection_state.get("binding_token")
@@ -2363,9 +2477,87 @@ async def _models_response(api_key=None):
     return JSONResponse(content={"object": "list", "data": models})
 
 
+def _has_eligible_other(exclude: set[int], key) -> bool:
+    checker = getattr(xaccounts, "has_eligible_accounts", None)
+    if checker is not None:
+        return bool(_session_call(lambda db: checker(db, exclude=exclude, key=key)))
+    # Fallback for minimal mock adapters without has_eligible_accounts.
+    return bool(_session_call(lambda db: [a for a in xaccounts.usable(db, key=key) if a.id not in exclude]))
+
+
+async def _wait_for_slot(exclude: set[int], api_key, deadline: float) -> bool:
+    """Wait briefly for a busy slot on an eligible account instead of immediately failing 503."""
+    if not _has_eligible_other(exclude, api_key):
+        return False
+    events = getattr(xaccounts, "INFLIGHT_EVENTS", None)
+    sub = events.subscribe() if events is not None else None
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if not _has_eligible_other(exclude, api_key):
+                return False
+            if sub is not None:
+                sub.arm()
+                try:
+                    await asyncio.wait_for(sub.event.wait(), timeout=min(0.05, remaining))
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(min(0.05, remaining))
+            return True
+    finally:
+        if sub is not None:
+            sub.close()
+
+
+def _disable_banned_account(db, acc, reason: str) -> None:
+    fn = getattr(xaccounts, "disable_banned", None)
+    if fn is not None:
+        fn(db, acc, reason)
+    else:
+        xaccounts.kill(db, acc, reason)
+
+
+def _short_cooldown_account(db, acc, seconds: float, reason: str) -> None:
+    fn = getattr(xaccounts, "cooldown_seconds", None)
+    if fn is not None:
+        fn(db, acc, seconds, reason, drop_sticky=False, clear_focus=False)
+    else:
+        xaccounts.cooldown(db, acc, 1, reason)
+
+
+def _mark_preopen_balance_unavailable(acc, info: dict) -> None:
+    """Must run on the event loop thread so _submit_balance_cleanup can schedule executor work."""
+    identity = info.get("affinity_selection_identity")
+    if type(identity) is not int or identity < 0:
+        identity = xaccounts.account_identity_of(acc.id)
+    token = xaccounts.begin_balance_unavailable(acc.id, expected_identity=identity)
+    if token is not None:
+        _submit_balance_cleanup(acc.id, token, expected_identity=identity)
+    else:
+        _schedule_balance_refresh(acc.id)
+
+
+async def _select_or_wait_account(tried: set[int], affinity_key: str, observation, api_key, *, reuse_owner: bool):
+    wait_budget = _slot_wait_seconds()
+    wait_deadline = time.monotonic() + wait_budget if wait_budget > 0 else 0.0
+    while True:
+        acc, info, lease = await _thread_result(
+            _select_held_account, tried, affinity_key, observation, api_key,
+            reuse_owner=reuse_owner,
+            on_abandoned=lambda result: result[2].release() if result[2] is not None else None)
+        if acc is not None or wait_budget <= 0 or time.monotonic() >= wait_deadline:
+            return acc, info, lease
+        if not await _wait_for_slot(tried, api_key, wait_deadline):
+            return None, {}, None
+
+
 async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -> object:
     tried, last_error = set(), None
     started = time.perf_counter()
+    max_attempts = _max_attempts()
     if mode == "chat":
         try:
             prepared_chat = chat_to_responses(body)
@@ -2401,12 +2593,10 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
         return _err(status, code, message, typ=typ, param=param)
 
     try:
-        for attempt in range(MAX_ATTEMPTS):
+        for attempt in range(max_attempts):
             resp, source_closed = None, False
-            acc, info, lease = await _thread_result(
-                _select_held_account, tried, affinity_key, observation, api_key,
-                reuse_owner=reuse_owner,
-                on_abandoned=lambda result: result[2].release() if result[2] is not None else None)
+            acc, info, lease = await _select_or_wait_account(
+                tried, affinity_key, observation, api_key, reuse_owner=reuse_owner)
             if acc is None:
                 if last_error:
                     return failed(503, "no_account", f"星驰号池无可用账号：{last_error}")
@@ -2440,20 +2630,36 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
             except client.UpstreamError as exc:
                 observe.safe(observation, "upstream_error", exc.status)
                 last_error = f"{exc.status} {exc.body[:120]}"
-                if exc.status in _SWITCH_STATUS:
-                    await _thread_result(_account_action, xaccounts.cooldown, acc, 10, last_error)
+                kind = _classify_preopen_error(exc)
+                if kind == "client_not_allowed":
+                    release()
+                    return failed(403, "client_not_allowed", "上游要求 Codex 客户端指纹")
+                if kind == "balance_exhausted":
+                    _mark_preopen_balance_unavailable(acc, info)
+                    release()
+                    continue
+                if kind == "user_inactive":
+                    await _thread_result(_account_action, _disable_banned_account, acc, last_error)
+                    release()
+                    continue
+                if kind == "auth":
+                    await _thread_result(_account_action, xaccounts.cooldown, acc, _AUTH_COOLDOWN_MIN, last_error)
+                    release()
+                    continue
+                if kind == "rate_limit":
+                    await _thread_result(_account_action, _short_cooldown_account, acc, _RATE_LIMIT_COOLDOWN_S, last_error)
                     release()
                     continue
                 release()
-                if _retryable_preopen_503(exc) and attempt < MAX_ATTEMPTS - 1:
-                    # A temporary 503 does not invalidate the account. Release
-                    # before waiting, then recheck the same trusted candidate
-                    # pool and hard caps through normal atomic selection.
-                    tried.discard(acc.id)
-                    await asyncio.sleep(_PREOPEN_503_DELAYS[attempt])
+                if kind == "transient" and attempt < max_attempts - 1:
+                    # Prefer immediate 0-delay rotation onto another healthy account; only sleep
+                    # briefly when retrying the same account because no other account is eligible.
+                    has_other = await _thread_result(_has_eligible_other, tried, api_key)
+                    if not has_other:
+                        tried.discard(acc.id)
+                        delay = _SAME_ACCOUNT_TRANSIENT_DELAYS[min(attempt, len(_SAME_ACCOUNT_TRANSIENT_DELAYS) - 1)]
+                        await asyncio.sleep(delay)
                     continue
-                if exc.status == 400 and "client_not_allowed" in exc.body:
-                    return failed(403, "client_not_allowed", "上游要求 Codex 客户端指纹")
                 return failed(exc.status if exc.status >= 400 else 502,
                               "upstream_error", exc.body[:400] or "upstream error")
             except CompactionBlocked as exc:
@@ -2462,7 +2668,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
             except Exception as exc:
                 observe.safe(observation, "transport_error", exc, stage="connect")
                 last_error = str(exc)[:160]
-                await _thread_result(_account_action, xaccounts.cooldown, acc, 3, last_error)
+                await _thread_result(_account_action, _short_cooldown_account, acc, _TRANSPORT_COOLDOWN_S, last_error)
                 release()
                 continue
 

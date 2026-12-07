@@ -172,6 +172,7 @@ class Harness:
             xa._BALANCE_UNAVAILABLE.clear()
             xa._BALANCE_PENDING.clear()
             xa._STICKY_INVALIDATION_GENERATION = 0
+            xa._CONCENTRATE_FOCUS_ID = None
         self.clear_cache()
 
     def clear_cache(self):
@@ -256,7 +257,9 @@ class Harness:
 @pytest.fixture
 def h(monkeypatch, tmp_path, native_lease_modules):
     for name in ('XINGCHI_ACCOUNT_INFLIGHT', 'XINGCHI_BASE_INFLIGHT', 'XINGCHI_MAX_INFLIGHT',
-                 'XINGCHI_COMPACT_MODE', 'XINGCHI_COMPACT_MODE_FILE', 'XINGCHI_COMPACT_TURNS'):
+                 'XINGCHI_COMPACT_MODE', 'XINGCHI_COMPACT_MODE_FILE', 'XINGCHI_COMPACT_TURNS',
+                 'XINGCHI_CONCENTRATE', 'XINGCHI_PRIMARY_ACCOUNT_ID',
+                 'XINGCHI_MAX_ATTEMPTS', 'XINGCHI_SLOT_WAIT_SECONDS'):
         monkeypatch.delenv(name, raising=False)
     harness = Harness(monkeypatch, tmp_path / 'accounts.sqlite3')
     harness.output = tmp_path
@@ -387,6 +390,7 @@ def test_atomic_admission_24_threads(h):
 
 
 def test_full_pool_blocks_forward_and_models(h):
+    h.mp.setenv('XINGCHI_SLOT_WAIT_SECONDS', '0')
     h.update(max_in_flight=1)
     xa.sticky_set('unchanged', 1)
     before = dict(xa._STICKY)
@@ -853,8 +857,8 @@ def test_bounded_preopen_retry_and_send_guards(h):
         h.transport = switch
         out = await h.forward()
         assert out.status_code == 503 and json.loads(out.body)['error']['code'] == 'no_account'
-        assert len(h.opens) == gw.MAX_ATTEMPTS == 3
-        assert len({row['key'] for row in h.opens}) == 3
+        assert len(h.opens) == gw.MAX_ATTEMPTS == 4
+        assert len({row['key'] for row in h.opens}) == 4
         assert xa.inflight_snapshot()['counts'] == {}
         h.reset_pool([{}])
         h.opens.clear()

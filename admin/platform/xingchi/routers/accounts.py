@@ -92,6 +92,8 @@ class AutofillBody(BaseModel):
 class ConcurrencyBody(BaseModel):
     account_inflight: int | None = Field(default=None, ge=1, le=50)
     base_inflight: int | None = Field(default=None, ge=1, le=50)
+    concentrate: bool | None = Field(default=None)
+    primary_account_id: int | None = Field(default=None, ge=1)
     apply_to_all: bool = Field(
         default=False,
         description="仅同时明确提交 account_inflight 和 true 时清除全部单号覆盖",
@@ -99,11 +101,14 @@ class ConcurrencyBody(BaseModel):
 
     @model_validator(mode="after")
     def validate_change(self):
-        changes = self.model_fields_set & {"base_inflight", "account_inflight"}
-        if not changes:
+        inflight_changes = self.model_fields_set & {"base_inflight", "account_inflight"}
+        other_changes = self.model_fields_set & {"concentrate", "primary_account_id"}
+        if not inflight_changes and not other_changes:
             raise ValueError("至少提供 base_inflight 或 account_inflight")
-        if any(getattr(self, name) is None for name in changes):
+        if any(getattr(self, name) is None for name in inflight_changes):
             raise ValueError("明确提供的并发配置不能为 null")
+        if "concentrate" in self.model_fields_set and self.concentrate is None:
+            raise ValueError("concentrate 不能为 null")
         return self
 
 
@@ -173,8 +178,15 @@ def concurrency_get(_=Depends(require_admin)):
 @router.put("/concurrency")
 def concurrency_put(body: ConcurrencyBody, _=Depends(require_admin)):
     """独立保存软/硬字段；只有明确的硬值与全量应用指令才清除覆盖。"""
+    clear_primary = ("primary_account_id" in body.model_fields_set
+                     and body.primary_account_id is None)
     settings = xaccounts.set_configured_concurrency(
-        base_inflight=body.base_inflight, account_inflight=body.account_inflight)
+        base_inflight=body.base_inflight,
+        account_inflight=body.account_inflight,
+        concentrate=body.concentrate,
+        primary_account_id=body.primary_account_id,
+        clear_primary=clear_primary,
+    )
     cleared = 0
     apply_to_all = ("account_inflight" in body.model_fields_set
                     and "apply_to_all" in body.model_fields_set and body.apply_to_all)

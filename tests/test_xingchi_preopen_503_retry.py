@@ -66,12 +66,20 @@ def test_503_then_success_reenters_native_admission(h, waits, pool_size, stream)
             await lease.consume(response)
         assert response.status_code == 200
         assert len(h.opens) == len(selected) == 2
-        assert waits.delays == [0.25]
-        assert all(exclude == set() and sid == affinity and key is h.key
-                   for exclude, sid, key in selected)
-        assert all(row['counts']['counts'] == {'1': 1} for row in h.opens)
+        if pool_size == 1:
+            assert waits.delays == [0.05]
+            assert all(exclude == set() and sid == affinity and key is h.key
+                       for exclude, sid, key in selected)
+            assert all(row['counts']['counts'] == {'1': 1} for row in h.opens)
+            assert lease.xa.sticky_get(affinity) == 1
+        else:
+            assert waits.delays == []
+            assert selected[0] == (set(), affinity, h.key)
+            assert selected[1] == ({1}, affinity, h.key)
+            assert h.opens[0]['counts']['counts'] == {'1': 1}
+            assert h.opens[1]['counts']['counts'] == {'2': 1}
+            assert lease.xa.sticky_get(affinity) == 2
         assert source.close_calls == 1 and len(h.bill_calls) == 1
-        assert lease.xa.sticky_get(affinity) == 1
 
     h.run(check())
 
@@ -85,8 +93,11 @@ def test_repeated_503_uses_only_existing_outer_budget(h, waits, pool_size):
         response = await h.forward()
         assert response.status_code == 503
         assert json.loads(response.body)['error']['code'] == 'upstream_error'
-        assert len(h.opens) == lease.gw.MAX_ATTEMPTS == 3
-        assert waits.delays == [0.25, 0.75] and sum(waits.delays) == 1
+        assert len(h.opens) == lease.gw.MAX_ATTEMPTS == 4
+        if pool_size == 1:
+            assert waits.delays == [0.05, 0.15, 0.30]
+        else:
+            assert waits.delays == [0.30]
         assert all(h.account(aid).status == 'active' and h.account(aid).cool_until is None
                    for aid in range(1, pool_size + 1))
         assert not h.bill_calls
@@ -114,7 +125,7 @@ def test_cancellation_during_backoff_stops_later_open(h, waits):
         finally:
             if not task.done():
                 await lease.cancel(task)
-        assert len(h.opens) == 1 and waits.delays == [0.25]
+        assert len(h.opens) == 1 and waits.delays == [0.05]
         assert lease.xa.inflight_snapshot()['counts'] == {} and not h.bill_calls
 
     h.run(check())
@@ -122,6 +133,7 @@ def test_cancellation_during_backoff_stops_later_open(h, waits):
 
 @pytest.mark.parametrize('change', ['disabled', 'full', 'key_scope'])
 def test_backoff_rechecks_eligibility_capacity_and_key_scope(h, waits, change):
+    h.mp.setenv('XINGCHI_SLOT_WAIT_SECONDS', '0')
     h.reset_pool([dict(max_in_flight=1), dict(max_in_flight=1)])
     h.key.account_ids = '[1]'
     held = []
@@ -143,7 +155,7 @@ def test_backoff_rechecks_eligibility_capacity_and_key_scope(h, waits, change):
             response = await h.forward()
             assert response.status_code == 503
             assert json.loads(response.body)['error']['code'] == 'no_account'
-            assert len(h.opens) == 1 and waits.delays == [0.25]
+            assert len(h.opens) == 1 and waits.delays == [0.05]
         finally:
             for owned in held:
                 owned.release()
@@ -165,7 +177,7 @@ def test_backoff_can_reselect_another_eligible_account(h, waits):
         response = await h.forward()
         assert response.status_code == 200
         assert [row['key'] for row in h.opens] == ['synthetic-key-1', 'synthetic-key-2']
-        assert waits.delays == [0.25] and h.account(1).cool_until is None
+        assert waits.delays == [] and h.account(1).cool_until is None
 
     h.run(check())
 
@@ -180,7 +192,10 @@ def test_permanent_account_switch_keeps_existing_rules(h, waits, status):
         response = await h.forward()
         assert response.status_code == 200 and len(h.opens) == 2
         assert [row['key'] for row in h.opens] == ['synthetic-key-1', 'synthetic-key-2']
-        assert h.account(1).cool_until is not None and h.account(2).cool_until is None
+        if status == 402:
+            assert lease.xa.balance_unavailable(1) and not lease.xa.balance_unavailable(2)
+        else:
+            assert h.account(1).cool_until is not None and h.account(2).cool_until is None
         assert waits.delays == []
 
     h.run(check())
@@ -201,11 +216,11 @@ def test_503_does_not_reenable_a_previously_failed_account(h, waits):
 
     async def check():
         response = await h.forward()
-        assert response.status_code == 200 and len(h.opens) == lease.gw.MAX_ATTEMPTS
+        assert response.status_code == 200 and len(h.opens) == 3
         assert [row['key'] for row in h.opens] == [
-            'synthetic-key-1', 'synthetic-key-2', 'synthetic-key-2']
+            'synthetic-key-1', 'synthetic-key-2', 'synthetic-key-3']
         assert h.account(1).cool_until is not None and h.account(2).cool_until is None
-        assert waits.delays == [0.75]
+        assert waits.delays == []
 
     h.run(check())
 
@@ -239,13 +254,28 @@ def test_unbounded_error_classification_is_not_replayed(h, waits, body):
     h.run(check())
 
 
-@pytest.mark.parametrize('status', [400, 500, 502, 504])
+@pytest.mark.parametrize('status', [400])
 def test_other_http_errors_do_not_gain_transient_retries(h, waits, status):
     h.transport = lambda *args, **kwargs: fail(status)
 
     async def check():
         response = await h.forward()
         assert response.status_code == status and len(h.opens) == 1
+        assert waits.delays == []
+
+    h.run(check())
+
+
+@pytest.mark.parametrize('status', [500, 502, 504])
+def test_transient_5xx_errors_rotate_and_retry(h, waits, status):
+    h.reset_pool([{}, {}])
+    source = lease.Source(lease.wire(lease.event()))
+    h.transport = lambda *args, **kwargs: fail(status) if len(h.opens) == 1 else source
+
+    async def check():
+        response = await h.forward()
+        assert response.status_code == 200
+        assert [row['key'] for row in h.opens] == ['synthetic-key-1', 'synthetic-key-2']
         assert waits.delays == []
 
     h.run(check())
@@ -265,7 +295,7 @@ def test_transient_classification_uses_structured_code_only(h, waits, body):
     async def check():
         response = await h.forward()
         assert response.status_code == 200 and len(h.opens) == 2
-        assert waits.delays == [0.25]
+        assert waits.delays == [0.05]
 
     h.run(check())
 
@@ -290,7 +320,7 @@ def test_503_preserves_body_model_session_and_existing_fold_policy(h, waits, mod
         assert h.opens[0]['body'] == h.opens[1]['body']
         assert h.opens[0]['body']['prompt_cache_key'] == body['prompt_cache_key']
         assert h.opens[0]['body']['model'] == body['model']
-        assert body == original and waits.delays == [0.25]
+        assert body == original and waits.delays == [0.05]
         assert lease.xa.sticky_get(h.affinity('stable-session')) == 1
 
     h.run(check())
@@ -311,11 +341,12 @@ def test_400_tightening_keeps_existing_mixed_open_upper_bound(h, waits, last_sta
         response = await h.forward(body=dict(input=[
             dict(role='user', content='value-%d' % index) for index in range(18)]))
         assert response.status_code == 503
-        assert len(h.opens) == lease.gw.MAX_ATTEMPTS * (lease.gw.MAX_TIGHTEN + 1) == 9
+        expected_attempts = 3 if last_status == 429 else lease.gw.MAX_ATTEMPTS
+        assert len(h.opens) == expected_attempts * (lease.gw.MAX_TIGHTEN + 1)
         counts = [lease.gw._count_model_turns(row['body']) for row in h.opens]
-        assert counts == [18, 6, 3] * lease.gw.MAX_ATTEMPTS
-        assert waits.delays == ([0.25, 0.75] if last_status == 503 else [])
-        assert len({row['key'] for row in h.opens}) == (1 if last_status == 503 else 3)
+        assert counts == [18, 6, 3] * expected_attempts
+        assert waits.delays == ([0.30] if last_status == 503 else [])
+        assert len({row['key'] for row in h.opens}) == 3
 
     h.run(check())
 

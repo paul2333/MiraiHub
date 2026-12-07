@@ -84,7 +84,10 @@ MAX_INFLIGHT = 10
 DEFAULT_ACCOUNT_INFLIGHT = MAX_INFLIGHT
 XINGCHI_BASE_INFLIGHT = "XINGCHI_BASE_INFLIGHT"
 XINGCHI_MAX_INFLIGHT = "XINGCHI_MAX_INFLIGHT"
+XINGCHI_CONCENTRATE = "XINGCHI_CONCENTRATE"
+XINGCHI_PRIMARY_ACCOUNT_ID = "XINGCHI_PRIMARY_ACCOUNT_ID"
 _base_cache: dict = {"value": None, "at": 0.0}
+_CONCENTRATE_FOCUS_ID: int | None = None
 
 
 #: 每个账号一把 RLock。**所有 auth_json 的读改写都必须拿它**：
@@ -138,6 +141,7 @@ _inflight_cache: dict = {"value": None, "at": 0.0}
 _INFLIGHT_CACHE_S = 5.0
 # Serialize settings and both cache publication paths.
 _CONCURRENCY_LOCK = threading.RLock()
+_CONCENTRATE_CACHE: dict = {"value": None, "primary": None, "at": 0.0}
 
 
 def _read_setting(db, key: str) -> dict:
@@ -244,8 +248,17 @@ def _concurrency_receipt(cfg: dict) -> dict:
                      "valid": value is not None, "value": value}
         selected[name] = fallback if value is None else value
     ceiling = selected["max_inflight"]
+    concentrate_cfg = True if "concentrate" not in cfg else bool(cfg.get("concentrate"))
+    raw_primary = cfg.get("primary_account_id")
+    try:
+        primary_cfg = int(raw_primary) if raw_primary is not None and int(raw_primary) > 0 else None
+    except (TypeError, ValueError):
+        primary_cfg = None
     return {
         **configured,
+        "concentrate": concentrate_enabled(cfg_override=concentrate_cfg),
+        "primary_account_id": primary_account_id(cfg_override=primary_cfg),
+        "focus_account_id": focus_account_id(),
         "configured": configured,
         "persisted": {name: cfg.get(name) for name in defaults},
         "account_effective": min(selected["account_inflight"], ceiling),
@@ -276,15 +289,26 @@ def configured_concurrency() -> dict:
 
 
 def set_configured_concurrency(*, base_inflight: int | None = None,
-                               account_inflight: int | None = None) -> dict:
+                               account_inflight: int | None = None,
+                               concentrate: bool | None = None,
+                               primary_account_id: int | None = None,
+                               clear_primary: bool = False) -> dict:
     """只合入本次提供的字段；HTTP 字段已按原模型转换并限制为 1..50。"""
-    changes = {name: value for name, value in (
+    changes: dict = {name: value for name, value in (
         ("base_inflight", base_inflight), ("account_inflight", account_inflight)
     ) if value is not None}
-    if not changes:
-        raise ValueError("至少提供一个并发配置字段")
     if any(type(value) is not int or not 1 <= value <= 50 for value in changes.values()):
         raise ValueError("并发配置必须是 1 到 50 的整数")
+    if concentrate is not None:
+        changes["concentrate"] = bool(concentrate)
+    if clear_primary:
+        changes["primary_account_id"] = None
+    elif primary_account_id is not None:
+        if type(primary_account_id) is not int or primary_account_id < 1:
+            raise ValueError("primary_account_id 必须是正整数")
+        changes["primary_account_id"] = primary_account_id
+    if not changes:
+        raise ValueError("至少提供一个并发配置字段")
     return _write_configured_concurrency(changes)
 
 
@@ -300,6 +324,7 @@ def _write_configured_concurrency(changes: dict) -> dict:
             _write_setting(db, INFLIGHT_SETTING_KEY, cfg)
             _inflight_cache.update(value=None, at=0.0)
             _base_cache.update(value=None, at=0.0)
+            _CONCENTRATE_CACHE.update(value=None, primary=None, at=0.0)
             return _concurrency_receipt(cfg)
         finally:
             db.close()
@@ -458,13 +483,15 @@ def _retire_identity_locked(account_id: int) -> int:
     and let a test-visible drop run outside the batch order. Callers that do
     not own the lock must use `retire_account_identity`.
     """
-    global _ACCOUNT_IDENTITY_SEQUENCE
+    global _ACCOUNT_IDENTITY_SEQUENCE, _CONCENTRATE_FOCUS_ID
     with _STICKY_LOCK:
         _ACCOUNT_IDENTITY_SEQUENCE += 1
         identity = _ACCOUNT_IDENTITY_SEQUENCE
         _ACCOUNT_IDENTITIES[account_lock(account_id)] = identity
         _BALANCE_PENDING.pop(account_id, None)
         _BALANCE_UNAVAILABLE.discard(account_id)
+        if _CONCENTRATE_FOCUS_ID == account_id:
+            _CONCENTRATE_FOCUS_ID = None
         sticky_drop_account(account_id)
         return identity
 
@@ -500,6 +527,7 @@ def note_balance_unavailable(account_id: int, *, pending_token: int | None = Non
     Every distinct failure advances the generation, including when already
     unavailable, so a refresh opened before that failure cannot restore it.
     """
+    global _CONCENTRATE_FOCUS_ID
     with account_lock(account_id):
         with _STICKY_LOCK:
             if expected_identity is not None and (type(expected_identity) is not int or expected_identity < 0
@@ -509,6 +537,8 @@ def note_balance_unavailable(account_id: int, *, pending_token: int | None = Non
             if pending_token is not None and (not pending or pending_token not in pending):
                 return False
             _BALANCE_UNAVAILABLE.add(account_id)
+            if _CONCENTRATE_FOCUS_ID == account_id:
+                _CONCENTRATE_FOCUS_ID = None
             sticky_drop_account(account_id)
             if pending_token is not None:
                 pending.remove(pending_token)
@@ -574,6 +604,108 @@ def usable(db, key=None) -> list[Account]:
     """可参与分配的账号：健康且有硬并发余量，不按新分配软水位过滤。"""
     return [acc for acc in _eligible(db, key=key)
             if inflight_of(acc.id) < hard_cap(acc)]
+
+
+def has_eligible_accounts(db, *, exclude: set[int] | None = None, key=None) -> bool:
+    """True when at least one active, non-cooled, funded account exists (even if busy at hard_cap)."""
+    excluded = exclude or set()
+    return any(acc.id not in excluded for acc in _eligible(db, key=key))
+
+
+def _load_concentrate_settings() -> tuple[bool, int | None]:
+    import time
+
+    with _CONCURRENCY_LOCK:
+        if (_CONCENTRATE_CACHE["value"] is not None
+                and time.monotonic() - _CONCENTRATE_CACHE["at"] < _INFLIGHT_CACHE_S):
+            return bool(_CONCENTRATE_CACHE["value"]), _CONCENTRATE_CACHE["primary"]
+        concentrate_val = True
+        primary_val = None
+        try:
+            from admin.db import SessionLocal
+
+            db = SessionLocal()
+            try:
+                cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
+                if "concentrate" in cfg:
+                    concentrate_val = bool(cfg.get("concentrate"))
+                raw_primary = cfg.get("primary_account_id")
+                if raw_primary is not None and int(raw_primary) > 0:
+                    primary_val = int(raw_primary)
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            pass
+        _CONCENTRATE_CACHE.update(value=concentrate_val, primary=primary_val, at=time.monotonic())
+        return concentrate_val, primary_val
+
+
+def concentrate_enabled(*, cfg_override: bool | None = None) -> bool:
+    """Whether pack-first single-account concentration is active (default True)."""
+    import os
+
+    raw = (os.environ.get(XINGCHI_CONCENTRATE) or "").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if cfg_override is not None:
+        return bool(cfg_override)
+    return _load_concentrate_settings()[0]
+
+
+def primary_account_id(*, cfg_override: int | None = None) -> int | None:
+    """Optional explicitly pinned primary account ID (env or concurrency setting)."""
+    import os
+
+    raw = (os.environ.get(XINGCHI_PRIMARY_ACCOUNT_ID) or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    if cfg_override is not None:
+        return cfg_override if cfg_override > 0 else None
+    return _load_concentrate_settings()[1]
+
+
+def focus_account_id() -> int | None:
+    with _STICKY_LOCK:
+        return _CONCENTRATE_FOCUS_ID
+
+
+def set_focus_account(account_id: int | None) -> None:
+    global _CONCENTRATE_FOCUS_ID
+    with _STICKY_LOCK:
+        _CONCENTRATE_FOCUS_ID = int(account_id) if account_id else None
+
+
+def clear_focus_if(account_id: int) -> None:
+    global _CONCENTRATE_FOCUS_ID
+    with _STICKY_LOCK:
+        if _CONCENTRATE_FOCUS_ID == account_id:
+            _CONCENTRATE_FOCUS_ID = None
+
+
+def ensure_focus_account(db, selected: Account) -> None:
+    """Promote selected account as focus when none is active or current focus is globally unusable."""
+    if not concentrate_enabled():
+        return
+    pinned = primary_account_id()
+    if pinned is not None:
+        set_focus_account(pinned)
+        return
+    cur = focus_account_id()
+    if cur == selected.id:
+        return
+    if cur is None:
+        set_focus_account(selected.id)
+        return
+    cur_acc = next((a for a in list_accounts(db, key=None) if a.id == cur), None)
+    if cur_acc is None or not _focus_viable(cur_acc):
+        set_focus_account(selected.id)
 
 
 def pick(db, *, exclude: set[int] | None = None, session_key: str = "",
@@ -647,7 +779,11 @@ def pick(db, *, exclude: set[int] | None = None, session_key: str = "",
         if selection_state is not None:
             selection_state["selection_reason"] = "no_capacity"
         return None
-    ready.sort(key=_pick_rank)
+    if concentrate_enabled():
+        focus_id = primary_account_id() or focus_account_id()
+        ready.sort(key=lambda acc: _concentrate_rank(acc, focus_id))
+    else:
+        ready.sort(key=_pick_rank)
     if selection_state is not None:
         selection_state["selected_account_id"] = ready[0].id
     return ready[0]
@@ -692,6 +828,7 @@ def reactivate(db, acc: Account) -> Account:
 
 
 def reset_all_rounds(db) -> int:
+    global _CONCENTRATE_FOCUS_ID
     n = 0
     for acc in list_accounts(db):
         info = _load(acc)
@@ -701,17 +838,42 @@ def reset_all_rounds(db) -> int:
             n += 1
     with _STICKY_LOCK:
         _STICKY.clear()
+        _CONCENTRATE_FOCUS_ID = None
     return n
 
 
-def cooldown(db, acc: Account, minutes: int, reason: str = "") -> None:
-    acc.cool_until = _now() + timedelta(minutes=max(1, minutes))
+def cooldown_seconds(db, acc: Account, seconds: float, reason: str = "", *,
+                     drop_sticky: bool = True, clear_focus: bool = False) -> None:
+    acc.cool_until = _now() + timedelta(seconds=max(0.5, float(seconds)))
     acc.cool_kind = "soft_rate"
     acc.last_err_at = _now()
     acc.last_err_msg = (reason or "")[:250]
     db.add(acc)
     db.commit()
-    sticky_drop_account(acc.id)
+    if drop_sticky:
+        sticky_drop_account(acc.id)
+    if clear_focus:
+        clear_focus_if(acc.id)
+
+
+def cooldown(db, acc: Account, minutes: int, reason: str = "") -> None:
+    cooldown_seconds(db, acc, max(1, minutes) * 60, reason,
+                     drop_sticky=True, clear_focus=True)
+
+
+def disable_banned(db, acc: Account, reason: str = "") -> None:
+    """Mark an upstream-banned account disabled and retire its process-local identity."""
+    with account_lock(acc.id):
+        fresh = _fresh(db, acc)
+        fresh.status = "disabled"
+        fresh.last_err_at = _now()
+        fresh.last_err_msg = (reason or "USER_INACTIVE 站点已禁用该账号")[:250]
+        info = _load(fresh)
+        info["site_status"] = "banned"
+        fresh.auth_json = json.dumps(info, ensure_ascii=False)
+        db.add(fresh)
+        db.commit()
+        _retire_identity_locked(fresh.id)
 
 
 def kill(db, acc: Account, reason: str = "") -> None:
@@ -720,6 +882,7 @@ def kill(db, acc: Account, reason: str = "") -> None:
     db.add(acc)
     db.commit()
     sticky_drop_account(acc.id)
+    clear_focus_if(acc.id)
 
 
 class _ImportRecordError(ValueError):
@@ -1158,6 +1321,19 @@ def _pick_rank(acc: Account) -> tuple:
         int(acc.id or 0),
     )
 
+
+def _concentrate_rank(acc: Account, focus_id: int | None) -> tuple:
+    """Pack-first ranking: keep concentrating consumption on focus account, then pack spillover."""
+    aid = int(acc.id or 0)
+    is_focus = 0 if (focus_id is not None and aid == focus_id) else 1
+    return (
+        is_focus,
+        -balance_of(acc),
+        -inflight_of(aid),
+        _epoch(getattr(acc, "last_picked_at", None)),
+        aid,
+    )
+
 def dynamic_target(accounts) -> int:
     """当前这批账号的**水位**：这一层每个号该分到几路并发。
 
@@ -1191,6 +1367,20 @@ def dynamic_target(accounts) -> int:
     if low < base:
         return base
     return min(ceiling, low + 1)
+
+
+def _focus_viable(acc: Account) -> bool:
+    """True if account can remain the concentration focus across brief cooldowns/cap bursts."""
+    if acc.status != "active":
+        return False
+    if acc.max_in_flight is not None and acc.max_in_flight < 0:
+        return False
+    if not _load(acc).get("key"):
+        return False
+    if balance_unavailable(acc.id):
+        return False
+    balance = known_balance_of(acc)
+    return balance is None or balance > 0
 
 
 def _dispatch_eligible(acc: Account, now: datetime) -> bool:
