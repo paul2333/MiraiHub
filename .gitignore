@@ -420,6 +420,7 @@ admin/platform/marvis/core/qimei_state.lock
 # 这两个 python 是 scripts/*.py 的例外：它们属于固定同步流程，必须入库存。
 !scripts/upstream_delta.py
 !scripts/_gitignore_union.py
-
 # 同步工作流产出的增量清单（可随时重新生成）
 out/
+# 运行时观测日志（测试/本地跑会生成，不入库）
+observe/
