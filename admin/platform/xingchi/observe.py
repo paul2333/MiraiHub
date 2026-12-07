@@ -640,7 +640,9 @@ class RequestTrace:
         # A terminal event wins over how the connection ended.  A client that
         # closes immediately after response.completed is still a success, not
         # a cancellation; the close reason is kept separately.
-        if self.terminal in ("completed", "incomplete", "failed", "cancelled"):
+        if error_kind == "upstream_empty_response":
+            status = "failed"
+        elif self.terminal in ("completed", "incomplete", "failed", "cancelled"):
             status = self.terminal
         elif reason == "client_closed":
             status = "client_closed"

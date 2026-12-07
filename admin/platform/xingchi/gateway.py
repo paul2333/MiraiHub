@@ -16,6 +16,11 @@
 2. **选号与换号**：已有健康 owner 优先；新会话按余额和动态软水位分配账号；命中限流/
    额度/鉴权类错误就把它短暂冷却，换下一个号重试，对客户端透明。
 3. **指纹**：上游要 Codex CLI 的 UA + originator，见 `core/client.py`。
+
+`XINGCHI_EMPTY_COMPLETION_MODE` 默认 observe：对无输出、无非零用量的完成
+记录静态警告，保留原有响应。显式 reject 将其变为 `upstream_empty_response`；
+非流式返回502，流式返回失败事件，不自动重开请求。原生 Responses 严格模式会
+暂存尚未解析完整的 SSE 帧，帧大小仍受既有事件上限约束。非法配置回落 observe。
 """
 from __future__ import annotations
 
@@ -39,6 +44,7 @@ from admin.db import SessionLocal
 from admin.platform import shared
 from admin.platform.xingchi import compaction
 from admin.platform.xingchi import observe
+from admin.platform.xingchi.empty_completion import is_empty_completion, note_output
 from admin.platform.xingchi.response_stream import (
     MAX_EVENT_BYTES as _SSE_MAX_EVENT_BYTES, RESPONSE_TERMINALS as _RESPONSE_TERMINALS,
     SSEDecoder as _SSEDecoder, SSEProtocolError as _SSEProtocolError,
@@ -636,15 +642,24 @@ def _mark_response_error(state: dict, error: dict, *, status="error") -> None:
     state["error_kind"] = error["code"]
 
 
+def _empty_completion_mode(state: dict) -> str:
+    if "empty_completion_mode" not in state:
+        raw = os.environ.get("XINGCHI_EMPTY_COMPLETION_MODE", "observe").strip().lower()
+        state["empty_completion_mode"] = "reject" if raw == "reject" else "observe"
+    return state["empty_completion_mode"]
+
+
 def _capture_response_event(event: dict, usage_sink, state: dict) -> None:
     """Certify one semantic terminal, shared by relay, aggregation and billing."""
     if state.get("terminal_received"):
         return
+    _empty_completion_mode(state)
     try:
         status = _terminal_status(event)
     except _SSEProtocolError as exc:
         _mark_response_error(state, _upstream_error(code="upstream_protocol_error", message=str(exc)))
         return
+    note_output(event, state)
     if status is None:
         return
     response = event.get("response") or {}
@@ -654,6 +669,14 @@ def _capture_response_event(event: dict, usage_sink, state: dict) -> None:
         usage_sink.update(_extract_usage(response))
     state.update(status=status, terminal_received=True, error_kind="",
                  response_has_error=bool(response.get("error")))
+    if status == "completed" and is_empty_completion(response, state):
+        state["empty_completion"] = True
+        logger.warning("Xingchi empty completion: no output and no nonzero usage (%s)",
+                       state["empty_completion_mode"])
+        if state["empty_completion_mode"] == "reject":
+            state.update(empty_completion_rejected=True, status="failed", response_has_error=True)
+            _mark_response_error(state, _upstream_error(code="upstream_empty_response",
+                message="upstream completed without output or nonzero usage"))
     if status in {"failed", "cancelled", "error"}:
         raw = response.get("error") if status != "error" else event.get("error")
         if not isinstance(raw, dict) and status == "error":
@@ -1370,7 +1393,7 @@ def _aggregate(raw: bytes, body: dict, mode: str, model: str,
         _mark_response_error(state, error)
         return JSONResponse(status_code=502, content={"error": error})
 
-    if state.get("error_kind") and not state.get("terminal_received"):
+    if state.get("empty_completion_rejected") or (state.get("error_kind") and not state.get("terminal_received")):
         return failed(state["error"])
     if raw.lstrip().startswith(b"{"):
         try:
@@ -1381,7 +1404,7 @@ def _aggregate(raw: bytes, body: dict, mode: str, model: str,
             status = obj.get("status")
             if isinstance(status, str) and status in {"completed", "incomplete", "failed", "cancelled"}:
                 _capture_response_event({"type": "response." + status, "response": obj}, usage_sink, state)
-                if state.get("error_kind") != "upstream_protocol_error":
+                if state.get("error_kind") != "upstream_protocol_error" and not state.get("empty_completion_rejected"):
                     return JSONResponse(content=obj)
                 return failed(state["error"])
         if isinstance(obj, dict) and isinstance(obj.get("error"), dict):
@@ -1393,7 +1416,7 @@ def _aggregate(raw: bytes, body: dict, mode: str, model: str,
         try:
             for event in _SSEDecoder(max_event_bytes=_SSE_MAX_EVENT_BYTES).feed(raw, final=True):
                 _capture_response_event(event, usage_sink, state)
-                if state.get("error_kind") == "upstream_protocol_error":
+                if state.get("error_kind") == "upstream_protocol_error" or state.get("empty_completion_rejected"):
                     return failed(state["error"])
                 if event.get("type") in _RESPONSE_TERMINALS:
                     # Keep original native fields and explicit semantic status,
@@ -1487,6 +1510,10 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
     shim = _ChatStreamShim(model, response_state=state, include_usage=chat_include_usage) if mode == 'chat' else None
     decoder = _SSEDecoder(max_event_bytes=_SSE_MAX_EVENT_BYTES)
     accepted_wire_end = 0
+    # Reject mode holds incomplete native frames until they can be certified.
+    hold_native_frames = shim is None and _empty_completion_mode(state) == 'reject'
+    pending_wire = bytearray()
+    emitted_wire_end = 0
     observation_buffer = bytearray()
     reason = 'eof'
 
@@ -1509,7 +1536,7 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
                 for event, end_offset in decoder.feed_with_offsets(raw, final=final):
                     rejected_event_start = accepted_wire_end
                     chunks.extend(accept(event))
-                    if state.get('error_kind') == 'upstream_protocol_error' and (not state.get('terminal_received')):
+                    if state.get('empty_completion_rejected') or (state.get('error_kind') == 'upstream_protocol_error' and (not state.get('terminal_received'))):
                         terminal_offset = max(0, rejected_event_start - offset_base)
                         break
                     accepted_wire_end = end_offset
@@ -1517,6 +1544,10 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
                     if state.get('terminal_received') or (shim is not None and shim.done):
                         terminal_offset = end_offset - offset_base
                         break
+                if hold_native_frames and not state.get('empty_completion_rejected') and not decoder.event_bytes and not decoder.data:
+                    # Empty/comment frames can be forwarded without retaining an
+                    # unbounded heartbeat prefix before the next data object.
+                    accepted_wire_end = max(accepted_wire_end, decoder.consumed_bytes)
             except _SSEProtocolError as exc:
                 error = _upstream_error(code='upstream_protocol_error', message=str(exc))
                 if shim is not None:
@@ -1549,6 +1580,17 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             observe.safe(observation, 'feed_line', bytes(observation_buffer))
             observation_buffer.clear()
 
+    def native_bytes(raw=b'', *, final=False):
+        nonlocal emitted_wire_end
+        pending_wire.extend(raw)
+        width = max(0, min(len(pending_wire), accepted_wire_end - emitted_wire_end))
+        accepted = bytes(pending_wire[:width])
+        del pending_wire[:width]
+        emitted_wire_end += width
+        if final:
+            pending_wire.clear()
+        return accepted
+
     def read_decode():
         read1 = getattr(resp, 'read1', None)
         if callable(read1):
@@ -1557,47 +1599,56 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             readline = getattr(resp, 'readline', None)
             raw = readline() if callable(readline) else resp.read(64 * 1024)
         if not raw:
-            return (b'', [], False)
+            return (b'', [], False, True)
         chunks, terminal_offset = decode(raw)
         terminal_seen = terminal_offset is not None
-        if terminal_seen:
+        if hold_native_frames:
+            raw = native_bytes(raw, final=terminal_seen)
+        elif terminal_seen:
             raw = raw[:max(0, min(len(raw), terminal_offset))]
         observe_bytes(raw, final=bool(terminal_seen))
-        return (raw, chunks, bool(terminal_seen))
+        return (raw, chunks, bool(terminal_seen), False)
     def finish_abandoned_read(_result):
         if on_close is not None:
             return _await_cleanup(on_close())
     try:
         terminal_seen = False
         while True:
-            line, chunks, terminal_seen = await _thread_result(read_decode, on_abandoned=finish_abandoned_read)
-            if not line and (not chunks) and (not terminal_seen):
+            line, chunks, terminal_seen, eof = await _thread_result(read_decode, on_abandoned=finish_abandoned_read)
+            if eof:
                 break
             for chunk in chunks:
                 yield chunk
             if shim is None and line:
                 yield line
             if terminal_seen:
-                if shim is not None and shim.error is not None:
+                if state.get('empty_completion_rejected') or (shim is not None and shim.error is not None):
                     reason = 'error'
                 break
         if not terminal_seen:
             final_chunks, _ = await _thread_result(decode, final=True)
-            observe_bytes(b'', final=True)
+            if hold_native_frames:
+                final_raw = native_bytes(final=True)
+                observe_bytes(final_raw, final=True)
+                if final_raw:
+                    yield final_raw
+            else:
+                observe_bytes(b'', final=True)
             for chunk in final_chunks:
                 yield chunk
-            if shim is None and state.get('terminal_received'):
+            if shim is None and state.get('terminal_received') and not state.get('empty_completion_rejected'):
                 # The final data object may be complete without a blank line.
                 yield b'\n\n'
         if shim is not None:
             if not state.get('terminal_received'):
                 for chunk in await _thread_result(shim.end):
                     yield chunk
-        elif not state.get('terminal_received'):
+        elif state.get('empty_completion_rejected') or not state.get('terminal_received'):
             error = state.get('error')
             if not isinstance(error, dict):
                 error = _upstream_error(code='upstream_incomplete_stream', message='upstream stream ended without a terminal response')
             _mark_response_error(state, error, status='eof')
+            reason = 'error'
             yield (b'\n\n' + _sse({'type': 'response.failed', 'response': {'status': 'failed', 'error': error}}))
     except (asyncio.CancelledError, GeneratorExit):
         reason = 'cancelled'
@@ -1608,14 +1659,16 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
         partial = getattr(exc, 'partial', b'')
         partial = bytes(partial) if isinstance(partial, (bytes, bytearray)) else b''
         final_chunks, terminal_offset = await _thread_result(decode, partial, final=True)
-        if terminal_offset is not None:
+        if hold_native_frames:
+            partial = native_bytes(partial, final=True)
+        elif terminal_offset is not None:
             partial = partial[:max(0, min(len(partial), terminal_offset))]
         observe_bytes(partial, final=True)
         for chunk in final_chunks:
             yield chunk
         if shim is None and partial:
             yield partial
-        if state.get('terminal_received'):
+        if state.get('terminal_received') and not state.get('empty_completion_rejected'):
             reason = 'eof'
             if shim is None:
                 yield b'\n\n'
@@ -2320,10 +2373,11 @@ def _submit_balance_cleanup(account_id: int, pending_token: int, *, expected_ide
 
 class _OwnedStreamingResponse(StreamingResponse):
     """Also clean up a response cancelled before its async iterator ever starts."""
-    def __init__(self, *args, finish_owned, close_owned, observation, **kwargs):
+    def __init__(self, *args, finish_owned, close_owned, observation, response_state=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._finish_owned, self._close_owned = finish_owned, close_owned
         self._observation = observation
+        self._response_state = response_state if response_state is not None else {}
 
     async def __call__(self, scope, receive, send):
         try:
@@ -2331,8 +2385,9 @@ class _OwnedStreamingResponse(StreamingResponse):
         finally:
             try:
                 value = self._finish_owned()  # synchronous release before the first await
-                observe.safe(self._observation, "finish", "client_closed", http_status=200,
-                             error_kind="client_closed")
+                rejected = self._response_state.get("empty_completion_rejected")
+                observe.safe(self._observation, "finish", "error" if rejected else "client_closed",
+                             http_status=200, error_kind="upstream_empty_response" if rejected else "client_closed")
                 await _await_cleanup(value)
                 try:
                     with anyio.move_on_after(3, shield=True):
@@ -2548,7 +2603,8 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                 media_type="text/event-stream", headers={"Cache-Control": "no-store",
                     "X-Xingchi-Account": str(acc.id),
                     "X-Xingchi-Inflight": str(xaccounts.inflight_of(acc.id)), **fold_headers},
-                finish_owned=finish_owned, close_owned=close_owned, observation=observation)
+                finish_owned=finish_owned, close_owned=close_owned, observation=observation,
+                response_state=response_state)
             observation_deferred = True
             return out
         return failed(503, "no_account", "星驰号池无可用账号：" + (last_error or "重试次数已达上限"))
