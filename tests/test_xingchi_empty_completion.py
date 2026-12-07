@@ -57,6 +57,37 @@ def test_default_observes_without_changing_success(g, monkeypatch, caplog, mode,
 
 
 @pytest.mark.parametrize("mode", ["responses", "chat"])
+@pytest.mark.parametrize("initial,replacement", [("observe", "reject"), ("reject", "observe")])
+def test_mode_is_snapshotted_per_request(g, monkeypatch, mode, initial, replacement):
+    monkeypatch.setenv("XINGCHI_EMPTY_COMPLETION_MODE", initial)
+
+    class ChangedSettingSource(Source):
+        def read1(self, size):
+            if self.reads == 1:
+                monkeypatch.setenv("XINGCHI_EMPTY_COMPLETION_MODE", replacement)
+            return super().read1(size)
+
+    prefix = wire({"type": "response.created", "response": {"status": "in_progress"}})
+    out, state, _, _ = collect(g, ChangedSettingSource([prefix, wire(completed())]), mode)
+    assert state["empty_completion_mode"] == initial
+    assert bool(errors(out)) == (initial == "reject")
+    assert state["status"] == ("failed" if initial == "reject" else "completed")
+    new_out, new_state, _, _ = collect(g, Source([wire(completed())]), mode)
+    assert new_state["empty_completion_mode"] == replacement
+    assert bool(errors(new_out)) == (replacement == "reject")
+
+
+@pytest.mark.parametrize("usage,expected", [
+    (None, True), ({}, True), ({"future_tokens": 0}, True),
+    ({"future_details": {"reasoning_tokens": 0}}, True),
+    ({"total_tokens": 0.0}, False), ({"total_tokens": False}, False),
+    ({"future_details": None}, False), (0, False),
+])
+def test_zero_usage_evidence_is_conservative(g, usage, expected):
+    assert g.is_empty_completion(completed(usage=usage)["response"], {}) is expected
+
+
+@pytest.mark.parametrize("mode", ["responses", "chat"])
 @pytest.mark.parametrize("size", [1, 17, 65536])
 @pytest.mark.parametrize("ending", [b"\n\n", b"\r\n\r\n", b"\r\r", b""])
 def test_reject_never_emits_a_completed_fragment(g, monkeypatch, mode, size, ending):
@@ -211,6 +242,93 @@ def test_strict_native_forwards_heartbeats_without_waiting_for_an_event(g, monke
 
     asyncio.run(run())
     assert source.closes == 1
+
+
+@pytest.mark.parametrize("ending", [b"\n\n", b"\r\n\r\n"])
+def test_strict_native_large_frames_stay_bounded_with_slow_asgi_send(g, monkeypatch, ending):
+    monkeypatch.setenv("XINGCHI_EMPTY_COMPLETION_MODE", "reject")
+    limit, read_size, repetitions = g._SSE_MAX_EVENT_BYTES, 64 * 1024, 12
+    frame = wire({"type": "response.output_text.delta", "delta": "x" * (limit - 256)}, ending)
+    terminal = wire(completed(), ending)
+    peaks = dict(pending=0, decoder=0, observation=0)
+    relay = None
+
+    def sample_buffers():
+        values = relay.ag_frame.f_locals
+        decoder = values["decoder"]
+        sizes = dict(pending=len(values["pending_wire"]),
+                     decoder=len(decoder.buffer) + sum(map(len, decoder.data)),
+                     observation=len(values["observation_buffer"]))
+        for name, size in sizes.items():
+            peaks[name] = max(peaks[name], size)
+
+    class SizedSource:
+        reads = closes = index = offset = 0
+
+        def read1(self, size):
+            assert size == read_size
+            sample_buffers()
+            self.reads += 1
+            if self.index > repetitions:
+                raise AssertionError("read after terminal")
+            segment = frame if self.index < repetitions else terminal
+            chunk = segment[self.offset:self.offset + size]
+            self.offset += len(chunk)
+            if self.offset == len(segment):
+                self.index += 1
+                self.offset = 0
+            return chunk
+
+        def close(self):
+            self.closes += 1
+
+    async def run():
+        nonlocal relay
+        ready, resume = asyncio.Queue(maxsize=1), asyncio.Event()
+        state, source = {}, SizedSource()
+        trace = g.observe.RequestTrace("synthetic", mode="responses", stream=True)
+        relay = g._relay(source, mode="responses", model="synthetic", observation=trace,
+                         response_state=state)
+        response = g.StreamingResponse(relay, media_type="text/event-stream")
+        sent = 0
+
+        async def receive():
+            raise AssertionError("unexpected receive for ASGI 2.4")
+
+        async def send(message):
+            nonlocal sent
+            if message["type"] != "http.response.body" or not message.get("body"):
+                return
+            assert message["body"] == (frame if sent < repetitions else terminal)
+            sample_buffers()
+            sent += 1
+            await ready.put(source.reads)
+            await resume.wait()
+            resume.clear()
+
+        task = asyncio.create_task(response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send))
+        try:
+            for _ in range(repetitions + 1):
+                reads = await asyncio.wait_for(ready.get(), timeout=5)
+                await asyncio.sleep(0)
+                assert source.reads == reads
+                assert not task.done()
+                resume.set()
+            await task
+        finally:
+            if not task.done():
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            await relay.aclose()
+        assert sent == repetitions + 1 and source.closes == 1
+        assert state["status"] == "completed" and not state.get("empty_completion")
+
+    asyncio.run(run())
+    # CRLF wire can exceed the decoder's normalized per-event byte count.
+    assert 0 < peaks["pending"] <= 2 * limit + read_size
+    assert peaks["decoder"] <= limit + read_size
+    assert peaks["observation"] <= limit + read_size
 
 
 @pytest.mark.parametrize("ending", [b"\n\n", b"\r\n\r\n", b"\r\r", b""])
