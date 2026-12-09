@@ -58,7 +58,7 @@ def install() -> None:
         enabled=True,
         # 站点没有可扫描的桌面客户端登录态：凭证来自「浏览器注册 + 站点 API」。
         supports_local_scan=False,
-        auth_mode="import-only",
+        auth_mode="api-key",
         # 转发入口（dispatch 调用）：模块需提供 PATHS 与 async dispatch(request, path)
         gateway="admin.platform.xingchi.gateway",
         # 管理契约（账号池 / 任务 / 概览卡片）
@@ -78,11 +78,16 @@ def install() -> None:
               "账号按轮次用量轮换，到线自动换下一个号",
         extra={
             "task_runners": list(_task_runners().keys()),
-            # 交互式浏览器登录 / 单次随机注册；本声明不禁用现有批量注册 API。
-            "actions": ["browser-login", "random-register", "checkin", "refresh-quota", "import", "export"],
+            # batch-register 会拉起服务器本机的 Chromium 过 Turnstile 建号；
+            # browser-login / random-register 是交互式与单次入口，两者并存。
+            # auth_mode 必须不是 import-only：前端对 batch-register 的判定是
+            # `declaredActions.includes("batch-register") && !importOnly`，
+            # import-only 会把入口整体藏掉（后端 API 其实一直在）。
+            "actions": ["batch-register", "browser-login", "random-register",
+                        "checkin", "refresh-quota", "import", "export"],
             "quota_unit": "round",
             "quota_unit_label": "轮次",
-            "batch_register": False,
+            "batch_register": True,
         },
     ))
     logger.debug("星驰公益站平台已登记：%s", PLATFORM)
