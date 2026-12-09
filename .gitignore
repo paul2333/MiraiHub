@@ -425,3 +425,11 @@ admin/platform/marvis/core/qimei_state.lock
 out/
 # 运行时观测日志（测试/本地跑会生成，不入库）
 observe/
+
+# 手工/编辑器备份（改源码前留的副本，不属于发布内容）
+*.bak
+*.orig
+
+# 第三方客户端转储与本地预览稿（调试材料，含会话 cookie，绝不入库）
+meoo/
+/admin/ui/_preview/

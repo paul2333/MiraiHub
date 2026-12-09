@@ -111,6 +111,13 @@ def redact(value):
     return value
 
 
+#: 复用同一个 opener：`_req` 原来每次都 `build_opener(ProxyHandler({}))`，
+#: 一建号就是 12 个号 × 3 次请求，每个请求都重新装配一次 opener。
+#: 注意这里显式禁用代理（`ProxyHandler({})`）是**故意的** —— 出口必须固定，
+#: 不能因为系统代理变成另一个 IP，否则站点按 IP 的风控会乱跳。
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _req(path: str, *, method: str = "GET", token: str = "", body: dict | None = None,
          timeout: float = 45.0) -> tuple[int, dict]:
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -123,9 +130,8 @@ def _req(path: str, *, method: str = "GET", token: str = "", body: dict | None =
         req.add_header("Authorization", "Bearer " + token)
     if data is not None:
         req.add_header("Content-Type", "application/json")
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with opener.open(req, timeout=timeout) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8", "replace") or "{}")
     except urllib.error.HTTPError as exc:
         raw = ""
@@ -212,9 +218,67 @@ def refresh_account(acc: Account) -> dict:
     return out
 
 
-def _create_key(access_token: str, *, name: str = "miraihub-auto", group_id: int = 3,
+#: 兜底分组。站点 `GET /api/v1/groups/available` 给的是真实列表（2026-12-08 实测：
+#: 3 = GPT公益、4 = Astra-专用分组）。写死 3 的话，站点改名/删分组后建 key 直接失败。
+DEFAULT_GROUP_ID = 3
+
+
+#: 分组列表的进程内缓存：`{key: (ts, rows)}`。
+#:
+#: 为什么要缓存：批量建 10 个号就是 10 次 `/groups/available`，站点按 IP 限频，
+#: 第 3 次就 429 —— 实测 `pick_group_id(preferred=99)` 因为第三次请求被限频、
+#: 拿到空列表，回落成了一个不存在的 99，建 key 必然失败。分组对同一站点是稳定的，
+#: 缓存几分钟完全够。
+_GROUPS_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_GROUPS_TTL_S = 300.0
+
+
+def available_groups(access_token: str, *, timeout: float = 20.0,
+                     use_cache: bool = True) -> list[dict]:
+    """当前号能绑的分组（`id` / `name` / 倍率）。失败返回空列表，不抛。"""
+    now = time.time()
+    if use_cache:
+        cached = _GROUPS_CACHE.get("default")
+        if cached is not None and now - cached[0] < _GROUPS_TTL_S:
+            return list(cached[1])
+    try:
+        status, payload = _req("/api/v1/groups/available", token=access_token, timeout=timeout)
+    except Exception:  # noqa: BLE001 - 纯查询，失败就回落默认值
+        return []
+    if status != 200 or payload.get("code") != 0:
+        return []
+    rows = payload.get("data")
+    if not isinstance(rows, list):
+        return []
+    groups = [row for row in rows if isinstance(row, dict)]
+    if groups:
+        _GROUPS_CACHE["default"] = (now, groups)
+    return groups
+
+
+def pick_group_id(access_token: str, *, preferred: int | None = None,
+                  timeout: float = 20.0) -> int:
+    """选一个能绑的分组 id。
+
+    规则：调用方/配置给了值且**它确实在可用列表里**就用它；否则取列表第一个；
+    连列表都拿不到就回落 `DEFAULT_GROUP_ID` —— 建 key 这一跳不能因为多一次
+    查询而失败，更不能用调用方随手写的、站点上并不存在的 id。
+    """
+    ids: list[int] = []
+    for row in available_groups(access_token, timeout=timeout):
+        try:
+            ids.append(int(row.get("id")))
+        except (TypeError, ValueError):
+            continue
+    if ids:
+        return preferred if preferred in ids else ids[0]
+    return DEFAULT_GROUP_ID
+
+
+def _create_key(access_token: str, *, name: str = "miraihub-auto",
+                group_id: int = DEFAULT_GROUP_ID,
                 timeout: float = 45.0) -> dict:
-    """在站点上建一个 API Key。`group_id=3` 是「GPT公益」。
+    """在站点上建一个 API Key，并绑定分组（`group_id` 决定能看到哪些模型）。
 
     失败抛 `RuntimeError`：调用方（`provision_fast` / `login_capture`）各自决定
     是降级落库还是记一条警告 —— 这里不吞异常，否则「没 key」会被当成成功。
@@ -226,7 +290,31 @@ def _create_key(access_token: str, *, name: str = "miraihub-auto", group_id: int
     return payload.get("data") or {}
 
 
-def provision_fast(acc: Account, *, group_id: int = 3, key_name: str = "miraihub-auto") -> dict:
+def _req_with_retry(path: str, *, attempts: int = 3, backoff: float = 0.6, **kwargs):
+    """连接层失败（`status == 0`）重试。
+
+    实测（12 号 / provision 并发 4）：12 个号里有 4 个 `签到失败 HTTP 0` /
+    `刷新失败 HTTP 0`。`HTTP 0` 是**请求根本没拿到响应**（连接被 RST），不是站点
+    返回的错误 —— 多线程同时打 `/auth/refresh` 时最容易撞上。这种抖动重试就过，
+    比让号「进了池但没 key」划算得多。
+
+    ⚠️ `_req` **不会抛异常**：网络层失败它返回 `(0, {...})`（见上面的注释，
+    那是为了不把整批建号拖进 job 超时）。所以这里必须按 `status == 0` 判重试，
+    不能 `except` —— 第一版写成 except 时一次都没重试过。
+    """
+    status, payload = _req(path, **kwargs)
+    tries = 1
+    while status == 0 and tries < attempts:
+        time.sleep(backoff * tries)
+        status, payload = _req(path, **kwargs)
+        tries += 1
+    if status == 0:
+        logger.info("星驰上游重试 %d 次仍失败 path=%s", tries, path)
+    return status, payload
+
+
+def provision_fast(acc: Account, *, group_id: int | None = None,
+                   key_name: str = "miraihub-auto") -> dict:
     """新建账号的三件套（refresh → checkin → create_key），**尽量少的往返**。
 
     走一次 refresh 拿 access_token，后续 me / checkin / create_key 全复用它：
@@ -260,8 +348,8 @@ def provision_fast(acc: Account, *, group_id: int = 3, key_name: str = "miraihub
 
     # ---- 1) refresh：唯一的前置步骤，超时给最短
     try:
-        st, payload = _req("/api/v1/auth/refresh", method="POST",
-                           body={"refresh_token": rt}, timeout=T_REFRESH)
+        st, payload = _req_with_retry("/api/v1/auth/refresh", method="POST",
+                                      body={"refresh_token": rt}, timeout=T_REFRESH)
     except Exception as exc:  # noqa: BLE001 - 返回安全摘要，不中断批量处理
         errors["refresh"] = "刷新请求异常：%s" % type(exc).__name__
         st, payload = 0, {}
@@ -291,7 +379,8 @@ def provision_fast(acc: Account, *, group_id: int = 3, key_name: str = "miraihub
     amount = None
     balance = None
     try:
-        st2, ci = _req("/api/v1/user/checkin", method="POST", token=access, timeout=T_CHECKIN)
+        st2, ci = _req_with_retry("/api/v1/user/checkin", method="POST", token=access,
+                                  timeout=T_CHECKIN)
     except Exception as exc:  # noqa: BLE001 - 轮换后的 patch 仍交由调用方保存
         errors["checkin"] = "签到请求异常：%s" % type(exc).__name__
         st2, ci = 0, {}
@@ -328,8 +417,11 @@ def provision_fast(acc: Account, *, group_id: int = 3, key_name: str = "miraihub
 
     # ---- 3) 建 key：失败不阻塞，号照样落库
     if not info.get("key"):
+        # 分组不写死：先问站点有哪些（`/groups/available`），再挑一个能绑的。
+        # 站点加/改分组时这里自动跟上，不用改代码。
+        resolved_group = pick_group_id(access, preferred=group_id, timeout=T_ME)
         try:
-            key = _create_key(access, name=key_name, group_id=group_id,
+            key = _create_key(access, name=key_name, group_id=resolved_group,
                               timeout=T_CREATE_KEY)
         except Exception as exc:  # noqa: BLE001 - 建 key 失败只影响可用性，不该丢号
             key = {}
@@ -339,7 +431,7 @@ def provision_fast(acc: Account, *, group_id: int = 3, key_name: str = "miraihub
                 "key": key.get("key"),
                 "key_id": key.get("id"),
                 "group": (key.get("group") or {}).get("name"),
-                "group_id": key.get("group_id"),
+                "group_id": key.get("group_id") or resolved_group,
             })
             result["key"] = "created"
         else:

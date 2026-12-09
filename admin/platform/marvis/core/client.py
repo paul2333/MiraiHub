@@ -599,7 +599,19 @@ BIZ_MAX_INPUT_CODES = frozenset({"3000100"})
 #: `5100007 服务端通用错误:服务端严重报错`：同一份 body 换任何一个号都会得到
 #: 同一个答案，当成普通 5xx 去「换号重试」唯一的实际效果是把整池的 `err_count`
 #: 写满、最后报「已无更多可用账号」。归成 `upstream_internal` 后上层不再换号。
-BIZ_INTERNAL_CODES = frozenset({"5100007"})
+#:
+#: `5104002 服务端依赖RPC接口报错:RPC调用报错`（2026-12-07 线上实测）：
+#: 形态与 `5100007` 完全同类 —— 上游自己的 RPC 依赖挂了，不是这个号的问题。
+#: 它以前**不在**这张表里，于是落进普通 5xx：
+#:
+#:     kind=upstream_error status=500 code=500 acc=465 model=main-auto
+#:     bytes=7680155 msgs=338 detail={"code":5104002,"msg":"...RPC调用报错"}
+#:
+#: 后果是 3 个号被依次打一遍、每个号 `note_failure` 记一次，最后客户端拿到
+#: 一句 `{"type":"upstream_error","code":"500","message":"模型网关失败（HTTP 500）"}`
+#: —— 看不出原因，也看不出「换号没用」。归进这里之后走同一条「同号重试一次、
+#: 不换号、不计账号失败」的路径。
+BIZ_INTERNAL_CODES = frozenset({"5100007", "5104002"})
 
 #: 从错误体里抠业务码：`{"code":4100406,...}` / `{"code":"4100403",...}`。
 _BIZ_CODE_RE = re.compile(r'"code"\s*:\s*"?(-?[A-Za-z0-9_.]+)"?')

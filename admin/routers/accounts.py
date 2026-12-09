@@ -1061,6 +1061,25 @@ def _xingchi_inflight_fields(acc: Account) -> dict:
         return {}
 
 
+def _xingchi_password_field(acc: Account) -> dict:
+    """星驰：把注册时用的密码带出来（只有管理员接口会走到这里）。
+
+    批量建号的密码是随机生成的，存在 `auth_json.password` 里 —— 不带到列表上的话，
+    号建完就再也拿不到原始密码，站方要求重登 / 改密时只能放弃这个号。
+    其它平台的凭证形状不同，这里只对 xingchi 生效，不污染通用字段。
+    """
+    try:
+        if (acc.platform or "").lower() != "xingchi":
+            return {}
+        import json as _json
+
+        info = _json.loads(acc.auth_json or "{}")
+        password = info.get("password")
+        return {"password": str(password)} if isinstance(password, str) and password else {}
+    except Exception:  # optional platform projection must not break the list
+        return {}
+
+
 @router.get("")
 def list_accounts(request: Request = None,
                   _: bool = Depends(require_admin),
@@ -1147,6 +1166,7 @@ def list_accounts(request: Request = None,
             **_credit_fields(a),
             **_token_fields(a),
             **_xingchi_inflight_fields(a),
+            **_xingchi_password_field(a),
             # 这个号现在顶的是哪台设备（各平台标识不同，见 admin/device_identity.py）。
             # 上游按设备归因，所以这一项是账号池里最该直接可见的排障信息之一。
             **device_identity.get(a.id, device_identity_empty),

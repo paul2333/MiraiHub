@@ -63,6 +63,24 @@ PROD_BLOCKED_PREFIXES: tuple[str, ...] = (
     "/api/accounts/refresh-local",
 )
 
+#: 「客户端参数档案」一族（后台「客户端参数」页 `/admin/client`）。
+#:
+#: 和「本机登录态」是同一类东西：读的是宿主机上客户端安装目录（扫描位置），
+#: 写的是对外请求的 UA / 版本号 / 风控头 / 桌面指纹。prod 默认挡。
+#:
+#: 2026-12-07 报障：单机自用部署（`APP_ENV=prod` + `ADMIN_ALLOW_LOCAL_SCAN=1`）
+#: 打开「客户端参数」页，整页只显示 `加载客户端参数失败 {"detail":"Not Found"}`
+#: —— 因为前缀在这里被硬 404，而没有任何开关能单独放开它。用户既猜不到是
+#: 部署策略，也不敢为了一个只读页面把整站降级成 dev。
+#:
+#: 现在给它一把**只开这一族**的锁：`ADMIN_ALLOW_CLIENT_PROFILE=1`。
+#: 另外 `ADMIN_ALLOW_LOCAL_SCAN=1` 也顺带放行 —— 两者是同一个部署姿态
+#: （单机自用），不该出现「能扫本机、却看不到扫描位置」的半截状态。
+CLIENT_PROFILE_PREFIXES: tuple[str, ...] = (
+    "/api/client-profile",
+    "/api/client-paths",
+)
+
 #: 「本机登录态」一族（扫描 / 导入 / 注入）。
 #:
 #: 单独拎出来的原因：这一族**不是**「任意路径读写」，它的作用域只有本机客户端的
@@ -130,6 +148,44 @@ def local_scan_blocked_reason() -> str:
             "其余高危接口仍然保持 404。")
 
 
+def is_client_profile_path(path: str) -> bool:
+    """该路径属于「客户端参数档案」一族（`/api/client-profile*`、`/api/client-paths*`）吗。"""
+    p = (path or "").rstrip("/") or "/"
+    for prefix in CLIENT_PROFILE_PREFIXES:
+        if p == prefix or p.startswith(prefix + "/"):
+            return True
+    return False
+
+
+def client_profile_allowed() -> bool:
+    """客户端参数档案（UA / 版本号 / 风控头 / 桌面指纹）是否可用。
+
+    规则（按优先级）：
+
+      1. 显式 `ADMIN_ALLOW_CLIENT_PROFILE=0/1` —— 永远优先（想单关它也有开关）。
+      2. 非 prod —— 恒可用。
+      3. `ADMIN_ALLOW_LOCAL_SCAN=1` —— 部署方已声明「单机自用」，档案与扫描同源，
+         一并放行。
+      4. 其它（含以 prod 跑的对外服务）—— 关闭。
+    """
+    explicit = (os.getenv("ADMIN_ALLOW_CLIENT_PROFILE") or "").strip()
+    if explicit:
+        return explicit == "1"
+    if not IS_PROD:
+        return True
+    return local_scan_allowed()
+
+
+def client_profile_blocked_reason() -> str:
+    """客户端参数不可用时的人话原因（控制台显示在错误块里，不给裸 404）。"""
+    if client_profile_allowed():
+        return ""
+    return ("当前部署为 APP_ENV=prod，客户端参数接口默认关闭"
+            "（它读宿主机上的客户端安装目录，并按档案改写对外请求的 UA / 风控头）。"
+            "需要这一页时在 .env 里设 ADMIN_ALLOW_CLIENT_PROFILE=1 并重启服务；"
+            "app-source / maintenance / 注入类接口仍然保持 404。")
+
+
 def is_prod_blocked(path: str) -> bool:
     """该请求路径在生产是否必须返回 404。
 
@@ -141,6 +197,9 @@ def is_prod_blocked(path: str) -> bool:
     p = (path or "").rstrip("/") or "/"
     if is_local_scan_path(p) and local_scan_allowed():
         # 显式放行的「本机登录态」一族：交给路由正常处理。
+        return False
+    if is_client_profile_path(p) and client_profile_allowed():
+        # 显式放行的「客户端参数档案」一族：同上。
         return False
     for prefix in PROD_BLOCKED_PREFIXES:
         if p == prefix or p.startswith(prefix + "/"):
@@ -347,5 +406,9 @@ def describe() -> dict:
         # 别让用户点出一个 404（见 local_scan_blocked_reason）。
         "local_scan_allowed": local_scan_allowed(),
         "local_scan_reason": local_scan_blocked_reason(),
+        # 「客户端参数」页（/admin/client）是否可用。前端据此把整页的裸 404
+        # 换成一句能照着改的说明。
+        "client_profile_allowed": client_profile_allowed(),
+        "client_profile_reason": client_profile_blocked_reason(),
         "blocked_prefixes": list(PROD_BLOCKED_PREFIXES) if IS_PROD else [],
     }

@@ -248,20 +248,25 @@ def usage(limit: int = 50, _: bool = Depends(require_admin),
 # ---------------------------------------------------------------------------
 # 扫码登录
 # ---------------------------------------------------------------------------
-# 两条链路，按登录方式分开（2026-11-16）：
+# 两条链路（2026-11-16 起；2026-12-07 微信并入第一条）：
 #
-#   QQ   —— **免客户端**（`POST /auth/begin` + `GET /auth/poll`）：
-#           服务端拉起本机 headless 浏览器打开真实授权页，把二维码区域截图给
-#           用户扫，再用 DevTools 协议把 `marvis_oauth?code=…` 拦下来自动入库。
-#           用户不用复制任何地址，机器上也不用装 Marvis 客户端。
-#           为什么不能自己拼 ptlogin 轮询、协议细节与实测记录见
-#           `services/webauth.py` 的模块 docstring。
+#   QQ / 微信 —— **免客户端**（`POST /auth/begin` + `GET /auth/poll`）：
+#           服务端拉起本机 headless 浏览器打开真实授权页，从页面 DOM 里读出
+#           二维码图给用户扫，再用 DevTools 协议把 `marvis_oauth?code=…` 拦下来
+#           自动入库。用户不用复制任何地址，机器上也不用装 Marvis 客户端。
+#           为什么不能自己拼 ptlogin 轮询、二维码怎么从 DOM 取、为什么不再
+#           「固定等 12 秒 + 每 90 秒整页重载」，全部见 `services/webauth.py`
+#           的模块 docstring。
 #
-#   微信 —— 只能走老链路（`/auth/start` + `/auth/submit`）：
-#           该 appid 不是开放平台网站应用（`jslogin` 实测回 `code=400`），
-#           服务端拿不到扫码 uuid，只能让用户在授权页里登录、把回调地址交回来。
+#           ⚠ 微信曾经被挡在门外：早期结论是「该 appid 不是开放平台网站应用，
+#           `jslogin` 回 code=400，服务端拿不到 uuid」。但那是**想自己拼扫码
+#           协议**的死路，不是微信不能登 —— 真浏览器打开
+#           `connect/qrconnect?appid=…`，页面自己就把二维码画好了（实测
+#           2 秒内出图，文案「使用微信扫一扫登录 Marvis·玛维斯」）。
+#           所以现在 QQ 和微信走同一条浏览器链路，差别只在
+#           `authorize_url` 的域名与参数。
 #
-# 老链路（微信，以及 QQ 扫码失败时的兜底）：
+# 老链路（没有 Chromium 的机器，以及浏览器链路兜底）：
 #
 #   1. POST /auth/start      生成 authorize_url（+ 二维码），用户去那边登录
 #   2. 用户在浏览器里登完，被重定向到 marvis_oauth?login_type=..&code=..
@@ -292,17 +297,21 @@ def auth_begin(body: AuthBeginIn | None = None,
     浏览器这条路只有**服务端本机真的能起 Chromium** 才成立，所以这里按
     能力挑路，而不是按部署形态写死：
 
-      · 有浏览器 + QQ → `webauth.begin()`：无头浏览器自己走完授权，扫码即入池；
-      · 否则（手机端 / 没有浏览器 / 微信）→ `_manual_begin()`：给出授权地址 +
+      · 有浏览器（QQ / 微信一视同仁）→ `webauth.begin()`：无头浏览器自己走完
+        授权，页面里的二维码直接从 DOM 读出来给用户扫，扫码即入池；
+      · 否则（手机端 / 没有浏览器）→ `_manual_begin()`：给出授权地址 +
         二维码，用户在**系统浏览器**里登录，把跳转后的回调地址贴回
         `/auth/submit`（同一个 `auth_id`，`/auth/poll` 照样能查到）。
 
     返回体里 `mode` 说明这次走的是哪条路（`browser` / `manual`），
     `need_callback=true` 是「请把回调地址贴回来」的开关。
+    `login_type` 决定开哪个授权页：`QC`=QQ、`WX`=微信。
     """
     from admin.platform.marvis.services import webauth
 
     kind = ((body.login_type if body else "QC") or "QC").upper()
+    if kind not in ("QC", "WX"):
+        raise HTTPException(400, detail="login_type 只能是 QC（QQ）或 WX（微信）")
     guid = ((body.guid if body else "") or "").strip()
     browser = ""
     try:
@@ -311,7 +320,7 @@ def auth_begin(body: AuthBeginIn | None = None,
         logger.debug("Marvis 浏览器探测失败，按无浏览器处理", exc_info=True)
 
     reason = ""
-    if kind == "QC" and browser:
+    if browser:
         try:
             return webauth.begin(kind, guid)
         except RuntimeError as exc:
@@ -320,8 +329,6 @@ def auth_begin(body: AuthBeginIn | None = None,
         except Exception as exc:  # noqa: BLE001 - 后台线程之外的一切异常
             logger.exception("Marvis 浏览器扫码会话异常，回落到授权页 + 回调")
             reason = "浏览器扫码异常：%s" % exc
-    elif kind != "QC":
-        reason = "浏览器扫码只支持 QQ，微信改用授权页 + 回调提交"
     else:
         reason = ("当前运行的机器没有 Edge/Chrome（手机端 APK 与纯服务器部署都"
                   "是这样），改用授权页 + 回调提交")
@@ -331,20 +338,24 @@ def auth_begin(body: AuthBeginIn | None = None,
 
 
 @router.get("/auth/qr.png")
-def auth_qr_png(auth_id: str = "", _: bool = Depends(require_admin)):
-    """免客户端扫码会话的二维码（授权页里二维码区域的截图）。
+def auth_qr_png(auth_id: str = "", wait: float = 0,
+                _: bool = Depends(require_admin)):
+    """免客户端扫码会话的二维码（页面里那张活码，服务端按需取字节）。
 
-    它是**截图**而不是本地渲染的二维码：这一版的码由 QQ 在浏览器里下发，
-    服务端拿不到内容，只能把显示出来的那块裁下来。
+    它不是本地渲染的二维码：码由 QQ / 微信在授权页里下发，服务端只能把
+    DOM 里那个 `<img>` 的 `src` 拿下来（`data:` 就地解码、`http(s):` 下载）。
+    `wait` 控制「图还没好时等多久」—— 默认 0，立刻返回；没有图就 404，
+    前端据此重试，而不是拿一张裂图顶着。
     """
     from admin.platform.marvis.services import webauth
     from fastapi.responses import Response
 
     try:
-        png = webauth.qr_png(auth_id)
+        png, mime = webauth.qr_image(
+            auth_id, wait_s=max(0.0, min(float(wait or 0), 15.0)))
     except KeyError as exc:
         raise HTTPException(404, detail=str(exc)) from exc
-    return Response(content=png, media_type="image/png",
+    return Response(content=png, media_type=mime,
                     headers={"Cache-Control": "no-store"})
 
 
@@ -384,6 +395,14 @@ def _manual_begin(login_type: str = "QC", guid: str = "",
         "login_type": kind, "guid": guid, "state": state,
         "at": time.time(), "status": "pending", "account": None, "error": "",
     }
+    label = "微信" if kind == "WX" else "QQ"
+    if kind == "WX":
+        # 微信的二维码是「这条授权页地址」的码 —— 扫它等于在手机浏览器里打开
+        # 授权页，再在页面里点「微信登录」才算真的扫。别让用户以为扫错了。
+        qr_hint = ("扫这个码会用手机浏览器打开%s授权页，页面里再扫码 / 点登录；"
+                   "也可以直接把地址在电脑浏览器里打开。" % label)
+    else:
+        qr_hint = "扫这个码会在手机浏览器里打开%s授权页。" % label
     return {
         "auth_id": auth_id,
         "login_type": kind,
@@ -400,9 +419,10 @@ def _manual_begin(login_type: str = "QC", guid: str = "",
         "expires_in": _AUTH_TTL,
         "poll_interval": MANUAL_POLL_INTERVAL_S,
         "reason": reason,
-        "hint": ("在系统浏览器里打开授权页登录（或扫二维码）；登录后浏览器会跳到 "
+        "hint": ("在系统浏览器里打开授权页登录（%s）；登录后浏览器会跳到 "
                  "marvis_oauth?code=…（那个页面打不开是正常的），"
-                 "把那一条回调地址整段复制回来粘贴提交，账号会自动入库。"),
+                 "把那一条回调地址整段复制回来粘贴提交，账号会自动入库。"
+                 % qr_hint),
     }
 
 

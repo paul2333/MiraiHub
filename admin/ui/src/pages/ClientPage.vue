@@ -143,7 +143,24 @@ const savingCards = computed(() => saving.version || saving.fingerprint)
 const firstLoading = computed(() => profile.value === null && loading.value)
 const pageError = computed(() => (profile.value === null ? error.value : null))
 
+/**
+ * 部署策略把这一族接口整体关掉了？
+ *
+ * `APP_ENV=prod` 时后端对 `/api/client-profile*` 直接 404（admin/env_guard.py），
+ * 前端拿到的只是 `{"detail":"Not Found"}` —— 用户会以为是程序坏了。
+ * 这里读 `/api/platforms` 的 `capabilities.client_profile`，换成「原因 + 要设的变量名」。
+ */
+const blockedReason = computed(() =>
+  platform.clientProfileAllowed ? '' : platform.clientProfileReason,
+)
+
 async function loadProfile(): Promise<void> {
+  if (!platform.clientProfileAllowed) {
+    // 已经被部署策略关掉：不打这个必 404 的请求，页面上直接给原因。
+    loading.value = false
+    error.value = null
+    return
+  }
   loading.value = true
   error.value = null
   try {
@@ -383,17 +400,24 @@ onBeforeUnmount(() => {
     @discard="discardAll"
   >
     <template #actions>
-      <IconBtn :label="t('common.refresh')" :icon="RefreshCw" :loading="loading" @click="loadProfile" />
-      <Btn variant="quiet" :loading="saving.reset" :disabled="!profile" @click="resetAll">
-        {{ t('page.client.action.reset') }}
-      </Btn>
-      <Btn variant="primary" :icon="Search" :loading="saving.detect" @click="runDetect">
-        {{ t('page.client.action.detect') }}
-      </Btn>
+      <template v-if="platform.clientProfileAllowed">
+        <IconBtn :label="t('common.refresh')" :icon="RefreshCw" :loading="loading" @click="loadProfile" />
+        <Btn variant="quiet" :loading="saving.reset" :disabled="!profile" @click="resetAll">
+          {{ t('page.client.action.reset') }}
+        </Btn>
+        <Btn variant="primary" :icon="Search" :loading="saving.detect" @click="runDetect">
+          {{ t('page.client.action.detect') }}
+        </Btn>
+      </template>
     </template>
 
     <ErrorBlock
-      v-if="pageError"
+      v-if="blockedReason"
+      :title="t('page.client.blocked.title')"
+      :detail="blockedReason"
+    />
+    <ErrorBlock
+      v-else-if="pageError"
       :title="t('page.client.loadFailed')"
       :detail="pageError.detail"
       @retry="loadProfile"

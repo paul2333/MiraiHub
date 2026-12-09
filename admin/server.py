@@ -1487,6 +1487,16 @@ def _startup():
                     logger.warning("api_keys.key_full 已加密迁移 %d 条", _moved)
             except Exception:  # noqa: BLE001 - 迁移失败不挡启动，下次启动再试
                 logger.exception("api_keys.key_full 加密迁移失败（读取仍兼容旧 base64）")
+            # 上一代进程残留的「还在跑」的批量注册任务要显式收口：进程重启后
+            # 它们永远不会再推进，留着会让前端进度条一直转圈，误以为还在建号。
+            try:
+                from admin.platform.xingchi.services import register_jobs as _xreg
+
+                _interrupted = _xreg.mark_interrupted()
+                if _interrupted:
+                    logger.warning("残留注册任务已标记中断：%d 条", _interrupted)
+            except Exception:  # noqa: BLE001 - 失败不影响启动
+                logger.debug("收口残留注册任务失败（表可能还没建）", exc_info=True)
         if not init_ok:
             logger.error("建表/迁移未完成：服务以降级模式运行；后台仅复查连接与必要结构，修复结构后可恢复就绪")
     else:

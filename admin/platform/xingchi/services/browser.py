@@ -32,6 +32,7 @@ import random
 import shutil
 import socket
 import subprocess
+import threading
 import time
 import urllib.request
 
@@ -39,11 +40,12 @@ logger = logging.getLogger("admin.platform.xingchi.browser")
 
 #: 建号时等的上限（秒）。Turnstile 正常 1-3 秒出 token；拿不到就重新点，
 #: 不要一次死等 25 秒 —— 实测「3 次 × 25 秒」最坏要 75 秒，而真正成功多半在第 1 次。
-TURNSTILE_WAIT_S = 8.0
-#: 单次点击后最多重试几次（5 × 8 秒 = 最坏 40 秒，正常 1-3 秒就出）
-TURNSTILE_CLICKS = 5
+TURNSTILE_WAIT_S = 5.0
+#: 单次点击后最多重试几次（3 × 5 秒 = 最坏 15 秒，正常 1-3 秒就出）。
+#: 原来 5 次 × 8 秒最坏 40 秒/号，而命中几乎都在第 1 次。
+TURNSTILE_CLICKS = 3
 #: 轮询 token 的间隔（秒）。1 秒粒度会让「1 秒就出」的情况白等半秒以上。
-TURNSTILE_POLL_S = 0.35
+TURNSTILE_POLL_S = 0.25
 #: 单个账号从打开页面到提交完成的硬上限
 REGISTER_TIMEOUT_S = 120.0
 
@@ -116,6 +118,10 @@ def _wait(predicate, timeout: float, step: float = 0.5) -> bool:
 class BrowserHost:
     """托管一个常驻的 Chromium（+ Linux 下的 Xvfb），对外暴露 CDP 端点。"""
 
+    #: `ensure()` 的全局锁：并发建号时 N 个 worker 会同时调到它，
+    #: 不加锁就是各起各的浏览器、抢同一个 profile，实测这一步会从 5s 变 42s。
+    _ENSURE_LOCK = threading.Lock()
+
     def __init__(self, *, port: int | None = None, profile_dir: str | None = None,
                  private: bool = False):
         self.port = int(port or os.environ.get("XINGCHI_CDP_PORT") or 9333)
@@ -143,21 +149,28 @@ class BrowserHost:
 
     # ---- 生命周期 ----
     def ensure(self) -> dict:
-        """确保 CDP 端点可用；必要时拉起 Xvfb 与 Chromium。"""
-        if _cdp_ready(self.port):
-            return self.status()
-        if not self.binary:
-            raise RuntimeError(
-                "找不到 Chromium 系浏览器。安装 chromium / google-chrome，"
-                "或设置环境变量 XINGCHI_BROWSER 指向可执行文件。")
+        """确保 CDP 端点可用；必要时拉起 Xvfb 与 Chromium。
 
-        self._start_display()
-        self._start_browser()
-        if not _wait(lambda: _cdp_ready(self.port), 30):
-            raise RuntimeError(
-                f"Chromium 已启动但 {self.port} 端口的 CDP 未就绪，"
-                f"检查 DISPLAY={self._display or os.environ.get('DISPLAY')} 与 --no-sandbox")
-        return self.status()
+        **必须串行**：并发建号时 N 个 worker 线程会同时进来，都看到 CDP 没就绪
+        就各自 `_start_browser()` —— 抢同一个 profile 目录和调试端口，结果是
+        浏览器互相踢，实测「启动浏览器」这一步从 5s 涨到 **42.6s**，还顺手把
+        `SingletonLock` 清成残局。加了锁之后第一个线程负责起，其余直接看到 ready。
+        """
+        with BrowserHost._ENSURE_LOCK:
+            if _cdp_ready(self.port):
+                return self.status()
+            if not self.binary:
+                raise RuntimeError(
+                    "找不到 Chromium 系浏览器。安装 chromium / google-chrome，"
+                    "或设置环境变量 XINGCHI_BROWSER 指向可执行文件。")
+
+            self._start_display()
+            self._start_browser()
+            if not _wait(lambda: _cdp_ready(self.port), 30):
+                raise RuntimeError(
+                    f"Chromium 已启动但 {self.port} 端口的 CDP 未就绪，"
+                    f"检查 DISPLAY={self._display or os.environ.get('DISPLAY')} 与 --no-sandbox")
+            return self.status()
 
     def _start_display(self) -> None:
         """Linux 无 DISPLAY 时起一个 Xvfb —— headless 过不了 Turnstile。"""
@@ -270,15 +283,88 @@ def _pass_turnstile(page, *, clicks: int = TURNSTILE_CLICKS) -> str:
     raise RuntimeError(f"Turnstile {clicks} 次点击都没拿到 token")
 
 
-#: 站点接受任意 7~10 位数字 + @qq.com（不校验号段归属）
-EMAIL_DIGITS_MIN = 7
-EMAIL_DIGITS_MAX = 10
+#: QQ 号真实形态：**首位 1~9**（0 开头不是 QQ 号，一眼假），长度 8~11。
+#: 用户给的「8~12 位」里 12 位不存在 —— 老号 5~8 位、近年的号 10~11 位，
+#: 站方不校验号段归属，取 8~11 最像真人。
+QQ_DIGITS_MIN = 8
+QQ_DIGITS_MAX = 11
+
+#: 可用的邮箱域名。站方注册**不校验域名归属**，混着用更接近真人形态，
+#: 也不会让同一批号在域名上一眼看出一模一样。
+EMAIL_DOMAINS = ("@qq.com", "@163.com", "@gmail.com")
+
+_NAME_LETTERS = "abcdefghijklmnopqrstuvwxyz"
+
+#: 真实手机号段（移动 / 联通 / 电信 / 广电）。用 `1[3-9]` 那种简化正则会造出
+#: 140~144、160~164、194 这些**不存在**的号段，一眼假。
+_MOBILE_PREFIXES = (
+    "130", "131", "132", "133", "134", "135", "136", "137", "138", "139",
+    "145", "146", "147", "148", "149",
+    "150", "151", "152", "153", "155", "156", "157", "158", "159",
+    "162", "165", "166", "167",
+    "170", "171", "172", "173", "175", "176", "177", "178",
+    "180", "181", "182", "183", "184", "185", "186", "187", "188", "189",
+    "190", "191", "192", "193", "195", "196", "197", "198", "199",
+)
 
 
-def _random_email(digits: int = 0, suffix: str = "@qq.com") -> str:
-    """生成注册邮箱。`digits<=0` 时在 7~10 位之间随机取。"""
-    n = digits if digits and digits > 0 else random.randint(EMAIL_DIGITS_MIN, EMAIL_DIGITS_MAX)
-    return "".join(random.choice("0123456789") for _ in range(n)) + suffix
+def _random_local_part(domain: str) -> str:
+    """按域名生成像真人的 local part。
+
+    QQ：纯数字号，首位非 0（`0455660076` 这种 0 开头的是假号）。
+    163：网易真人多是「拼音 / 英文名 + 数字」，如 `zhangwei1988`。
+    gmail：常见「名.姓 + 数字」，如 `chen.wei88`。
+    """
+    if domain == "@qq.com":
+        n = random.randint(QQ_DIGITS_MIN, QQ_DIGITS_MAX)
+        return str(random.randint(1, 9)) + "".join(
+            random.choice("0123456789") for _ in range(n - 1))
+    if domain == "@163.com":
+        # 163 真人最常见的是**手机号**：11 位、1 开头、第二位 3~9。
+        # 但只用 `1[3-9]` 会造出 140~144 / 160~164 / 194 这些**根本不存在的号段**，
+        # 所以按真实号段表取前三位。
+        return random.choice(_MOBILE_PREFIXES) + "".join(
+            random.choice("0123456789") for _ in range(8))
+    if domain == "@gmail.com":
+        head = "".join(random.choice(_NAME_LETTERS) for _ in range(random.randint(3, 6)))
+        tail = "".join(random.choice(_NAME_LETTERS) for _ in range(random.randint(3, 5)))
+        digits = "".join(random.choice("0123456789")
+                         for _ in range(random.randint(0, 3)))
+        return f"{head}.{tail}{digits}"
+    # 自定义域名：字母 + 数字
+    letters = "".join(random.choice(_NAME_LETTERS) for _ in range(random.randint(6, 9)))
+    return letters + "".join(random.choice("0123456789") for _ in range(random.randint(1, 3)))
+
+
+def _random_email(digits: int = 0, suffix: str = "",
+                  avoid: set[str] | None = None) -> str:
+    """生成注册邮箱。
+
+    * `digits > 0`：显式指定号段位数，沿用老的纯数字行为（域名取 `suffix`，空则 @qq.com）
+    * 否则：域名在 `EMAIL_DOMAINS` 里随机，local part 按域名拟真
+    * `avoid`：已存在的邮箱集合（小写）。命中就重生成 —— 撞上已有号时
+      `upsert` 会**更新那一行**而不是新建，表现就是「建了 N 个，池子不涨」。
+      这是除了 Turnstile 之外第二条会让批量建号白跑的路径。
+
+    旧实现是「7~10 位纯数字 + @qq.com」，会生成 `0455660076@qq.com` 这种
+    0 开头的号 —— QQ 根本没有 0 开头的号，人工一看就知道是脚本批量注的。
+    """
+    domain = (suffix or "").strip()
+    if domain and not domain.startswith("@"):
+        domain = "@" + domain
+    taken = {str(item).strip().lower() for item in (avoid or ()) if str(item).strip()}
+    for _ in range(50):
+        if digits and digits > 0:
+            email = ("".join(random.choice("0123456789") for _ in range(digits))
+                     + (domain or "@qq.com"))
+        else:
+            picked = domain or random.choice(EMAIL_DOMAINS)
+            email = _random_local_part(picked) + picked
+        if email.lower() not in taken:
+            return email
+    # 极端情况（号池里几乎占满该域）：加时间戳后缀保证唯一
+    picked = domain or random.choice(EMAIL_DOMAINS)
+    return _random_local_part(picked) + str(int(time.time() * 1000) % 10000) + picked
 
 
 def _random_password() -> str:
@@ -343,7 +429,9 @@ def register_one(page, *, email: str | None = None, password: str | None = None,
     loaded = False
     for attempt in range(3):
         page.navigate("https://xingchiapi.com/register")
-        if _wait_turnstile(page, 15.0 if attempt == 0 else 10.0):
+        # 首屏要下载 SPA bundle + 过 CF 挑战，15s 偶尔不够（实测有个号卡了 40s：
+        # 三次 navigate 全超时重来）。给到 20s，后续重试给 12s。
+        if _wait_turnstile(page, 20.0 if attempt == 0 else 12.0):
             loaded = True
             break
         time.sleep(0.8)

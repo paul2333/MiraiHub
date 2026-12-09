@@ -164,10 +164,23 @@ def _error_payload(exc: client.UpstreamError,
         status = 502
         code = "upstream_internal_error"
         err_type = "upstream_internal"
-        message = (
-            "Marvis 上游服务端内部错误（上游 %s）：与你的 API Key、账号、额度都"
-            "无关，这是上游侧故障，换账号不会改变结果。稍后重试即可。"
-            "原始信息：%s" % (upstream_code or "5100007", exc.message))
+        # 两档文案：`5104002` 是上游**依赖的 RPC 服务**报错，抖动型，值得说清
+        # 「等一两分钟再发多半就好」；`5100007` 是服务端严重报错，只能说稍后重试。
+        if upstream_code == "5104002":
+            # 给客户端一个「等多久再发」的信号：RPC 抖动实测几十秒到一两分钟
+            # 就恢复，20 秒是「别立刻重撞」与「别让用户以为卡死」的折中。
+            headers["Retry-After"] = "20"
+            message = (
+                "Marvis 上游依赖服务报错（上游 5104002 RPC调用报错）：上游调用它"
+                "自己的依赖服务失败，属于上游侧的短暂故障，与你的 API Key、账号、"
+                "额度都无关，换账号也不会改变结果。网关已在同一账号上重试过 "
+                "%d 次仍未通过。稍等一两分钟再发即可。原始信息：%s"
+                % (RPC_INTERNAL_RETRIES, exc.message))
+        else:
+            message = (
+                "Marvis 上游服务端内部错误（上游 %s）：与你的 API Key、账号、额度都"
+                "无关，这是上游侧故障，换账号不会改变结果。稍后重试即可。"
+                "原始信息：%s" % (upstream_code or "5100007", exc.message))
     elif exc.kind == "quota_exceeded":
         # 账号级总额度（3000001 用户名下 token 不足）：等的是上游每日
         # 00:00(+08) 的配额重置，不是「冷却到期」—— 两种结局完全不同。
@@ -1492,14 +1505,32 @@ MODEL_QUOTA_TIGHT_KIND = "model_quota"
 
 
 # ---------------------------------------------------------------------------
-# ② 5100007（上游服务端内部错误）：同号重试一次，**不换号**
+# ② 5100007 / 5104002（上游服务端内部错误）：同号重试一次，**不换号**
 # ---------------------------------------------------------------------------
 #
 # 这个码是「上游自己出错了」，与账号无关：同一份 body 打给任何号都是同一个
 # 答案。它以前落进 5xx 的「换号重试」路径，于是一条请求把整池号依次打一遍、
 # 每个号各记一次 `note_failure`（err_count 全池 +1），用户看到「号全坏了」，
 # 而号一个都没坏。正确处置只有一条：**在同号上重试一次**，仍失败就如实报错。
-UPSTREAM_INTERNAL_CODES = ("5100007",)
+#
+# ## 5104002 为什么必须并进来（2026-12-07 线上）
+#
+# 上游回的是 `{"code":5104002,"msg":"服务端依赖RPC接口报错:RPC调用报错"}` +
+# HTTP 500。它是**上游的 RPC 依赖崩了**，与 5100007 同类，与这个号无关。
+# 之前它不在这张表里，于是被当成普通 5xx：
+#
+#     kind=upstream_error status=500 acc=465 bytes=7680155 msgs=338
+#     → 换号 3 次、3 个号各 note_failure 一次
+#     → 客户端只拿到「模型网关失败（HTTP 500）」
+#
+# 一条上游故障把整池的 err_count 打满，还把用户指向「换号 / 换 Key」这两个
+# 完全无效的方向。并进来之后走同一条路：同号重试一次，仍失败如实报「上游
+# 侧故障」。重试次数比 5100007 多给一次 —— RPC 抖动是短暂的，多等一拍
+# 命中「上游缓过来」的概率明显更高，代价只是这条请求慢 1~2 秒。
+UPSTREAM_INTERNAL_CODES = ("5100007", "5104002")
+#: `5104002`（RPC 依赖报错）单独放宽到 2 次同号重试；其余上游内部错误仍是
+#: `INTERNAL_RETRIES`。判据看 `_is_rpc_internal()`。
+RPC_INTERNAL_RETRIES = 2
 #: 同号再试几次（不含首发）。1 = 「首发 + 1 次」。
 INTERNAL_RETRIES = 1
 #: 退避基数 + 抖动上限（秒）：实测落在 1~2 秒 —— 够上游缓过来，又不至于让
@@ -1533,9 +1564,20 @@ def _is_quota_exhausted(exc: "client.UpstreamError") -> bool:
 
 
 def _is_upstream_internal(exc: "client.UpstreamError") -> bool:
-    """5100007：上游服务端内部错误（与账号无关，换号无意义）。"""
+    """5100007 / 5104002：上游服务端内部错误（与账号无关，换号无意义）。"""
     blob = _biz_blob(exc)
     return any(code in blob for code in UPSTREAM_INTERNAL_CODES)
+
+
+def _is_rpc_internal(exc: "client.UpstreamError") -> bool:
+    """5104002 单独判：上游 RPC 依赖报错 —— 抖动型，值得多等一拍。
+
+    `5100007` 是「服务端严重报错」，通常是这条请求在上游后端算挂了，重试一次
+    足够；`5104002` 是上游调自己的依赖服务失败，属短暂抖动，实测同一份请求
+    间隔 1~2 秒再发多半就过。所以它拿 `RPC_INTERNAL_RETRIES` 而不是
+    `INTERNAL_RETRIES`。
+    """
+    return "5104002" in _biz_blob(exc)
 
 
 def _max_tokens_of(body: dict) -> int:
@@ -2222,22 +2264,28 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                                 int(account.id or 0), want or "-",
                                 MAX_TOKENS_DEGRADE_TARGET)
                             continue
-                    # ② 5100007（上游服务端内部错误）：同号重试一次。
+                    # ② 5100007 / 5104002（上游服务端内部错误）：同号重试。
                     #
                     # **绝不换号**：同一份 body 打给任何号都是同一个答案，换号只会
                     # 把好号也记一次失败。仍失败就交给外层如实报错。
-                    if (internal_retries < INTERNAL_RETRIES
-                            and _is_upstream_internal(exc)):
-                        internal_retries += 1
-                        delay = (INTERNAL_RETRY_BASE
-                                 + random.uniform(0, INTERNAL_RETRY_JITTER))
-                        logger.warning(
-                            "Marvis 上游内部错误同号重试 acc=%s code=5100007 "
-                            "第 %d/%d 次，退避 %.2fs（不换号）",
-                            int(account.id or 0), internal_retries,
-                            INTERNAL_RETRIES, delay)
-                        time.sleep(delay)
-                        continue
+                    #
+                    # 重试上限按码分开：`5100007`（服务端严重报错）1 次够；
+                    # `5104002`（上游 RPC 依赖报错）是抖动型，给 2 次。
+                    if _is_upstream_internal(exc):
+                        limit = (RPC_INTERNAL_RETRIES if _is_rpc_internal(exc)
+                                 else INTERNAL_RETRIES)
+                        if internal_retries < limit:
+                            internal_retries += 1
+                            delay = (INTERNAL_RETRY_BASE
+                                     + random.uniform(0, INTERNAL_RETRY_JITTER))
+                            logger.warning(
+                                "Marvis 上游内部错误同号重试 acc=%s code=%s "
+                                "第 %d/%d 次，退避 %.2fs（不换号）",
+                                int(account.id or 0),
+                                "5104002" if _is_rpc_internal(exc) else "5100007",
+                                internal_retries, limit, delay)
+                            time.sleep(delay)
+                            continue
                     raise
         except client.UpstreamError as exc:
             shared.release(account)
@@ -2282,7 +2330,7 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                 # 不吃 note_failure：号本身是健康的，只是「这个模型 + 当次」额度
                 # 不够 —— 计 err_count 会把它一路推向熔断。
                 continue
-            # ② 5100007（上游服务端内部错误）：同号重试也在上面用掉了，
+            # ② 5100007 / 5104002（上游服务端内部错误）：同号重试也在上面用掉了，
             # 仍失败就如实报错 —— **不换号、不 note_failure、不进 exclude**。
             if _is_upstream_internal(exc):
                 last_error = exc

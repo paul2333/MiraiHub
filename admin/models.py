@@ -1006,3 +1006,37 @@ class Schedule(Base):
     stop_after = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class RegisterJobRecord(Base):
+    """平台「批量建号 / 批量注册」任务的落库结果。
+
+    为什么必须落库：`jobrunner` 的进度是**进程内存** —— 前端刷新只能把
+    「还在跑」的任务接回来，任务一结束或服务重启，结果就查不到了。批量建号
+    偏偏是分钟级任务，每个号都要过 Turnstile、签到、建 key，用户最需要事后
+    核对「哪几个成了、哪几个失败了、为什么失败」。
+
+    写入口：`admin/platform/xingchi/services/register_jobs.py`。
+    `snapshot()` 输出与 `jobrunner.snapshot()` 同形，前端进度组件不用改。
+    """
+
+    __tablename__ = "register_jobs"
+
+    job_id = Column(String(32), primary_key=True)
+    platform = Column(String(24), default="", index=True)
+    key = Column(String(64), default="")
+    title = Column(String(120), default="")
+    #: running | finished | failed | interrupted（进程重启时由 mark_interrupted 收口）
+    status = Column(String(16), default="running")
+    phase = Column(String(120), default="")
+    total = Column(Integer, default=0)
+    done = Column(Integer, default=0)
+    ok = Column(Integer, default=0)
+    failed = Column(Integer, default=0)
+    summary = Column(String(500), default="")
+    error = Column(String(500), default="")
+    items_json = Column(Text, default="")
+    payload_json = Column(Text, default="")
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    finished_at = Column(DateTime, nullable=True)

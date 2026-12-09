@@ -31,7 +31,7 @@ def assert_test_database(engine) -> None:
     接受 SQLAlchemy 的 ``Engine``，也接受任何带 ``url`` 属性的替身对象。
 
     默认配置会被拒绝，这是刻意的：`ADMIN_DATABASE_URL` 缺省指向
-    ``workbuddy_admin``，而那两条用例会 `drop_all` / 清表，跑在部署库上
+    ``mirai_admin``，而那两条用例会 `drop_all` / 清表，跑在部署库上
     等于清库。要跑它们，请先把 ``ADMIN_DATABASE_URL`` 指向名字里带
     test / tmp 的库（或 ``sqlite:///:memory:``）。
     """

@@ -10,7 +10,7 @@ import os
 
 os.environ.setdefault(
     "ADMIN_DATABASE_URL",
-    "mysql+pymysql://root:root@127.0.0.1:3306/workbuddy_admin?charset=utf8mb4")
+    "mysql+pymysql://root:root@127.0.0.1:3306/mirai_admin?charset=utf8mb4")
 
 import pytest
 

@@ -57,6 +57,8 @@ def isolated_native_gateway():
         load_native('compaction')
         # observe 现在从 response_stream 取终态判定，先把它载入被存根的同名包
         load_native('response_stream')
+        # gateway 现在还会 import stateful（有状态历史垫片），同样先载入
+        load_native('stateful')
         observation = load_native('observe')
         gateway = load_native('gateway')
         assert 'admin.config' not in sys.modules
@@ -146,7 +148,8 @@ def test_native_responses_aggregate_preserves_payload_and_updates_only_sink(nati
     sink = {}
     result = gateway._aggregate(raw, {}, 'responses', 'synthetic-model', sink)
     assert json.loads(result.body) == response
-    assert sink == {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}
+    assert sink == {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0,
+                    'cached_tokens': 4}
 
 def test_native_chat_shim_billing_sink_keeps_integer_zero(native):
     gateway, _ = native
@@ -155,11 +158,80 @@ def test_native_chat_shim_billing_sink_keeps_integer_zero(native):
     shim = gateway._ChatStreamShim('synthetic-model')
     shim.feed({'type': 'response.completed', 'response': response})
     assert response == before
-    assert shim.usage == {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0}
+    assert shim.usage == {'prompt_tokens': 0, 'completion_tokens': 0, 'total_tokens': 0,
+                          'cached_tokens': 4}
 
-def test_observe_and_cache_boundaries_are_characterized_not_unified(native):
+def test_observe_and_billing_agree_on_cache_hit(native):
+    """观测侧与记账侧对同一份 usage 必须得出同一个命中数。
+
+    两条链路各自解析：`observe._usage`（观测 jsonl）与 `gateway._extract_usage`
+    （`usage_logs.cached_tokens`）。两者不一致时，控制台「命中率」与观测文件
+    会互相打脸 —— 星驰命中率恒为 “—” 就是这个分叉的产物。
+    """
     gateway, observation = native
     response = response_with_conflicting_aliases()
     assert observation._usage(response['usage']) == {
         'input_tokens': 0, 'output_tokens': 0, 'total_tokens': 0, 'cached_tokens': 4}
-    assert 'cached_tokens' not in gateway._extract_usage(response)
+    assert gateway._extract_usage(response)['cached_tokens'] == 4
+
+#: 星驰 `/v1/responses` 的真实形态（2026-12-08 线上抓包）。
+LIVE_USAGE = {'input_tokens': 29377, 'output_tokens': 2164, 'total_tokens': 31541,
+              'input_tokens_details': {'cached_tokens': 3712},
+              'output_tokens_details': {'reasoning_tokens': 2083}}
+
+@pytest.mark.parametrize('usage,expected', [
+    (LIVE_USAGE, 3712),
+    ({'input_tokens': 10, 'output_tokens': 1, 'input_tokens_details': {'cached_tokens': 3712}}, 3712),
+    ({'input_tokens': 10, 'output_tokens': 1, 'prompt_tokens_details': {'cached_tokens': 3712}}, 3712),
+    ({'input_tokens': 10, 'output_tokens': 1, 'cached_tokens': 3712}, 3712),
+    ({'input_tokens': 10, 'output_tokens': 1, 'cache_read_input_tokens': 3712}, 3712),
+    ({'input_tokens': 10, 'output_tokens': 1, 'prompt_cache_hit_tokens': 3712}, 3712),
+    # 两套写法同时出现：以 prompt_tokens_details（OpenAI 权威那套）为准
+    ({'input_tokens': 10, 'output_tokens': 1, 'cached_tokens': 7,
+      'prompt_tokens_details': {'cached_tokens': 3712}}, 3712),
+    # 上游明确回 0 = 真的没命中，要落库成 0，不能当缺失
+    ({'input_tokens': 10, 'output_tokens': 1,
+      'input_tokens_details': {'cached_tokens': 0}}, 0),
+    # 脏值一律当取不到
+    ({'input_tokens': 10, 'output_tokens': 1, 'cached_tokens': -1}, None),
+    ({'input_tokens': 10, 'output_tokens': 1, 'cached_tokens': True}, None),
+    ({'input_tokens': 10, 'output_tokens': 1, 'cached_tokens': 'n/a'}, None),
+    ({'input_tokens': 10, 'output_tokens': 1, 'input_tokens_details': None}, None),
+])
+def test_cache_read_shapes(native, usage, expected):
+    gateway, _ = native
+    actual = gateway._extract_usage({'usage': usage})
+    if expected is None:
+        # 缺键 = 库里 NULL = 控制台 “—”；**不许**用 0 顶替
+        assert 'cached_tokens' not in actual
+    else:
+        assert actual['cached_tokens'] == expected
+        assert type(actual['cached_tokens']) is int
+    assert actual['prompt_tokens'] == usage['input_tokens']
+    assert actual['completion_tokens'] == usage['output_tokens']
+
+def test_cache_extraction_does_not_mutate_upstream_payload(native):
+    """透传给客户端的响应体必须一个字节都不动 —— 命中数只进记账侧。"""
+    gateway, _ = native
+    response = {'id': 'x', 'status': 'completed', 'usage': deepcopy(LIVE_USAGE), 'output': []}
+    before = deepcopy(response)
+    assert gateway._extract_usage(response)['cached_tokens'] == 3712
+    assert response == before
+
+def test_chat_usage_exposes_cache_as_prompt_tokens_details(native):
+    """chat 协议的客户端只认 `prompt_tokens_details.cached_tokens`。
+
+    ccswitch 这类客户端按 `prompt - cached` 显示「新增输入」，
+    少这个字段它就会把 29,377 全算成新增输入、命中恒为 0。
+    """
+    gateway, _ = native
+    sink = gateway._extract_usage({'usage': deepcopy(LIVE_USAGE)})
+    chat = gateway._chat_usage(sink)
+    assert chat['prompt_tokens'] == 29377
+    assert chat['prompt_tokens_details'] == {'cached_tokens': 3712}
+
+def test_chat_usage_omits_cache_details_when_upstream_silent(native):
+    gateway, _ = native
+    chat = gateway._chat_usage(gateway._extract_usage(
+        {'usage': {'input_tokens': 10, 'output_tokens': 2}}))
+    assert 'prompt_tokens_details' not in chat

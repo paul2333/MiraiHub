@@ -61,6 +61,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import secrets
 import threading
@@ -380,6 +381,17 @@ class PhoneLoginSession:
     invite_code: str = ""
     invitation_result: dict | None = None
     official_token: dict | None = None
+    #: 这次登录在「设备号」这一维上的取值（qimei36）。
+    #:
+    #: 为什么需要：官方页接力天然带设备号（上游前端自己塞的），而短信直连
+    #: 原本**什么都不带** —— 于是同一个账号「登录时无设备、使用时有一台派生
+    #: 设备」，前后不一致本身就是可判别的信号。这里在发码时按手机号定一个值，
+    #: 收尾时再把它写进凭证（见 `build_credential_json` 的 `qimei_hint`），
+    #: 之后每一次 API 请求都从凭证里读同一个值 —— 登录与使用共用一个设备号。
+    #:
+    #: 重登已有账号时，调用方应**先**把它设成该号历史使用的值
+    #: （`qimei.for_account(uid)`），否则等于给这个号换了台机器。
+    qimei_hint: str = ""
     #: 成功时刻（配合 GC 的宽限期，见 `_gc_locked`）。
     consumed_at: float = 0.0
 
@@ -402,6 +414,19 @@ class PhoneLoginSession:
             "Origin": HOST,
             "Referer": referer or (HOST + "/"),
         }
+        # 设备号：只在本会话已经定下取值时才带。
+        #
+        # 官方网页版每一个请求都带它（`WorkbuddyAuthStateHeaderProvider`），
+        # 短信直连原本一个头都没有 —— 「登录链无设备、API 请求有设备」这个
+        # 前后不一致是本次要消掉的变量。
+        #
+        # 逃生开关 `WB_LOGIN_QIMEI=0`：万一上游某些端点对多余的头敏感，
+        # 先关它排除干扰，再逐个端点打开定位。
+        if self.qimei_hint and os.getenv("WB_LOGIN_QIMEI", "1").strip().lower() \
+                not in ("0", "off", "false", "no", "disable", "disabled"):
+            h["X-Device-Id-List"] = json.dumps(
+                {"qimei36": self.qimei_hint}, ensure_ascii=False,
+                separators=(",", ":"))
         h.update(extra or {})
         return h
 
@@ -566,6 +591,27 @@ def get_session(sid: str) -> PhoneLoginSession:
     if not sess:
         raise WbLoginError("登录会话不存在或已过期，请重新开始", step="session")
     return sess
+
+
+def drop_session(sid: str) -> bool:
+    """主动收掉一个会话（取消 / 超时回收用）。
+
+    为什么需要它：`_gc_locked()` 只按 `SESSION_TTL`（15 分钟）回收，而官方页
+    接力这类前台流程 1~2 分钟就有结论了。等满 15 分钟意味着一个白占的
+    `httpx.Client`（连接池 + socket）要在表里躺十几分钟 —— 管理端点上反复
+    「开始 / 取消」几十次就能把 fd 堆上去。这里给调用方一个立刻松开的口子。
+
+    返回是否真的移除了一个会话（幂等：重复调用第二个就是 False）。
+    """
+    with _lock:
+        sess = _sessions.pop(str(sid or "").strip(), None)
+    if sess is None:
+        return False
+    try:
+        sess.close()
+    except Exception:  # noqa: BLE001 - 关连接池失败不该影响调用方
+        _logger.debug("wb_login: 关闭会话连接池失败 sid=%s", str(sid)[:8], exc_info=True)
+    return True
 
 
 def _new_session() -> PhoneLoginSession:
@@ -782,6 +828,15 @@ def _send_sms_locked(sess: PhoneLoginSession, mobile: str, country_code: str) ->
     sess.mobile = mobile
     sess.country_code = country_code
     sess.code_sent_at = time.time()
+    # 设备号在「发码」这一刻定下来：这是整条链上第一个属于这个号的稳定标识。
+    # 收尾时它会写进凭证（build_credential_json 的 qimei_hint），之后所有
+    # API 请求读同一个值。重登已有账号时调用方应先设好 uid 派生的值，
+    # 这里只在为空时兜底。
+    if not sess.qimei_hint:
+        from admin.platform.workbuddy.core import qimei as _qimei
+        # 种子带国家码：不同国家可能撞同一串数字，撞上就是两个号共用一台
+        # "设备"，比不派发更糟。
+        sess.qimei_hint = _qimei.derive(f"{country_code}:{mobile}")
     _logger.info("wb_login: 已发验证码 sid=%s mobile=%s***", sess.sid[:8], mobile[:3])
     return {"expires_in": int(obj.get("expires_in") or obj.get("expire") or 60)}
 
@@ -1118,7 +1173,9 @@ def _finish_with_code(sess: PhoneLoginSession, oneid_code: str) -> dict:
                      sess.sid[:8])
         account = _merge_account(account, _fetch_account_by_token(cred))
 
-    built = build_credential_json(cred, account)
+    built = build_credential_json(cred, account,
+                                  qimei_hint=sess.qimei_hint,
+                                  login_path="sms")
     built = _refresh_personal_sentinel(built, sess)
     check = validate_credential(built)
     if not check.ok:
@@ -1183,7 +1240,9 @@ def _refresh_personal_sentinel(credential_json: str,
         return credential_json
 
 
-def build_credential_json(token: dict, account: dict) -> str:
+def build_credential_json(token: dict, account: dict, *,
+                          qimei_hint: str = "",
+                          login_path: str = "") -> str:
     """把上游 token + 账号信息拼成与桌面端**同构**的 `.info` 凭证。
 
     字段对齐本机真实凭证（`%LOCALAPPDATA%\\CodeBuddyExtension\\...\\workbuddy-desktop.info`）：
@@ -1250,6 +1309,24 @@ def build_credential_json(token: dict, account: dict) -> str:
         auth["refreshExpiresAt"] = now_ms + refresh_expires_in * 1000
     if token.get("scope"):
         auth["scope"] = str(token["scope"])
+
+    # ---- 设备号显式落定 -------------------------------------------------
+    #
+    # `qimei.resolve()` 的优先级是「凭证里的显式值 > uid 派生 > 手机号派生」
+    # （见 qimei.override_of）。写进来之后，登录链与之后每一次 API 请求
+    # 共用同一个 qimei36，不再出现「登录无设备、用时有一台」的错位。
+    #
+    # 对已有账号这是 **no-op**：`for_account(uid)` 派生的值与写进去的相同，
+    # 请求行为一个字节都不变，只是把"派生"固化成"显式"，变成可携带的。
+    if not qimei_hint:
+        from admin.platform.workbuddy.core import qimei as _qimei
+        qimei_hint = _qimei.for_account(acct.get("uid") or "", phone)
+    if qimei_hint:
+        auth["qimei36"] = qimei_hint
+    if login_path:
+        #: 登录路径留痕。凭证结构与两条路径完全同构（同一个收尾函数），
+        #: 不写这一笔，事后就永远分不出「短信登的」和「官方页接力登的」。
+        auth["_meta"] = {"login_path": login_path, "login_at": now_ms}
 
     return json.dumps({"account": acct, "auth": auth}, ensure_ascii=False, indent=2)
 
@@ -1534,7 +1611,8 @@ def fetch_credential_by_state(state: str) -> dict | None:
     return data
 
 
-def build_credential_from_token(token: dict) -> tuple[str, dict]:
+def build_credential_from_token(token: dict, *, login_path: str = "official",
+                                qimei_hint: str = "") -> tuple[str, dict]:
     """由 token 换取账号信息并组装 .info 凭证。
 
     返回 `(credential_json, meta)`；自检不过则抛 `WbLoginError`。
@@ -1544,7 +1622,9 @@ def build_credential_from_token(token: dict) -> tuple[str, dict]:
     """
     account = _fetch_account_by_token(token)
 
-    built = build_credential_json(token, account)
+    built = build_credential_json(token, account,
+                                  qimei_hint=qimei_hint,
+                                  login_path=login_path)
     check = validate_credential(built)
     if not check.ok:
         raise WbLoginError(f"生成的凭证未通过自检：{check.reason}", step="selfcheck")

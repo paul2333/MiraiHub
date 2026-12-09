@@ -401,7 +401,14 @@ class _RewardClient:
             kwargs = {"method": method, "token": self.access, "body": body}
             if timeout is not None:
                 kwargs["timeout"] = timeout
-            return pg._req(path, **kwargs)
+            # 连接层抖动（status 0 = 请求没拿到响应）重试一次：批量签到几十个号
+            # 连着打，尾部必然有一两个被 RST，不重试就会在界面上留一条
+            # 「签到失败 HTTP 0」，而号的额度其实没领。
+            status, payload = pg._req_with_retry(path, attempts=2, **kwargs)
+            if status == 0:
+                logger.info("星驰奖励请求重试后仍失败 account=%s path=%s",
+                            getattr(self._acc, "id", "?"), path)
+            return status, payload
         except Exception as exc:  # noqa: BLE001 - 网络异常按 0 返回，绝不冒泡
             logger.warning("星驰奖励请求异常 account=%s path=%s：%s",
                            getattr(self._acc, "id", "?"), path, type(exc).__name__)
@@ -563,6 +570,25 @@ def _merge_auth(db, acc: Account, *, access: str | None = None,
             # parameters or credential-bearing driver diagnostics.
             raise _CredentialPersistenceError("rotated credential persistence failed") from exc
         return acc, _load_auth(acc)
+
+
+def record_checkin(db, account_id: int, *, amount: int = 0, balance=None,
+                   status: str = "ok") -> None:
+    """把「绕开本模块的签到」补记进状态表与流水表。
+
+    批量建号走的是 `platform_gateway.provision_fast`（纯 HTTP 直连），不经过
+    `run_account`，所以 `xingchi_reward_state` / `xingchi_reward_events` 里
+    什么都没有。而账号池的「签到状态」正好读这两张表 —— 于是额度已经到账
+    （balance=300），界面却一直显示「未签到」，重启后要等下一轮签到调度才恢复。
+    """
+    day = _site_today()
+    fields: dict = {"day": day, "checkin_status": status,
+                    "checkin_amount": _int(amount)}
+    if balance is not None:
+        fields["balance"] = _int(balance)
+    _save_state(db, account_id, fields)
+    _save_events(db, account_id, day,
+                 [{"action": "checkin", "status": status, "amount": _int(amount)}])
 
 
 def _save_state(db, account_id: int, fields: dict) -> None:

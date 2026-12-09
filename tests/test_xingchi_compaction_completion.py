@@ -350,10 +350,60 @@ def test_actual_sender_refuses_unsupported_media_instead_of_flattening(transport
 
 @pytest.mark.parametrize("mode", [None, "off", "shadow", "fold", "flatten_all"])
 @pytest.mark.parametrize("field", ["previous_response_id", "conversation", "conversation_id"])
-def test_incomplete_server_side_history_is_explicitly_refused(transport, monkeypatch, mode, field):
+def test_unknown_server_side_history_is_explicitly_refused(transport, monkeypatch, mode, field):
+    """未知的服务端历史 id：**明确拒绝**，绝不发半截对话给上游。
+
+    2026-12-08 之前这里一律拒（`stateful_history_unsupported`）。现在网关自己
+    记着每个 response id 的完整历史（见 `stateful.py`），能还原就还原；这个
+    用例给的是一个**从没见过的 id**，还原不了 —— 那就必须报错让客户端重发
+    全量历史，而不是拼一个断了前文的请求。
+    """
     if mode is not None:
         monkeypatch.setenv("XINGCHI_COMPACT_MODE", mode)
     response = transport.http.post("/v1/responses", json={"input": [user()], field: "synthetic-server-state"})
     assert response.status_code == 422, response.text
-    assert "stateful_history_unsupported" in response.text
+    assert "stateful_history_unknown" in response.text or "stateful_history_unsupported" in response.text
     assert transport.sent == []
+
+
+def test_known_server_side_history_is_rehydrated(transport, monkeypatch):
+    """能还原就还原：客户端只发一条新增消息，上游收到的必须是全量历史。"""
+    from admin.platform.xingchi import stateful
+
+    first = user()
+    stateful.remember("synthetic-known", [first], None)
+    monkeypatch.setenv("XINGCHI_COMPACT_MODE", "fold")
+    response = transport.http.post("/v1/responses", json={
+        "input": [{"type": "message", "role": "user",
+                   "content": [{"type": "input_text", "text": "synthetic-next"}]}],
+        "previous_response_id": "synthetic-known"})
+    assert response.status_code == 200, response.text
+    sent = transport.sent[-1]["input"]
+    assert sent[0] == first and len(sent) == 2
+    assert "previous_response_id" not in transport.sent[-1]
+    stateful.reset()
+
+
+def test_reasoning_effort_is_capped_before_it_reaches_upstream(transport, monkeypatch):
+    """`effort=max` 在长上下文里跑不完一次往返（2026-12-08 实测 5 分钟还没收敛）。
+
+    这里锁的是**真正发上游的那份 body**：客户端要 max，上游收到的必须是压过的档位。
+    """
+    monkeypatch.delenv(g.REASONING_CAP_ENV, raising=False)
+    response = transport.http.post("/v1/responses", json={
+        "input": [user()], "reasoning": {"effort": "max", "summary": "auto"}})
+    assert response.status_code == 200, response.text
+    assert transport.sent[-1]["reasoning"] == {"effort": "high", "summary": "auto"}
+
+
+def test_history_reasoning_items_never_reach_upstream(transport, monkeypatch):
+    """历史里的推理条目每轮被客户端原样带回，实测占掉大半个请求体。"""
+    monkeypatch.delenv(g.DROP_REASONING_ENV, raising=False)
+    reasoning = {"type": "reasoning", "summary": [],
+                 "content": [{"type": "reasoning_text", "text": "synthetic-thought"}]}
+    response = transport.http.post("/v1/responses", json={
+        "input": [user(0), reasoning, user(1)]})
+    assert response.status_code == 200, response.text
+    sent = transport.sent[-1]["input"]
+    assert all(item.get("type") != "reasoning" for item in sent)
+    assert len(sent) == 2

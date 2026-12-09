@@ -28,7 +28,7 @@ import {
   type TableRow,
 } from '@/components'
 import { Inbox } from 'lucide-vue-next'
-import { FMT_EMPTY, fmtCredit, fmtFullTime, fmtInt } from '@/utils/format'
+import { FMT_EMPTY, beijingParts, fmtCredit, fmtFullTime, fmtInt, toDate } from '@/utils/format'
 import { useI18n } from '@/i18n'
 import type { AccountRow } from '@/api/accounts'
 import { toRewardCell, type RewardCellView } from '@/api/xingchi'
@@ -96,6 +96,9 @@ function renderAccount(row: TableRow): VNodeChild {
     sub.push(h('span', { class: 'acc-cell__sep', 'aria-hidden': 'true' }, '·'))
     sub.push(h(TitleTip, { content: String((item.domain) ?? '') }, { default: () => h('span', { class: 'acc-cell__domain' }, item.domain) }))
   }
+  // 注册时间：批量屯号时最要紧的就是「哪一批是几点建的」。
+  // 单独成列（`renderCreatedAt`），**不要**塞进副行 —— 副行已经有 UID + 域名，
+  // 再加一段会被省略号吃掉，实测用户根本看不到。
   const main: VNodeChild[] = [
     // 名称可点：打开详情抽屉（契约「点击行进入详情」；只做名称可点，避免误触勾选框与行操作）
     h(TitleTip, { content: String((item.name) ?? '') }, { default: () => h(
@@ -196,6 +199,26 @@ function renderLastUsed(row: TableRow): VNodeChild {
   return h(TitleTip, { content: String((fmtFullTime(item.raw.last_used_at)) ?? '') }, { default: () => h('span', { class: 'acc-muted' }, item.lastUsedText) })
 }
 
+/** 注册时间：批量屯号最要紧的就是「哪一批是几点建的」。
+ *
+ * 库里存的是 **UTC**（`datetime.utcnow()`，标准做法），`created_at` 序列化出来
+ * 不带时区后缀，直接 `slice` 出来就是个 UTC 时间 —— 东八区会整体差 8 小时
+ * （实测显示 02:11，实际 10:11）。所以必须走 `toDate`（无时区按 UTC 解析）
+ * 再用 `beijingParts` 折成 UTC+8，跟浏览器所在时区无关。
+ */
+function renderCreatedAt(row: TableRow): VNodeChild {
+  const item = row as AccountRow
+  const date = toDate(item.raw.created_at)
+  if (!date) return h('span', { class: 'acc-faint' }, FMT_EMPTY)
+  const p = beijingParts(date)
+  const two = (n: number): string => String(n).padStart(2, '0')
+  const short = `${two(p.mo)}-${two(p.d)} ${two(p.h)}:${two(p.mi)}`
+  const full = `${p.y}-${two(p.mo)}-${two(p.d)} ${two(p.h)}:${two(p.mi)}:${two(p.s)}`
+  return h(TitleTip, { content: `${full}（UTC+8）` }, {
+    default: () => h('span', { class: 'acc-muted tnum' }, short),
+  })
+}
+
 function renderNote(row: TableRow): VNodeChild {
   const item = row as AccountRow
   if (!item.boundKeyName) return h('span', { class: 'acc-faint' }, FMT_EMPTY)
@@ -239,6 +262,9 @@ function actionList(item: AccountRow): RowAction[] {
   ]
   if (item.features.checkin) actions.push({ key: 'checkin', label: t('page.accounts.actCheckin') })
   if (item.platform === 'xingchi') {
+    // 注册密码：批量建的号密码是随机生成的，站方要求重登 / 改密时只能靠它。
+    // 放进行操作里，不用进详情抽屉也能复制。
+    if (item.raw.password) actions.push({ key: 'copy-password', label: t('page.accounts.actCopyPassword') })
     actions.push({ key: 'redeem', label: t('page.accounts.actRedeem') })
     actions.push({ key: 'reward-log', label: t('page.accounts.actRewardLog') })
     if (props.browserLoginAllowed) actions.push({ key: 'relogin', label: t('page.accounts.actRelogin') })
@@ -326,6 +352,13 @@ const columns = computed<TableColumn[]>(() => {
     })
   }
   list.push(
+    {
+      key: 'createdAt',
+      title: t('page.accounts.colCreatedAt'),
+      mobile: 'meta',
+      width: 116,
+      render: renderCreatedAt,
+    },
     {
       key: 'lastUsed',
       title: t('page.accounts.colLastUsed'),

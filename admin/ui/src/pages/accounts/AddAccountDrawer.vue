@@ -26,6 +26,7 @@ import {
   authStepIndex,
   beginBrowserAuth,
   beginManualAuth,
+  cancelBrowserAuth,
   buildImportSubmission,
   countryCodes,
   defaultVerify,
@@ -116,8 +117,17 @@ const TITLE_KEY = {
   authorize: 'add.method.authorize',
 } as const
 
+/** 授权入口的标题：平台给了 `authorizeLabelKey` 就用它（WorkBuddy 不是扫码）。 */
+function titleOf(kind: AddDrawerKind): string {
+  const flow = flowOf(props.spec)
+  if (kind === 'authorize' && flow?.authorizeLabelKey) {
+    return t(flow.authorizeLabelKey as Parameters<Translate>[0])
+  }
+  return t(TITLE_KEY[kind])
+}
+
 const title = computed(() =>
-  t('page.accounts.addJoin', { title: t(TITLE_KEY[props.kind]), platform: props.platformName }),
+  t('page.accounts.addJoin', { title: titleOf(props.kind), platform: props.platformName }),
 )
 
 function close(): void {
@@ -519,6 +529,62 @@ const fallbackReady = computed(() => authFallback.value?.kind === 'password'
   : Boolean(fallbackValue.value.trim()))
 
 /**
+ * 登录方式（QQ / 微信…）。
+ *
+ * 由平台声明驱动（`flowOf(spec).loginTypes`），页面不写 `if (platform === 'marvis')`。
+ * Marvis 两种都能登 —— 早期只有 QQ，微信根本没入口，用户看到的就是
+ * 「微信的二维码显示不出来」。切换时如果已经发起过，直接重新发起：
+ * 让用户自己再找一次按钮是把简单事变复杂。
+ */
+const authLoginTypes = computed(() => flowOf(props.spec)?.loginTypes || [])
+const authLoginType = ref('')
+
+function defaultLoginType(): string {
+  return authLoginTypes.value[0]?.value || ''
+}
+
+/** 选中的登录方式是不是「行内切换」有意义（只有一种就不显示选择器）。 */
+const showLoginTypes = computed(() => authLoginTypes.value.length > 1)
+const loginTypeOptions = computed(() => authLoginTypes.value.map((item) => ({
+  value: item.value,
+  label: t(item.labelKey as Parameters<Translate>[0]),
+})))
+
+watch(authLoginTypes, (list) => {
+  if (!list.some((item) => item.value === authLoginType.value)) {
+    authLoginType.value = list[0]?.value || ''
+  }
+}, { immediate: true })
+
+/** 二维码图的第几次重试（服务端首图要 2~10 秒，`<img>` 早请求会 404）。 */
+const qrRetry = ref(0)
+const qrSrc = computed(() => {
+  const base = authView.value.qrImage || ''
+  if (!base) return ''
+  return qrRetry.value ? `${base}${base.includes('?') ? '&' : '?'}r=${qrRetry.value}` : base
+})
+/** 二维码还没出来时占的地方（不能留白，否则用户以为卡死了）。 */
+const showQrPlaceholder = computed(() => (
+  !authView.value.qrImage
+  // 已经有「打开授权页」地址的（WorkBuddy 官方页接力那种）根本不是扫码流程，
+  // 给它挂个「正在生成二维码」是纯误导。
+  && !authView.value.url
+  && authView.value.state !== 'idle'
+  && authView.value.state !== 'failed'
+  && authView.value.state !== 'authorized'
+))
+
+watch(() => authView.value.qrImage, () => {
+  qrRetry.value = 0
+})
+
+function onQrError(): void {
+  // 12 次 × 700ms ≈ 8 秒，覆盖 QQ 首图最慢的那一档
+  if (qrRetry.value >= 12) return
+  qrRetry.value += 1
+}
+
+/**
  * 是否跑在安卓壳（APK）里。
  *
  * APK 的 WebView 在 `await` 之后调 `window.open` 会丢掉「用户手势」，
@@ -580,6 +646,27 @@ function resetAuth(): void {
   fallbackValue.value = ''
   fallbackUsername.value = ''
   fallbackPassword.value = ''
+  qrRetry.value = 0
+  authLoginType.value = defaultLoginType()
+}
+
+/**
+ * 收掉服务端那条授权会话。
+ *
+ * 为什么不靠服务端 TTL：Marvis 一个会话就是一个 headless 浏览器进程，
+ * WorkBuddy 一个会话是一个上游连接池。用户点「取消 / 重新发起」之后还让它们
+ * 躺几分钟，等于把「点了取消」当半个假的（实测残留几十个 msedge 之后，
+ * 新的扫码会话直接出不了码）。
+ *
+ * 只在**还没成功**时发：已经入池的会话再取消一次没意义。
+ */
+function cancelAuthSession(): void {
+  const session = authSession.value
+  const id = String(session.sid || session.auth_id || '')
+  authSession.value = {}
+  if (!id || authView.value.state === 'authorized') return
+  // fire-and-forget：取消失败不该弹错误打断用户
+  void cancelBrowserAuth(props.spec, { ...session }).catch(() => undefined)
 }
 
 async function onSubmitAuthFallback(): Promise<void> {
@@ -614,8 +701,12 @@ async function onBeginAuth(): Promise<void> {
   stopAuthPoll()
   const generation = authGeneration
   authBusy.value = true
+  qrRetry.value = 0
+  cancelAuthSession()          // 换方式 / 重开之前，先放掉上一条会话
   try {
-    const payload = await beginBrowserAuth(props.spec, t)
+    const payload = await beginBrowserAuth(props.spec, t, {
+      loginType: authLoginType.value || undefined,
+    })
     if (generation !== authGeneration || !props.show) return
     if (storageOf(props.spec) === 'codar' && payload.auth_id) {
       payload.qr_image = '/api/codar/auth/qr.png?auth_id=' + encodeURIComponent(String(payload.auth_id))
@@ -652,8 +743,11 @@ async function onBeginManual(): Promise<void> {
   stopAuthPoll()
   const generation = authGeneration
   authBusy.value = true
+  cancelAuthSession()
   try {
-    const payload = await beginManualAuth(props.spec, t)
+    const payload = await beginManualAuth(props.spec, t, {
+      loginType: authLoginType.value || undefined,
+    })
     if (generation !== authGeneration || !props.show) return
     authSession.value = { ...payload }
     authView.value = authStateOf(payload)
@@ -663,6 +757,17 @@ async function onBeginManual(): Promise<void> {
   } finally {
     authBusy.value = false
   }
+}
+
+/** 切换登录方式：已经发起过就直接按新方式重开，别让用户再找一次按钮。 */
+async function onPickLoginType(value: string): Promise<void> {
+  if (authBusy.value || value === authLoginType.value) return
+  authLoginType.value = value
+  const started = authView.value.state !== 'idle'
+  if (!started) return
+  const manualMode = authView.value.mode === 'manual' || Boolean(authView.value.needCallback)
+  if (manualMode) await onBeginManual()
+  else await onBeginAuth()
 }
 
 async function pollAuthOnce(): Promise<void> {
@@ -702,11 +807,17 @@ function startAuthPoll(): void {
   stopAuthPoll()
   authTicks.value = 0
   const deadline = Date.now() + Math.max(30, Number(authSession.value.expires_in) || 300) * 1000
-  const interval = Math.max(2, Number(authSession.value.interval) || 2) * 1000
+  // 服务端给的键名是 `poll_interval`；`interval` 是早期约定，两个都认。
+  // 原来只读 `interval`，于是无论后端说什么前端都按 2 秒轮（二维码换码后
+  // 要晚一拍才能在界面上看见）。
+  const interval = Math.max(1.5, Number(authSession.value.poll_interval)
+    || Number(authSession.value.interval) || 2) * 1000
   authTimer = setInterval(() => {
     if (Date.now() >= deadline) {
+      // 服务端那边同样会在 expires_in 到点时收掉会话并把状态判成 failed；
+      // 这里先停下轮询，别让前端继续打一个已经没意义的接口。
       stopAuthPoll()
-      authView.value = { ...authView.value, state: 'failed' }
+      authView.value = { ...authView.value, state: 'failed', message: t('page.accounts.authExpired') }
       return
     }
     void pollAuthOnce()
@@ -727,12 +838,15 @@ const authStateText = computed(() => {
   if (state === 'authorized') return t('page.accounts.authAuthorized')
   if (state === 'failed') return t('page.accounts.authFailedState')
   if (state === 'idle') return t('page.accounts.authIdle')
+  if (authView.value.scanned) return t('page.accounts.authScanned')
   return t('page.accounts.authWaiting')
 })
 
 /* ---------------- 打开 / 切换 / 提交 ---------------- */
 
 function prepare(kind: AddDrawerKind): void {
+  // 上一次没走完的授权会话先收掉（换方式 / 重新打开抽屉都会走到这里）
+  cancelAuthSession()
   if (kind === 'scan') void loadScan()
   if (kind === 'phone') resetPhone()
   if (kind === 'authorize') resetAuth()
@@ -757,6 +871,9 @@ watch(
       // 关闭：停掉倒计时与授权轮询（离开流程就不要再打上游）。
       stopCountdown()
       stopAuthPoll()
+      // 服务端那条会话也一起收掉：Marvis 是一个 headless 浏览器进程，
+      // WorkBuddy 是一个上游连接池，只靠 TTL 回收会攒着不放。
+      cancelAuthSession()
       fallbackValue.value = ''
       fallbackUsername.value = ''
       fallbackPassword.value = ''
@@ -770,6 +887,7 @@ watch(
 onBeforeUnmount(() => {
   stopAuthPoll()
   stopCountdown()
+  cancelAuthSession()
 })
 
 const submitText = computed(() => {
@@ -1013,6 +1131,23 @@ function submit(): void {
     </template>
 
     <template v-else>
+      <!-- 登录方式（QQ / 微信…）：平台声明了几种就显示几个，不写死平台判断 -->
+      <div v-if="showLoginTypes" class="acc-login-type">
+        <span class="acc-login-type__label">{{ t('page.accounts.authLoginType') }}</span>
+        <div class="acc-login-type__options">
+          <button
+            v-for="item in loginTypeOptions"
+            :key="item.value"
+            type="button"
+            class="acc-login-type__item"
+            :class="{ 'is-active': item.value === authLoginType }"
+            :disabled="authBusy"
+            @click="onPickLoginType(item.value)"
+          >
+            {{ item.label }}
+          </button>
+        </div>
+      </div>
       <ol class="acc-steps">
         <li
           v-for="(step, index) in authSteps"
@@ -1027,7 +1162,20 @@ function submit(): void {
         {{ t('page.accounts.authStatus', { state: authStateText }) }}<template v-if="authView.message">
           · {{ authView.message }}</template>
       </p>
-      <img v-if="authView.qrImage" class="acc-auth-qr" :src="authView.qrImage" :alt="t('page.accounts.authQr')" width="200" height="200" />
+      <!-- 二维码：图还没生成好时先占位。留白会让用户以为卡死，而拿一个
+           404 的地址去顶 <img> 是一条裂图 —— 两种都不能出现。 -->
+      <img
+        v-if="authView.qrImage"
+        class="acc-auth-qr"
+        :src="qrSrc"
+        :alt="t('page.accounts.authQr')"
+        width="200"
+        height="200"
+        @error="onQrError"
+      />
+      <div v-else-if="showQrPlaceholder" class="acc-auth-qr acc-auth-qr--pending">
+        <span>{{ t('page.accounts.authQrGenerating') }}</span>
+      </div>
       <p v-if="authView.userCode" class="acc-hint">{{ t('page.accounts.authUserCode') }} <code class="mono">{{ authView.userCode }}</code></p>
       <div v-if="authView.url" class="acc-auth-url">
         <!-- 动作在地址上面：手机上一整条 QQ 授权地址有 5～6 行，
@@ -1082,6 +1230,66 @@ function submit(): void {
   max-width: 100%;
   object-fit: contain;
   margin: var(--sp-3) auto;
+}
+
+/* 二维码还没生成出来时的占位：和二维码同尺寸，避免布局跳一下 */
+.acc-auth-qr--pending {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--sp-3);
+  border: 1px dashed var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--surface-2);
+  color: var(--fg-muted);
+  font-size: var(--fs-small);
+  text-align: center;
+}
+
+/* 登录方式（QQ / 微信）：两个等宽小按钮，选中态用品牌色描边 */
+.acc-login-type {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-2);
+  margin-bottom: var(--sp-3);
+  font-size: var(--fs-small);
+}
+
+.acc-login-type__label {
+  color: var(--fg-muted);
+  flex: none;
+}
+
+.acc-login-type__options {
+  display: flex;
+  gap: var(--sp-2);
+}
+
+.acc-login-type__item {
+  min-height: 28px;
+  padding: 0 var(--sp-3);
+  border: 1px solid var(--border);
+  border-radius: var(--r-ctl);
+  background: var(--bg-raised);
+  color: var(--fg);
+  font-size: var(--fs-small);
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.acc-login-type__item:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.acc-login-type__item.is-active {
+  border-color: var(--brand);
+  color: var(--brand);
+  font-weight: 600;
+}
+
+.acc-login-type__item:disabled {
+  cursor: progress;
+  opacity: 0.6;
 }
 .acc-hint {
   margin: var(--sp-2) 0 0;

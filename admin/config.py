@@ -101,7 +101,7 @@ class Settings:
     # 数据库 / 缓存
     DATABASE_URL = os.getenv(
         "ADMIN_DATABASE_URL",
-        "mysql+pymysql://root:root@127.0.0.1:3306/workbuddy_admin?charset=utf8mb4",
+        "mysql+pymysql://root:root@127.0.0.1:3306/mirai_admin?charset=utf8mb4",
     )
     REDIS_URL = os.getenv("ADMIN_REDIS_URL", "redis://127.0.0.1:6379/0")
 

@@ -103,6 +103,7 @@ def test_context_continuation_preserves_explicit_owner(h):
 
 @pytest.mark.parametrize('reference', ['previous_response_id', 'conversation', 'conversation_id'])
 def test_stateful_reference_keeps_existing_guard_and_owner(h, reference):
+    """还原不了的引用照样拒绝，且**不动**号绑定：没发请求就没有成功可言。"""
     xa = lease.xa
     sid = 'synthetic-stateful'
     xa.sticky_set(h.affinity(sid), 1)

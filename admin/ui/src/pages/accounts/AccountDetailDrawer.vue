@@ -86,6 +86,17 @@ const kvItems = computed<KvItem[]>(() => {
     { label: t('page.accounts.kvId'), value: String(row.id), mono: true },
     { label: t('page.accounts.kvName'), value: row.name },
     { label: 'UID', value: row.uid || FMT_EMPTY, mono: true, copy: Boolean(row.uid) },
+    // 注册密码：批量建号时写进凭证里，重新登录 / 人工核对要靠它
+    {
+      label: t('page.accounts.kvPassword'),
+      value: row.raw.password || FMT_EMPTY,
+      mono: true,
+      copy: Boolean(row.raw.password),
+    },
+    {
+      label: t('page.accounts.kvCreatedAt'),
+      value: row.raw.created_at ? fmtFullTime(row.raw.created_at) : FMT_EMPTY,
+    },
     { label: t('page.accounts.kvPlatform'), value: row.platform || FMT_EMPTY },
     { label: t('page.accounts.kvDomain'), value: row.domain || FMT_EMPTY },
     { label: t('page.accounts.kvStatus'), value: [row.statusLabel, row.statusTitle].filter(Boolean).join(' · ') },

@@ -40,6 +40,7 @@ from admin.db import SessionLocal
 from admin.platform import shared
 from admin.platform.xingchi import compaction
 from admin.platform.xingchi import observe
+from admin.platform.xingchi import stateful
 from admin.platform.xingchi.response_stream import (
     MAX_EVENT_BYTES as _SSE_MAX_EVENT_BYTES, RESPONSE_TERMINALS as _RESPONSE_TERMINALS,
     SSEDecoder as _SSEDecoder, SSEProtocolError as _SSEProtocolError,
@@ -61,6 +62,21 @@ _AUTH_COOLDOWN_MIN = 10
 _MAX_ERROR_CODE_CHARS = 16_384
 #: 命中「会话轮次上限」后，最多再折叠这么多次（预算每次都折半，两轮足够收敛）。
 MAX_TIGHTEN = 2
+
+#: 静默超时阈值的兜底值（真正的口径在 `core/client.py::stream_idle_seconds`，
+#: 那里拥有 socket）。这里只在被存根/替换的客户端上兜底，避免报错路径再炸。
+STREAM_IDLE_FALLBACK = 180.0
+
+
+def _stream_idle_seconds() -> float:
+    """取静默阈值；客户端被替换成不带这个函数的桩时退回兜底值。"""
+    getter = getattr(client, "stream_idle_seconds", None)
+    if callable(getter):
+        try:
+            return float(getter())
+        except Exception:  # noqa: BLE001 - 阈值读不到不能影响报错
+            pass
+    return STREAM_IDLE_FALLBACK
 
 PATHS = frozenset({
     "/v1/responses",
@@ -200,6 +216,47 @@ def _err(status: int, code: str, message: str, *, typ: str = "api_error",
     )
 
 
+def _http_upstream_error(body: str) -> dict:
+    """Project bounded HTTP JSON onto public scalar error fields only."""
+    error = {"message": "upstream error", "type": "api_error", "code": "upstream_error"}
+    if not isinstance(body, str) or len(body) > _MAX_ERROR_CODE_CHARS:
+        return error
+
+    def invalid_constant(value):
+        raise ValueError("invalid JSON constant")
+
+    try:
+        payload = json.loads(body, parse_constant=invalid_constant)
+        pending = [(payload, 0)]
+        while pending:
+            value, depth = pending.pop()
+            if isinstance(value, (dict, list)):
+                if depth >= 16:
+                    return error
+                pending.extend((item, depth + 1) for item in
+                               (value.values() if isinstance(value, dict) else value))
+    except (TypeError, ValueError, RecursionError):
+        return error
+    if not isinstance(payload, dict):
+        return error
+    raw = payload.get("error", payload)
+    if not isinstance(raw, dict):
+        return error
+    for field in ("message", "type", "code", "param"):
+        if field not in raw:
+            continue
+        value = raw[field]
+        if isinstance(value, str):
+            try:
+                value.encode("utf-8")
+            except UnicodeError:
+                continue
+        elif not (field == "code" and type(value) is int or field == "param" and value is None):
+            continue
+        error[field] = value
+    return error
+
+
 def _client_ip(request) -> str:
     try:
         forwarded = request.headers.get("x-forwarded-for") or ""
@@ -210,8 +267,72 @@ def _client_ip(request) -> str:
         return ""
 
 
+#: usage 里表示「输入命中前缀缓存」的**嵌套**写法，按可信度排序。
+#:
+#: 星驰 `/v1/responses` 实测回 `input_tokens_details.cached_tokens`
+#: （2026-12-08：输入 29,377 / 命中 3,712 / 输出 2,164），OpenAI 标准的
+#: chat 形态则放 `prompt_tokens_details.cached_tokens`。
+_CACHE_READ_DETAILS = (
+    ("prompt_tokens_details", "cached_tokens"),
+    ("input_tokens_details", "cached_tokens"),
+)
+#: 同一件事的**扁平**写法：部分中转直接给 `cached_tokens`，
+#: Anthropic 兼容层给 `cache_read_input_tokens`，DeepSeek 系给 `prompt_cache_hit_tokens`。
+_CACHE_READ_KEYS = ("cached_tokens", "cache_read_input_tokens", "prompt_cache_hit_tokens")
+
+
+def _cache_read_of(raw: dict):
+    """取「命中前缀缓存的输入 token 数」；取不到返回 `None`（**绝不伪造 0**）。
+
+    `usage_logs.cached_tokens` 的 NULL 与 0 是两件不同的事：
+
+      · `NULL` —— 上游压根没回缓存统计，控制台渲染成 “—”，
+        用户才知道「这个平台不统计」，而不是「缓存失效了」；
+      · `0`    —— 上游明确说这一轮没命中，控制台渲染 0.00%。
+
+    伪造 0 会把「上游不统计」掩盖成「缓存全灭」—— 那正是 Trae 命中率
+    恒为 0 的旧 bug 形态，这里不再重演。
+    """
+    for parent, key in _CACHE_READ_DETAILS:
+        detail = raw.get(parent)
+        if not isinstance(detail, dict):
+            continue
+        value = detail.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number >= 0:
+            return number
+    for key in _CACHE_READ_KEYS:
+        value = raw.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            continue
+        if number >= 0:
+            return number
+    return None
+
+
 def _extract_usage(obj) -> dict:
-    """从 responses 对象里挑出 usage（上游用 input/output_tokens 命名）。"""
+    """从 responses 对象里挑出 usage（上游用 input/output_tokens 命名）。
+
+    ## 为什么必须带上 `cached_tokens`（2026-12-08 实测）
+
+    这张 dict 是**记账侧的唯一数据源**：`_bill` → `shared.record_usage`
+    → `usage_logs.cached_tokens`。原来只搬 prompt/completion/total，
+    上游明明回了 `input_tokens_details.cached_tokens = 3,712`，
+    落库时整段被丢掉 —— 于是控制台「命中率」永远是 “—”，
+    而同一请求在客户端（ccswitch 等）里看得见 3,712 命中。
+
+    `prompt_tokens` 保持「输入总量」语义：命中部分**包含在内**
+    （29,377 里含 3,712 命中），与控制台命中率 `cached / prompt` 一致。
+    """
     if not isinstance(obj, dict):
         return {}
     raw = obj.get("usage")
@@ -225,12 +346,17 @@ def _extract_usage(obj) -> dict:
             return value
         return value or raw.get(alias) or 0
 
-    return {
+    usage = {
         "prompt_tokens": count("input_tokens", "prompt_tokens"),
         "completion_tokens": count("output_tokens", "completion_tokens"),
         "total_tokens": raw.get("total_tokens")
         or ((raw.get("input_tokens") or 0) + (raw.get("output_tokens") or 0)),
     }
+    cached = _cache_read_of(raw)
+    if cached is not None:
+        # 只在**真的取到**时才写这个键：缺键 = 库里 NULL = 控制台 “—”。
+        usage["cached_tokens"] = cached
+    return usage
 
 
 def _bill(request, acc, model: str, usage: dict, *, started: float | None = None,
@@ -282,15 +408,15 @@ async def _body_of(request) -> dict:
 def _session_key_of(request, body: dict) -> str:
     """算会话粘性键。
 
-    优先级：明确的 `X-Session-Id` / `X-Conversation-Id`，然后是稳定的
-    `prompt_cache_key`，最后才从请求体构造有界指纹。`Idempotency-Key` 通常
-    每个请求变化，不作为会话 ID，以免覆盖稳定的会话标识。
+    优先级：明确的 `X-Session-Id` / `X-Conversation-Id` / `session_id`，
+    然后是稳定的 `prompt_cache_key`，最后才从请求体构造有界指纹。
+    `Idempotency-Key` 通常每个请求变化，不作为会话 ID，以免覆盖稳定的会话标识。
     """
     import hashlib
 
     try:
         headers = getattr(request, "headers", {}) or {}
-        for name in ("x-session-id", "x-conversation-id"):
+        for name in ("x-session-id", "x-conversation-id", "session_id"):
             v = (headers.get(name) or "").strip() if hasattr(headers, "get") else ""
             if v:
                 return "sid:" + v[:200]
@@ -761,12 +887,30 @@ def _capture_response_event(event: dict, usage_sink, state: dict) -> None:
         usage_sink.update(_extract_usage(response))
     state.update(status=status, terminal_received=True, error_kind="",
                  response_has_error=bool(response.get("error")))
+    # 记下「这个 response id 之后的历史」，供下一轮的 `previous_response_id` 还原。
+    # 上游的 id 原样透传给客户端，客户端回传的就是它，所以键必须是 `response.id`。
+    if status in {"completed", "incomplete"} and not response.get("error"):
+        seed = state.get("stateful_seed")
+        response_id = response.get("id")
+        if seed is not None and isinstance(response_id, str):
+            stateful.remember(response_id, seed, response.get("output"))
     if status in {"failed", "cancelled", "error"}:
         raw = response.get("error") if status != "error" else event.get("error")
         if not isinstance(raw, dict) and status == "error":
             raw = {k: event[k] for k in ("code", "message", "param") if k in event}
         _mark_response_error(state, _upstream_error(raw,
             code="upstream_cancelled" if status == "cancelled" else "upstream_error"))
+        # **上游为什么失败，必须落到日志里**。
+        #
+        # 原来只把它塞进响应体转发给客户端，网关侧一个字都不记：用户报
+        # 「5 分钟、0 token」，这边只剩一个 error_kind（有时还是上游自己
+        # 的 code，比如 `stream_timeout`），查不到任何原因。这里记 code 与
+        # 截断后的 message —— 只记上游给的那两段，不落请求体、不落密钥。
+        detail = state.get("error")
+        detail = detail if isinstance(detail, dict) else {}
+        logger.warning("星驰上游终态异常 status=%s code=%s message=%s",
+                       status, detail.get("code", ""),
+                       str(detail.get("message", ""))[:300])
     elif status == "incomplete":
         details = response.get("incomplete_details") or {}
         state["incomplete_reason"] = details.get("reason") if isinstance(details, dict) else None
@@ -1711,6 +1855,10 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
         raise
     except (OSError, TimeoutError, urllib.error.URLError, HTTPException) as exc:
         reason = 'error'
+        # socket 读超时 = 上游**静默**太久（不是总量超时）。区分出来，才能让
+        # 用户在日志里看到「上游不说话」，而不是笼统的「传输失败」。
+        stalled = isinstance(exc, TimeoutError) or isinstance(
+            getattr(exc, 'reason', None), TimeoutError)
         observe.safe(observation, 'transport_error', exc, stage='read')
         partial = getattr(exc, 'partial', b'')
         partial = bytes(partial) if isinstance(partial, (bytes, bytearray)) else b''
@@ -1729,8 +1877,16 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
         else:
             error = state.get('error')
             if not isinstance(error, dict):
-                error = _upstream_error(code='upstream_transport_error', message='upstream transport failed while reading the response')
+                if stalled:
+                    error = _upstream_error(
+                        code='timeout',
+                        message='upstream sent no data for %.0fs' % _stream_idle_seconds())
+                else:
+                    error = _upstream_error(code='upstream_transport_error', message='upstream transport failed while reading the response')
             _mark_response_error(state, error)
+            if stalled:
+                logger.warning("星驰上游静默超时（%.0fs 无数据）：%s",
+                               _stream_idle_seconds(), str(error.get('message'))[:200])
             if shim is not None:
                 for chunk in shim.fail(error):
                     yield chunk
@@ -1746,7 +1902,15 @@ async def _relay(resp, *, mode: str, model: str, on_close=None, usage_sink=None,
             usage_sink.update(shim.usage)
         if not state.get('status'):
             if reason == 'cancelled':
-                state.update(status='client_closed', error_kind='', client_closed=True)
+                # 客户端中途断开 = **这一轮没交货**，库里必须留痕。
+                #
+                # 原来这里写 `error_kind=''`，于是「客户端卡 5 分钟自己放弃」的
+                # 请求落库后 error_kind 是空、token 全 0 —— 控制台「结果」列
+                # 显示成功，用户看到一条「5 分钟完成、上下行 0 token」的假账
+                # （2026-12-08 实测）。空 error_kind 的语义是「正常完成」，
+                # 这里用 `client_disconnected`，前端已有对应文案「客户端断开」。
+                state.update(status='client_closed', error_kind='client_disconnected',
+                             client_closed=True)
             else:
                 code = {'error': 'upstream_transport_error'}.get(reason, 'upstream_incomplete_stream')
                 _mark_response_error(state, _upstream_error(code=code, message='upstream stream ended without a terminal response'), status=reason)
@@ -2088,6 +2252,161 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
     raise RuntimeError("unreachable")
 
 
+def _stateful_id_of(body: dict) -> tuple[str, str]:
+    """取「客户端认为服务端记着的那段历史」的键：(id, 来源)。
+
+    星驰上游根本没有服务端会话，客户端却会自己切到有状态模式（只发本轮新增
+    的一条 + `previous_response_id`）。这里把三种写法归一：`previous_response_id`、
+    `conversation`（字符串或 `{"id": ...}`）、`conversation_id`。
+    """
+    raw = body.get("previous_response_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip(), "previous_response_id"
+    conversation = body.get("conversation")
+    if isinstance(conversation, str) and conversation.strip():
+        return conversation.strip(), "conversation"
+    if isinstance(conversation, dict):
+        inner = conversation.get("id")
+        if isinstance(inner, str) and inner.strip():
+            return inner.strip(), "conversation"
+    raw = body.get("conversation_id")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip(), "conversation_id"
+    return "", ""
+
+
+def _delta_items(raw):
+    """把这一轮新增的 input 归一成条目数组（`input` 允许是裸字符串）。"""
+    if isinstance(raw, str):
+        return [{"type": "message", "role": "user",
+                 "content": [{"type": "input_text", "text": raw}]}] if raw else []
+    if isinstance(raw, list):
+        return list(raw)
+    return []
+
+
+def _resolve_stateful(body: dict) -> dict:
+    """把有状态请求还原成「全量历史」的无状态请求。
+
+    ## 为什么必须还原而不是丢掉
+
+    客户端只发一条新增消息时，丢掉 `previous_response_id` 等于把整段对话交给
+    上游的空白上下文 —— 模型会在完全不记得前文的情况下接着干活，输出看起来
+    正常、实际全是错的。比报错难查得多，所以**取不到就明确报错**，让客户端
+    重发全量历史。
+
+    还原成功后 `input` = 记下的历史 + 本轮新增；本轮新增若已经是历史的尾巴
+    （有些客户端会重复发送）就不重复追加。
+    """
+    key, source = _stateful_id_of(body)
+    if not key:
+        return body
+    base = stateful.recall(key)
+    if base is None:
+        logger.warning("星驰有状态请求无法还原：%s=%s（未命中本地历史）", source, key[:64])
+        raise CompactionBlocked("stateful_history_unknown")
+    delta = _delta_items(body.get("input"))
+    merged = list(base)
+    if delta:
+        tail = merged[-len(delta):]
+        if len(tail) != len(delta) or tail != delta:
+            merged.extend(delta)
+    resolved = {k: v for k, v in body.items()
+                if k not in ("previous_response_id", "conversation", "conversation_id")}
+    resolved["input"] = merged
+    logger.info("星驰有状态请求已还原：%s=%s 历史 %d + 新增 %d → %d 条",
+                source, key[:40], len(base), len(delta), len(merged))
+    return resolved
+
+
+#: 思考档位从低到高；上游只认这五档（`ultra` 是 Codex 客户端的，进来前已映射）。
+EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
+#: 网关侧思考档位上限。默认 `high`。
+#:
+#: 为什么要有（2026-12-08 实测）：`effort=max` + 21 万字符的历史，模型一轮
+#: 吐了 **18.8 万字节的推理**（234 个 reasoning 事件、约 4.7 万 reasoning
+#: token）还没收敛，客户端 5 分钟硬超时先断 —— 用户看到的就是「一直正在思考，
+#: 然后用不了」。这不是网关慢，是这一档在长上下文下根本跑不完一次往返。
+#:
+#: 想恢复原样就把它设成 `max`（或任何一档），不设等于 `high`，设成 `off`
+#: 表示完全不管（原样透传客户端要的档位）。
+REASONING_CAP_ENV = "XINGCHI_MAX_REASONING_EFFORT"
+REASONING_CAP_DEFAULT = "high"
+#: 历史里的 `reasoning` 条目要不要在发上游前剥掉。默认剥。
+#:
+#: 每条推理动辄几千字符，客户端每轮把它们原样带回来 —— 实测一次请求里 20 条
+#: reasoning 占掉了大半个 21 万字符。无状态模式下 Responses API 允许不带这些
+#: 条目（它们只在 `previous_response_id` 的会话里才有意义），剥掉后上游看到的
+#: 仍然是完整对话。设 `XINGCHI_KEEP_HISTORY_REASONING=1` 可关闭。
+DROP_REASONING_ENV = "XINGCHI_KEEP_HISTORY_REASONING"
+
+
+def _effort_rank(value) -> int:
+    if not isinstance(value, str):
+        return -1
+    try:
+        return EFFORT_ORDER.index(value.strip().lower())
+    except ValueError:
+        return -1
+
+
+def reasoning_cap() -> str:
+    """正在生效的思考档位上限；`off` 或空表示不限。"""
+    raw = (os.environ.get(REASONING_CAP_ENV) or "").strip().lower()
+    if not raw:
+        return REASONING_CAP_DEFAULT
+    if raw in {"off", "none", "unlimited", "0"}:
+        return ""
+    return raw if raw in EFFORT_ORDER else REASONING_CAP_DEFAULT
+
+
+def _cap_reasoning_effort(body: dict) -> dict:
+    """把客户端要的思考档位压到上限以内（改不到就原样返回同一个对象）。"""
+    cap = reasoning_cap()
+    if not cap:
+        return body
+    limit = _effort_rank(cap)
+    out = body
+    reasoning = out.get("reasoning")
+    if isinstance(reasoning, dict):
+        effort = reasoning.get("effort")
+        if _effort_rank(effort) > limit:
+            out = {**out, "reasoning": {**reasoning, "effort": cap}}
+    elif isinstance(reasoning, str) and _effort_rank(reasoning) > limit:
+        out = {**out, "reasoning": {"effort": cap}}
+    if _effort_rank(out.get("reasoning_effort")) > limit:
+        out = {**out, "reasoning_effort": cap}
+    if out is not body:
+        logger.info("星驰思考档位已压到 %s（%s）", cap, REASONING_CAP_ENV)
+    return out
+
+
+def _strip_history_reasoning(body: dict) -> tuple[dict, int]:
+    """剥掉历史 input 里的 `reasoning` 条目。返回 (新 body, 剥掉几条)。
+
+    只在**无状态全量重放**下这么做：`previous_response_id` 的会话由上游自己
+    保管推理链，动它没有意义（那种请求在 `_resolve_stateful` 里已经还原成
+    全量历史，所以这里同样安全）。
+    """
+    if (os.environ.get(DROP_REASONING_ENV) or "").strip().lower() in {"1", "true", "yes", "on"}:
+        return body, 0
+    items = body.get("input")
+    if not isinstance(items, list) or len(items) < 2:
+        return body, 0
+    kept = [item for item in items
+            if not (isinstance(item, dict) and item.get("type") == "reasoning")]
+    dropped = len(items) - len(kept)
+    if not dropped:
+        return body, 0
+    # 全剥光了就退回原样：没有任何上下文的「请求」比带推理的更难答。
+    if not any(isinstance(item, dict) and item.get("type") == "message" for item in kept):
+        return body, 0
+    slim = dict(body)
+    slim["input"] = kept
+    logger.info("星驰历史推理条目已剥离 %d 条（%d → %d）", dropped, len(items), len(kept))
+    return slim, dropped
+
+
 async def _open_upstream(key: str, body: dict):
     """Single guarded history boundary; default fold preserves complete history.
 
@@ -2095,8 +2414,9 @@ async def _open_upstream(key: str, body: dict):
     valid history native and reject unsafe/over-budget history before any send.
     SSE and Chat conversion remain outside this history-only change.
     """
-    if any(body.get(name) for name in ("previous_response_id", "conversation", "conversation_id")):
-        raise CompactionBlocked("stateful_history_unsupported")
+    body = _resolve_stateful(body)
+    body = _cap_reasoning_effort(body)
+    body, _dropped = _strip_history_reasoning(body)
     mode, target = _compaction_policy()
     return await _open_upstream_compaction(key, body, target, compact_mode=mode)
 
@@ -2473,7 +2793,8 @@ async def _models_response(api_key=None):
     try:
         models = await _thread_result(list_models_owned)
     except client.UpstreamError as exc:
-        return _err(exc.status, "upstream_error", exc.body[:300])
+        return JSONResponse(status_code=exc.status if exc.status >= 400 else 502,
+                            content={"error": _http_upstream_error(exc.body)})
     return JSONResponse(content={"object": "list", "data": models})
 
 
@@ -2587,9 +2908,11 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
             source_closed = True
             await _close_source(resp)
 
-    def failed(status, code, message, *, typ="api_error", param=None):
+    def failed(status, code, message, *, typ="api_error", param=None, error=None):
         release()
         observe.safe(observation, "finish", "http_error", http_status=status, error_kind=code)
+        if error is not None:
+            return JSONResponse(status_code=status, content={"error": error})
         return _err(status, code, message, typ=typ, param=param)
 
     try:
@@ -2661,7 +2984,7 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                         await asyncio.sleep(delay)
                     continue
                 return failed(exc.status if exc.status >= 400 else 502,
-                              "upstream_error", exc.body[:400] or "upstream error")
+                              "upstream_error", "upstream error", error=_http_upstream_error(exc.body))
             except CompactionBlocked as exc:
                 return failed(422, "compaction_unsupported", "无法安全折叠此请求（" + str(exc)
                               + "）；原始历史未发送、未裁剪，请先生成可核验的检查点。")
@@ -2675,6 +2998,9 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
             await _thread_result(_account_action, xaccounts.mark_used, acc)
             fold_headers = _compaction_response_header(request_body, upstream_body)
             usage_sink, response_state = {}, {}
+            # 这一轮真正发出去的 input（折叠后的那种）：终态到达时连同上游的
+            # `output` 一起记进状态垫片，下一轮 `previous_response_id` 才有得还原。
+            response_state["stateful_seed"] = upstream_body.get("input")
             if not body.get("stream"):
                 def finish_balance_owned():
                     if response_state.get("balance_cleanup_submitted"):
@@ -2731,7 +3057,11 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                 balance_invalidated = False
                 try:
                     if not response_state.get("status") and not response_state.get("terminal_received"):
-                        response_state.update(status="client_closed", error_kind="", client_closed=True)
+                        # 与 `_relay` 的收尾口径一致：客户端断开要落成失败，
+                        # 不能是「0 token 的成功」。见 `_relay` 里的长注释。
+                        response_state.update(status="client_closed",
+                                              error_kind="client_disconnected",
+                                              client_closed=True)
                     balance_invalidated = _invalidate_balance_failure(_acc.id, response_state, expected_identity=_identity)
                     _commit_affinity(affinity_key, _acc.id, response_state, borrowed=_borrowed,
                         expected=_expected, observation=observation, selection_generation=_generation)

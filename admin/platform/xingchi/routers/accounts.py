@@ -53,6 +53,7 @@ from admin.platform.xingchi.services import accounts as xaccounts
 from admin.platform.xingchi.services import browser as xbrowser
 from admin.platform.xingchi.services import login_capture as xlogin
 from admin.platform.xingchi.services import open_site as xopen
+from admin.platform.xingchi.services import register_jobs
 from admin.platform.xingchi.services import rewards as xrewards
 from admin.platform.xingchi.routers.inflight import router as inflight_router
 from admin.security import require_admin
@@ -69,10 +70,18 @@ _REGISTER_LOCK = threading.Lock()
 class BatchRegisterBody(BaseModel):
     count: int = Field(default=1, ge=1, le=50)
     email_digits: int = Field(default=0, ge=0, le=12,
-                              description="邮箱号段位数；0 = 每次在 7~10 位之间随机")
-    email_suffix: str = Field(default="@qq.com")
+                              description="邮箱号段位数；0 = 按域名拟真随机（QQ 首位非 0）")
+    email_suffix: str = Field(default="", description="邮箱域名；空 = 在 @qq.com / @163.com / @gmail.com 里随机")
     password: str | None = None
     provision: bool = Field(default=True, description="建号后自动签到 + 建 key")
+    provision_workers: int = Field(
+        default=2, ge=1, le=10,
+        description="签到 + 建 key 的并发数。默认 2：实测开到 4 时 /auth/refresh "
+                    "会被连接重置（HTTP 0），12 个号里有 4 个变成「有号没 key」")
+    concurrency: int = Field(
+        default=1, ge=1, le=4,
+        description="同时建几个号。1 = 串行（最稳）；2~4 会开同样多的隔离上下文并行过盾，"
+                    "单号耗时不变但总时长接近翻倍缩短；同 IP 并发太高会被 CF 提高挑战等级")
 
 
 class AutofillBody(BaseModel):
@@ -372,20 +381,92 @@ def _provision_account(db, acc: Account, item: dict) -> None:
         if balance is not None:
             item["balance"] = acc.balance_remain
 
+        # 让账号池的「签到状态」跟得上：provision 的签到是纯 HTTP 直连，
+        # 不经过 rewards.run_account，不补这行的话额度已经到账（300）界面
+        # 却一直显示「未签到」，要等下一轮签到调度才会自愈。
+        checkin_state = str(result.get("checkin") or "")
+        if checkin_state in ("ok", "already"):
+            try:
+                xrewards.record_checkin(db, acc.id,
+                                        amount=result.get("amount") or 0,
+                                        balance=acc.balance_remain,
+                                        status="ok" if checkin_state == "ok" else "already")
+            except Exception:  # noqa: BLE001 - 展示用状态，失败不能挡建号
+                logger.debug("写签到状态失败（不影响建号）", exc_info=True)
+
         if result.get("error"):
             raise RuntimeError(result["error"]) from None
 
 
-def _register_worker(job: jobrunner.Job, body: BatchRegisterBody) -> dict:
+#: 单个号最多试几次（第 1 次失败就换上下文重试一次，再多就是浪费）
+_REGISTER_ATTEMPTS = 2
+#: 换上下文前的喘息：CF / 白屏通常几秒就恢复
+_REGISTER_RETRY_WAIT_S = 1.5
+
+
+def _provision_one(acc_id: int, email: str, item: dict) -> dict:
+    """并发版「一个号的三件套」。
+
+    `_provision_account` 全程要 2~3 次上游往返（refresh → checkin → create_key），
+    串行时每个号白等十几秒。账号之间互不依赖，所以丢线程池并发跑。
+
+    **必须新开 session**：SQLAlchemy 的 Session 不是线程安全的，跨线程共用会
+    出现「这个连接正在被另一个线程使用」或串到别人的未提交事务。
+    """
+    db = SessionLocal()
+    try:
+        acc = db.get(Account, acc_id)
+        if acc is None:
+            return {"state": "ok_no_key", "error": "账号在签到前被删除"}
+        _provision_account(db, acc, item)
+        return {"state": "ok"}
+    except Exception as exc:  # noqa: BLE001
+        logger.info("星驰建号 key 未建成：%s %s", email, str(exc)[:160])
+        return {"state": "ok_no_key", "error": str(exc)[:200]}
+    finally:
+        db.close()
+
+
+def _register_summary(*, ok: int, failed: int, no_key: int, total: int) -> str:
+    """任务收语文案。前端 `jobDoneText` 优先显示它，比「N/M」信息量大得多。"""
+    parts = [f"批量注册完成：成功 {ok} 个，失败 {failed} 个"]
+    if no_key:
+        parts.append(f"{no_key} 个号已进池但 key 没建出来，去账号池点「补建 API Key」")
+    parts.append(f"共 {total} 个")
+    return "；".join(parts)[:500]
+
+
+def _register_worker(job: jobrunner.Job, body: BatchRegisterBody,
+                     *, db_job_id: str = "") -> dict:
     """jobrunner 的 worker：建 count 个号，逐个上报进度。
 
-    浏览器侧全部走 `core/cdp.py`（标准库实现的 CDP 客户端），
-    不依赖 playwright —— 一个标签页一个 `CDPPage`，用完就关。
+    三条踩出来的硬约束（2026-12-04 线上事故 + 2026-12-08 复现）：
+
+      1. **每个号必须新开一个 `CDPPage`**。`CDPPage.__init__` 内部是
+         `Target.createBrowserContext` + `Target.createTarget`，拿到的是
+         干净上下文（cookie / localStorage 全空）。整批复用同一个标签页时，
+         第 1 个号注册成功后 localStorage 里已经有 auth_token，站点是 SPA，
+         第 2 次 `navigate('/register')` 会被前端路由踢回控制台 ——
+         `[data-testid=registration-turnstile]` 永远等不到。实测：10 个号
+         只成 1 个，其余 9 个全报「注册页没有渲染出 Turnstile」。
+      2. **单号失败换干净上下文重试一次**。CF / 白屏是偶发的，换个上下文
+         往往一次就过；但绝不无限重试。
+      3. **建 key 失败不算注册失败**。号已经进池、签到也做了，只是没有
+         `sk-` key —— 记成 `ok_no_key`，让人去池子里点「补建 API Key」，
+         而不是把这一批重跑一遍、重复建号。
+
+    `db_job_id` 非空时把进度写进 `register_jobs`：jobrunner 的进度是进程
+    内存，刷新只能接回还在跑的任务，重启后按 job_id 也查不到明细。
     """
     if not _REGISTER_LOCK.acquire(blocking=False):
         raise RuntimeError("已有批量建号任务在跑，等它结束再试")
-    page = None
-    ok = failed = 0
+    ok = failed = no_key = 0
+    items: list[dict] = []
+    summary = ""
+    status = "finished"
+    error_text = ""
+    provision_pool = None
+    provision_tasks: list[tuple] = []
     try:
         from admin.platform.xingchi.core.cdp import CDPPage
 
@@ -393,20 +474,160 @@ def _register_worker(job: jobrunner.Job, body: BatchRegisterBody) -> dict:
         job.set_phase("启动浏览器")
         host.ensure()
 
-        # 每个任务开**独立标签页**：不带上次残留的 cookie / localStorage，
-        # 也不会撞上别的任务正在用的那个页面。
-        page = CDPPage(host.port)
-        for index in range(body.count):
+        if body.provision and body.provision_workers > 1:
+            from concurrent.futures import ThreadPoolExecutor
+
+            provision_pool = ThreadPoolExecutor(
+                max_workers=max(1, min(10, body.provision_workers)),
+                thread_name_prefix="xingchi-provision")
+
+        # 已有邮箱集合：生成撞上已有号时 `upsert` 会**更新那一行**而不是新建，
+        # 表现就是「建了 N 个、池子不涨」—— 生成阶段就要避开。
+        avoid: set[str] = set()
+        if not body.email_digits:
+            try:
+                avoid = xlogin._existing_emails()
+            except Exception:  # noqa: BLE001 - 去重失败不能挡建号
+                avoid = set()
+
+        # ---- 并发建号（concurrency > 1）----
+        #
+        # 建号是「等 Turnstile + 等提交」的 IO 等待，不是 CPU 活。串行时单号
+        # 60s 里有 50s 在干等，开 N 个隔离上下文并行能把总时长压到接近 1/N。
+        # 代价：同一 IP 同时在飞的注册越多，CF 给到的挑战等级越高 —— 所以上限
+        # 只到 4，默认 1（串行走下面那条老路径）。单号流程与串行完全一致。
+        if body.concurrency > 1:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+
+            avoid_guard = threading.Lock()
+
+            def _one(index: int) -> dict:
+                one_item: dict = {"index": index + 1}
+                one_reg = None
+                one_error = ""
+                for attempt in range(_REGISTER_ATTEMPTS):
+                    page = None
+                    try:
+                        page = CDPPage(host.port)
+                        with avoid_guard:
+                            email = xbrowser._random_email(
+                                body.email_digits, body.email_suffix, avoid=avoid)
+                            avoid.add(email.lower())
+                        one_reg = xbrowser.register_one(
+                            page, email=email, password=body.password)
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        one_error = str(exc)[:200]
+                        logger.info("星驰建号第 %d/%d 个第 %d 次失败：%s",
+                                    index + 1, body.count, attempt + 1, one_error)
+                        if attempt + 1 < _REGISTER_ATTEMPTS:
+                            time.sleep(_REGISTER_RETRY_WAIT_S)
+                    finally:
+                        if page is not None:
+                            try:
+                                page.close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                if one_reg is None:
+                    one_item.update({"state": "error",
+                                     "error": one_error or "注册失败"})
+                    return one_item
+                one_item["email"] = one_reg["email"]
+                one_db = SessionLocal()
+                try:
+                    one_acc, _created = xaccounts.upsert(one_db, {
+                        "email": one_reg["email"],
+                        "password": one_reg["password"],
+                        "refresh_token": one_reg["refresh_token"],
+                        "access_token": one_reg["auth_token"],
+                        "token_updated_at": int(time.time() * 1000),
+                        "user_id": one_reg.get("user_id"),
+                        "balance": one_reg.get("balance"),
+                    })
+                    if body.provision:
+                        if provision_pool is not None:
+                            fut = provision_pool.submit(
+                                _provision_one, one_acc.id, one_reg["email"], one_item)
+                            with avoid_guard:
+                                provision_tasks.append((fut, one_item))
+                        else:
+                            try:
+                                _provision_account(one_db, one_acc, one_item)
+                            except Exception as exc:  # noqa: BLE001
+                                one_item.update({"state": "ok_no_key",
+                                                 "error": str(exc)[:200]})
+                finally:
+                    one_db.close()
+                if one_item.get("state") != "ok_no_key":
+                    one_item["state"] = "ok"
+                return one_item
+
+            with ThreadPoolExecutor(max_workers=body.concurrency,
+                                    thread_name_prefix="xingchi-reg") as reg_pool:
+                # 立刻改写 phase：不然要等第一个号完成才有进展，界面一直停在
+                # 「启动浏览器」，看着像卡死（实测被误读成 45s 卡顿）。
+                job.set_phase(f"并发建号 {body.count} 个（{body.concurrency} 路）")
+                futures = [reg_pool.submit(_one, i) for i in range(body.count)]
+                seen = 0
+                for future in as_completed(futures):
+                    built = future.result()
+                    items.append(built)
+                    job.add_item(built)
+                    if built.get("state") == "error":
+                        failed += 1
+                    else:
+                        ok += 1
+                    seen += 1
+                    job.set_phase(f"已注册 {seen}/{body.count}")
+                    if db_job_id:
+                        register_jobs.progress(db_job_id, phase=job.phase,
+                                               items=items, ok=ok, failed=failed,
+                                               done=seen)
+            # 并发完成顺序是乱的，按 index 排回来，前端明细才和「第几个」对得上。
+            items.sort(key=lambda row: row.get("index") or 0)
+
+        for index in (range(body.count) if body.concurrency == 1 else ()):
             job.set_phase(f"注册第 {index + 1}/{body.count} 个")
             job.beat("正在过 Turnstile")
-            item: dict = {}
-            try:
-                # 邮箱位数按请求体走：0 = 7~10 位随机（站方不校验号段）
-                reg = xbrowser.register_one(
-                    page,
-                    email=xbrowser._random_email(body.email_digits, body.email_suffix),
-                    password=body.password)
-                item.update({"email": reg["email"], "state": "ok", "user_id": reg.get("user_id")})
+            item: dict = {"index": index + 1}
+            reg = None
+            last_error = ""
+            for attempt in range(_REGISTER_ATTEMPTS):
+                page = None
+                try:
+                    # 每次尝试都是全新隔离上下文，见上面第 1 条。
+                    page = CDPPage(host.port)
+                    # 邮箱位数按请求体走：0 = 域名在 qq/163/gmail 里随机、
+                    # local part 按域名拟真（QQ 号首位非 0）
+                    email = xbrowser._random_email(body.email_digits, body.email_suffix,
+                                                   avoid=avoid)
+                    avoid.add(email.lower())
+                    reg = xbrowser.register_one(
+                        page,
+                        email=email,
+                        password=body.password)
+                    break
+                except Exception as exc:  # noqa: BLE001
+                    last_error = str(exc)[:200]
+                    logger.info("星驰建号第 %d/%d 个第 %d 次失败：%s",
+                                index + 1, body.count, attempt + 1, last_error)
+                    if attempt + 1 < _REGISTER_ATTEMPTS:
+                        time.sleep(_REGISTER_RETRY_WAIT_S)
+                finally:
+                    # 一个号一个隔离上下文，用完立刻销毁：不关的话浏览器里
+                    # 会挂着 N 个 browserContext，后面的号可能撞上
+                    # `private_windows_full`（无痕窗口过多）。
+                    if page is not None:
+                        try:
+                            page.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+
+            if reg is None:
+                item.update({"state": "error", "error": last_error or "注册失败"})
+                failed += 1
+            else:
+                item["email"] = reg["email"]
                 db = SessionLocal()
                 try:
                     acc, _created = xaccounts.upsert(db, {
@@ -419,27 +640,70 @@ def _register_worker(job: jobrunner.Job, body: BatchRegisterBody) -> dict:
                         "balance": reg.get("balance"),
                     })
                     if body.provision:
-                        job.set_phase(f"{reg['email']} 签到 + 建 key")
-                        _provision_account(db, acc, item)
+                        # 签到 + 建 key 是纯 HTTP，账号之间互不依赖 —— 丢线程池
+                        # 并发跑，不要卡在建号循环里（每个号白等十几秒）。
+                        job.set_phase(f"{reg['email']} 排队签到 + 建 key")
+                        if provision_pool is not None:
+                            provision_tasks.append((
+                                provision_pool.submit(_provision_one, acc.id,
+                                                      reg["email"], item), item))
+                        else:
+                            try:
+                                _provision_account(db, acc, item)
+                            except Exception as exc:  # noqa: BLE001
+                                item.update({"state": "ok_no_key",
+                                             "error": str(exc)[:200]})
+                                logger.info("星驰建号 key 未建成：%s %s",
+                                            reg["email"], str(exc)[:160])
+                                no_key += 1
                 finally:
                     db.close()
+                if item.get("state") != "ok_no_key":
+                    item["state"] = "ok"
                 ok += 1
-            except Exception as exc:  # noqa: BLE001
-                msg = str(exc)[:200]
-                state = "skipped" if ("已存在" in msg or "already" in msg.lower()) else "error"
-                item.update({"state": state, "error": msg})
-                if state != "skipped":
-                    failed += 1
-                logger.info("星驰建号单条结果：%s %s", state, msg)
+
+            # 存**引用**而不是副本：并发的签到 / 建 key 在收尾时会回写 state，
+            # 副本会和最终结果对不上（前端看到全是 ok，实际是 ok_no_key）。
+            items.append(item)
             job.add_item(item)
+            if db_job_id:
+                # 逐条落库：刷新页面 / 重启后还能按 job_id 查回明细。
+                register_jobs.progress(db_job_id, phase=job.phase, items=items,
+                                       ok=ok, failed=failed, done=index + 1)
+
+        # ---- 收尾：等并发的签到 / 建 key 全部回来 ----
+        if provision_tasks:
+            job.set_phase(f"等 {len(provision_tasks)} 个号签到 / 建 key")
+            for future, task_item in provision_tasks:
+                try:
+                    outcome = future.result()
+                except Exception as exc:  # noqa: BLE001
+                    outcome = {"state": "ok_no_key", "error": str(exc)[:200]}
+                task_item.update(outcome)
+                if outcome.get("state") == "ok_no_key":
+                    no_key += 1
+            if db_job_id:
+                register_jobs.progress(db_job_id, phase=job.phase, items=items,
+                                       ok=ok, failed=failed, done=ok + failed)
+    except Exception as exc:  # noqa: BLE001 - 浏览器起不来 / 锁被占
+        status = "failed"
+        error_text = str(exc)[:200]
+        raise
     finally:
-        try:
-            if page is not None:
-                page.close()
-        except Exception:  # noqa: BLE001
-            pass
+        if provision_pool is not None:
+            # 异常路径上也得收线程，否则 job 结束了线程还在打上游。
+            provision_pool.shutdown(wait=False)
         _REGISTER_LOCK.release()
-    return {"ok": ok, "failed": failed, "total": body.count}
+        summary = _register_summary(ok=ok, failed=failed, no_key=no_key,
+                                    total=body.count)
+        if status == "finished":
+            job.set_phase(f"已完成 {ok + failed}/{body.count}")
+        if db_job_id:
+            register_jobs.finish(db_job_id, status=status, ok=ok, failed=failed,
+                                 done=ok + failed, summary=summary,
+                                 error=error_text, items=items)
+    return {"ok": ok, "failed": failed, "no_key": no_key, "total": body.count,
+            "summary": summary}
 
 
 class _NullJob:
@@ -542,12 +806,19 @@ def _run_autofill() -> dict:
 
 @router.post("/batch-register")
 def batch_register(body: BatchRegisterBody, _=Depends(require_admin)):
+    title = "批量注册账号（星驰公益站）"
     key = f"xingchi-register-{uuid.uuid4().hex[:8]}"
 
     def worker(job: jobrunner.Job) -> dict:
-        return _register_worker(job, body)
+        # job.id 是 jobrunner 的进度键，也是 register_jobs 的主键 ——
+        # 前端拿它接进度、跑完还按它查明细。
+        return _register_worker(job, body, db_job_id=job.id)
 
-    job = jobrunner.RUNNER.start(key, body.count, worker, title="批量注册账号（星驰公益站）")
+    job = jobrunner.RUNNER.start(key, body.count, worker, title=title)
+    # worker 线程可能已经先写了第一条进度：create() 存在即跳过状态字段，
+    # 不会把它冲回「准备中」。
+    register_jobs.create(job.id, key=key, title=title, total=body.count,
+                         payload=body.model_dump())
     return {"ok": True, "job_id": job.id, "total": body.count}
 
 

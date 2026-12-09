@@ -105,6 +105,17 @@ export interface PlatformCapabilities {
     allowed?: boolean
     reason?: string
   }
+  /**
+   * 「客户端参数」页（`/admin/client`）。
+   *
+   * 同一套道理：`APP_ENV=prod` 时 `/api/client-profile*` 被 404
+   * （admin/env_guard.py:CLIENT_PROFILE_PREFIXES）。页面按这个值把整页的
+   * 「加载失败：Not Found」换成原因 + 开关名。
+   */
+  client_profile?: {
+    allowed?: boolean
+    reason?: string
+  }
   fs_ops?: {
     allowed?: boolean
   }

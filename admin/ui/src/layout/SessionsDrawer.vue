@@ -13,6 +13,7 @@ import {
 } from '@/api/session'
 import { isPhone } from './shellState'
 import { useI18n } from '@/i18n'
+import { fmtFullTime } from '@/utils/format'
 
 /**
  * 登录设备抽屉（06-pages-d P25）。
@@ -46,7 +47,9 @@ const bans = computed(() => payload.value?.bans ?? [])
 
 function formatTime(value: string | null): string {
   if (!value) return '—'
-  return String(value).replace('T', ' ').slice(0, 19)
+  // 后端存/发的是不带时区的 UTC，直接切字符串在东八区会差 8 小时。
+  const shown = fmtFullTime(value)
+  return shown || '—'
 }
 
 function stateBadge(row: { state: string; current: boolean }): { text: string; tone: string } {

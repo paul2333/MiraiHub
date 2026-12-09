@@ -497,6 +497,22 @@ const rewardLogOpen = ref(false)
 const rewardLogTarget = ref<{ id: number; name: string } | null>(null)
 
 async function onRowAction(row: AccountRow, key: string): Promise<void> {
+  if (key === 'copy-password') {
+    // 批量建的号密码是随机生成的，站方要求重登 / 改密时只能靠它。
+    const password = String((row.raw as Record<string, unknown> | undefined)?.password || '')
+    if (!password) {
+      toast.warning(t('page.accounts.copyPasswordMissing'))
+      return
+    }
+    try {
+      await navigator.clipboard.writeText(password)
+      toast.success(t('page.accounts.copyPasswordDone'))
+    } catch {
+      // 非 https / 无剪贴板权限时退回提示，至少让人能手动抄
+      toast.warning(password)
+    }
+    return
+  }
   if (key === 'reward-log' && row.platform === 'xingchi') {
     rewardLogTarget.value = { id: row.id, name: row.name }
     rewardLogOpen.value = true
@@ -561,13 +577,19 @@ async function openBatchRegister(): Promise<void> {
   batchOpen.value = true
 }
 
-/** 批量注册参数：数量 / 邮箱位数 / 后缀 / 密码 / 建号后自动签到+建 key */
+/** 批量注册参数：数量 / 邮箱位数 / 后缀 / 密码 / 建号后自动签到+建 key
+ *
+ *  `email_digits = 0` 才是「拟真随机」：域名在 QQ / 163 / Gmail 里随机，
+ *  local part 按域名拟真（QQ 是纯数字号且**首位非 0**）。
+ *  固定成 10 位纯数字 + @qq.com 会生成 `0455660076@qq.com` 这种 0 开头、
+ *  真实世界不存在的 QQ 号。
+ */
 const batchOpen = ref(false)
 const batchBusy = ref(false)
 const batchForm = ref({
   count: 1,
-  email_digits: 10,
-  email_suffix: '@qq.com',
+  email_digits: 0,
+  email_suffix: '',
   password: '',
   provision: true,
 })
@@ -585,8 +607,8 @@ async function submitBatchRegister(): Promise<void> {
     const started = await http<{ job_id?: string }>('POST', '/api/xingchi/batch-register', {
       body: {
         count,
-        email_digits: Number(form.email_digits) || 10,
-        email_suffix: form.email_suffix || '@qq.com',
+        email_digits: Number(form.email_digits) || 0,
+        email_suffix: form.email_suffix || '',
         password: form.password ? form.password : null,
         provision: Boolean(form.provision),
       },
@@ -1211,11 +1233,11 @@ watch(statusTab, () => {
         </label>
         <label class="acc-batch__row">
           <span class="acc-batch__label">邮箱位数</span>
-          <n-input-number v-model:value="batchForm.email_digits" :min="4" :max="12" style="width: 120px" />
+          <n-input-number v-model:value="batchForm.email_digits" :min="0" :max="12" style="width: 120px" />
         </label>
         <label class="acc-batch__row">
           <span class="acc-batch__label">邮箱后缀</span>
-          <n-input v-model:value="batchForm.email_suffix" placeholder="@qq.com" style="width: 180px" />
+          <n-input v-model:value="batchForm.email_suffix" placeholder="留空随机 QQ / 163 / Gmail" style="width: 220px" />
         </label>
         <label class="acc-batch__row">
           <span class="acc-batch__label">密码</span>

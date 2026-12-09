@@ -75,6 +75,8 @@ def test_classify_business_codes() -> None:
          "max_input_tokens", "3000100 → max_input_tokens"),
         (500, '{"code":5100007,"msg":"服务端通用错误:服务端严重报错"}',
          "upstream_internal", "5100007 → upstream_internal"),
+        (500, '{"code":5104002,"msg":"服务端依赖RPC接口报错:RPC调用报错"}',
+         "upstream_internal", "5104002 → upstream_internal（2026-12-07 线上）"),
         # 业务码写成字符串（上游两种写法都出现过）
         (402, '{"code":"3000001"}', "quota_exceeded",
          "业务码为字符串时同样命中"),
@@ -164,6 +166,24 @@ def test_error_payload_upstream_internal() -> None:
           obj.get("upstream_code") == "5100007")
     check("5100007 → upstream_account=False",
           obj.get("upstream_account") is False)
+
+    # 5104002：依赖 RPC 报错 —— 同样 502、不带 family，但给 Retry-After 与专属文案
+    exc = _err(status=500, code="500", kind="upstream_internal",
+               detail='{"code":5104002,"msg":"服务端依赖RPC接口报错:RPC调用报错"}')
+    status, obj, headers = gateway._error_payload(exc)
+    check("5104002 → 502", status == 502, status)
+    check("5104002 → code=upstream_internal_error",
+          obj.get("code") == "upstream_internal_error", obj.get("code"))
+    check("5104002 → upstream_code=5104002",
+          obj.get("upstream_code") == "5104002", obj.get("upstream_code"))
+    check("5104002 → 不带 family", "family" not in obj, obj.get("family"))
+    check("5104002 → upstream_account=False",
+          obj.get("upstream_account") is False)
+    check("5104002 → Retry-After 给到抖动恢复尺度",
+          headers.get("Retry-After") == "20", headers)
+    check("5104002 文案点名 RPC 且否掉换号",
+          "RPC" in str(obj.get("message")) and "换账号也不会改变结果"
+          in str(obj.get("message")), obj.get("message"))
 
 
 def test_error_payload_untouched_kinds() -> None:

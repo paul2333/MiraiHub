@@ -64,6 +64,16 @@ export interface BrowserAuthView {
   needCallback?: boolean
   /** 服务端实际走的路：`browser`（无头浏览器扫码）/ `manual`（授权页 + 回调）。 */
   mode?: string
+  /**
+   * 二维码图是否已经生成好了。
+   *
+   * 服务端建会话是**立刻返回**的（浏览器要两三秒才把码渲染出来），所以
+   * `qrImage` 有值不等于图能打开。`qrReady=false` 时界面显示「正在生成」，
+   * 别拿一个 404 的地址去顶 `<img>`（那是一条裂图）。
+   */
+  qrReady?: boolean
+  /** 用户是否已经扫码（等手机确认）。 */
+  scanned?: boolean
 }
 
 /** 导入解析结果的一行（预览表格）。 */
@@ -155,7 +165,7 @@ export interface AuthFlowSpec {
   /** 浏览器授权：发起。 */
   begin?: {
     path: string
-    body?: (platformId: string) => Record<string, unknown>
+    body?: (platformId: string, options?: AuthOptions) => Record<string, unknown>
     query?: (platformId: string) => Query
   }
   /** 浏览器授权：轮询会话；session 保存 begin 返回的 auth_id/nonce。 */
@@ -179,8 +189,41 @@ export interface AuthFlowSpec {
    */
   manual?: {
     path: string
-    body?: () => Record<string, unknown>
+    body?: (options?: AuthOptions) => Record<string, unknown>
   }
+  /**
+   * 浏览器授权：取消（可选）。
+   *
+   * 声明了就在「关抽屉 / 换方式 / 重新发起」时调一次，让服务端立刻收掉会话
+   * （headless 浏览器进程、上游连接池都是一个会话一份）。没声明就只能靠
+   * 服务端自己的 TTL —— 那意味着用户点了取消之后资源还要躺几分钟。
+   */
+  cancel?: {
+    path: string
+    query?: (session: Record<string, unknown>) => Query
+    body?: (session: Record<string, unknown>) => Record<string, unknown>
+  }
+  /**
+   * 「浏览器授权登录」这个入口的显示名（缺省用 `add.method.authorize`）。
+   *
+   * WorkBuddy 那条不是扫码，是「打开官方页 → 在里面登录 → 轮询入池」，
+   * 名字得说清楚，否则用户以为要扫码。
+   */
+  authorizeLabelKey?: string
+  /**
+   * 这个平台的授权有几种登录方式（QQ / 微信…）。
+   *
+   * 声明了抽屉就渲染选择器，并把选中的 `value` 通过 `AuthOptions.loginType`
+   * 传给 `begin` / `manual`；没声明就是单一方式，界面不会多一行出来。
+   * Marvis 就是这种情况：QQ 与微信都能登，但早期只给了 QQ。
+   */
+  loginTypes?: Array<{ value: string; labelKey: string }>
+}
+
+/** 授权方式选项（目前只有登录方式一种维度）。 */
+export interface AuthOptions {
+  /** `QC`=QQ / `WX`=微信（Marvis）；其它平台忽略。 */
+  loginType?: string
 }
 
 export interface AuthFallbackForm {
@@ -216,6 +259,24 @@ export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
       path: '/api/login/select',
       body: (_form, session, index) => ({ sid: String(session.sid || ''), index }),
     },
+    // 官方页接力（免验证码）：打开腾讯自己的授权页，用户在里面登完，
+    // 前端轮询 `/official/poll` 把号收进池子。
+    //
+    // 与手机号那条**同源**（都落到 `wb_login.start_login` →
+    // `fetch_credential_by_state` → `_store_verified_credential`），
+    // 区别只是不发短信、不占「每 IP 每小时 10 条」的发码配额。
+    begin: { path: '/api/login/official/start' },
+    poll: {
+      path: '/api/login/official/poll',
+      query: (session) => ({ sid: String(session.sid || session.auth_id || session.id || '') }),
+    },
+    // 关抽屉 / 换方式时立刻放掉服务端会话（它攥着一个 httpx 连接池）
+    cancel: {
+      path: '/api/login/official/cancel',
+      query: (session) => ({ sid: String(session.sid || session.auth_id || session.id || '') }),
+    },
+    // 「浏览器授权登录」这个名字对 WorkBuddy 不贴切：它不是扫码，是跳官方页
+    authorizeLabelKey: 'add.method.official',
   },
   // Loomy：手机号 + 验证码（老号直接登录、新号需要补密码）
   loomy: {
@@ -257,17 +318,36 @@ export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
   // 二维码 / 设备授权（打开授权地址 → 轮询 → 入池）
   marvis: {
     kind: 'browser',
-    begin: { path: '/api/marvis/auth/begin' },
+    // QQ 与微信**都能登**，而且两条都走服务端无头浏览器扫码：
+    // 页面里的二维码直接从 DOM 读出来（见 services/webauth.py），
+    // 用户不用复制任何地址。早期这里只有 QQ，微信被挡在门外。
+    loginTypes: [
+      { value: 'QC', labelKey: 'page.accounts.authLoginQq' },
+      { value: 'WX', labelKey: 'page.accounts.authLoginWx' },
+    ],
+    begin: {
+      path: '/api/marvis/auth/begin',
+      body: (_id, options) => ({ login_type: options?.loginType || 'QC' }),
+    },
     poll: { path: '/api/marvis/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
     // 手机端（APK）与没有 Edge/Chrome 的部署：`begin` 会自己回落成
     // `mode=manual`（授权页 + 粘贴回调）。这个入口给「begin 走了浏览器但
     // 无头浏览器起不来」的情况留一条手动切换的路。
-    manual: { path: '/api/marvis/auth/start', body: () => ({ login_type: 'QC' }) },
+    manual: {
+      path: '/api/marvis/auth/start',
+      body: (options) => ({ login_type: options?.loginType || 'QC' }),
+    },
     fallback: {
       kind: 'callback',
       path: '/api/marvis/auth/submit',
       body: (form, session) => ({ auth_id: String(session.auth_id || ''), callback: form.value.trim() }),
       hintKey: 'page.accounts.authFallback.marvis',
+    },
+    // 关抽屉 / 换登录方式时收掉会话：服务端那边是一个 headless 浏览器进程，
+    // 只靠 TTL 回收会攒出一堆 msedge（实测残留几十个之后新会话直接出不了码）。
+    cancel: {
+      path: '/api/marvis/auth/cancel',
+      query: (session) => ({ auth_id: String(session.auth_id || '') }),
     },
   },
   raccoon: {
@@ -359,8 +439,12 @@ export function addMethodsFor(
   if (flow?.kind === 'phone' && flow.send && flow.verify && !importOnly) {
     methods.push({ key: 'phone', label: tr('add.method.phone') })
   }
-  if (flow?.kind === 'browser' && flow.begin && flow.poll && !importOnly) {
-    methods.push({ key: 'authorize', label: tr('add.method.authorize') })
+  // 有 `begin` + `poll` 就给「授权登录」入口 —— 不再要求 `kind === 'browser'`：
+  // WorkBuddy 的 `kind` 是 phone（主路径是验证码），但它同时有一条
+  // 「官方页接力」的轮询链路，两条都该出现在下拉里。
+  if (flow?.begin && flow.poll && !importOnly) {
+    const labelKey = (flow.authorizeLabelKey || 'add.method.authorize') as Parameters<Translate>[0]
+    methods.push({ key: 'authorize', label: tr(labelKey) })
   }
   methods.push({ key: 'manual', label: tr('add.method.manual') })
   methods.push({ key: 'import', label: tr('add.method.import') })
@@ -625,13 +709,14 @@ export function selectPhoneAccount(
 export function beginBrowserAuth(
   spec: PlatformAddSpec | null | undefined,
   translate?: Translate,
+  options?: AuthOptions,
 ): Promise<Record<string, unknown>> {
   const tr = translate ?? defaultTranslate
   const flow = flowOf(spec)
   if (!flow?.begin) return Promise.reject(new Error(tr('add.phone.noBrowser')))
   const platformId = String(spec?.id || storageOf(spec))
   return http('POST', flow.begin.path, {
-    body: flow.begin.body ? flow.begin.body(platformId) : {},
+    body: flow.begin.body ? flow.begin.body(platformId, options) : {},
     query: flow.begin.query?.(platformId),
   })
 }
@@ -666,11 +751,30 @@ export function submitAuthFallback(
 export function beginManualAuth(
   spec: PlatformAddSpec | null | undefined,
   translate?: Translate,
+  options?: AuthOptions,
 ): Promise<Record<string, unknown>> {
   const tr = translate ?? defaultTranslate
   const manual = flowOf(spec)?.manual
   if (!manual) return Promise.reject(new Error(tr('add.phone.noBrowser')))
-  return http('POST', manual.path, { body: manual.body ? manual.body() : {} })
+  return http('POST', manual.path, { body: manual.body ? manual.body(options) : {} })
+}
+
+/**
+ * 取消当前授权会话（尽力而为）。
+ *
+ * 没声明 `cancel` 的平台直接返回 —— 那不叫失败，是它只靠服务端 TTL 回收。
+ * 调用方**不要** await 它的失败：用户点取消时，网络抖一下不该弹错误。
+ */
+export function cancelBrowserAuth(
+  spec: PlatformAddSpec | null | undefined,
+  session: Record<string, unknown> = {},
+): Promise<Record<string, unknown>> {
+  const cancel = flowOf(spec)?.cancel
+  if (!cancel) return Promise.resolve({ ok: true, canceled: false })
+  return http('POST', cancel.path, {
+    query: cancel.query?.(session),
+    body: cancel.body ? cancel.body(session) : {},
+  })
 }
 
 /* ------------------------------------------------------------------ *
@@ -900,6 +1004,8 @@ export function authStateOf(payload: Record<string, unknown> | null): BrowserAut
   const userCode = pickString(data, ['user_code'])
   const mode = pickString(data, ['mode'])
   const needCallback = Boolean(data.need_callback) || mode === 'manual'
+  // `ready` 缺省按「有图就算好了」处理：老后端 / 别的平台没有这个字段。
+  const qrReady = data.ready === undefined ? Boolean(qrImage) : Boolean(data.ready)
   return {
     state,
     url,
@@ -909,6 +1015,8 @@ export function authStateOf(payload: Record<string, unknown> | null): BrowserAut
     ...(userCode ? { userCode } : {}),
     needCallback,
     ...(mode ? { mode } : {}),
+    qrReady,
+    ...(data.scanned === true ? { scanned: true } : {}),
   }
 }
 

@@ -111,6 +111,16 @@ def _internal_error():
         kind="upstream_error", detail=payload)
 
 
+def _rpc_error():
+    """上游 500 + code=5104002（依赖 RPC 报错，2026-12-07 线上原样）。"""
+    payload = json.dumps({"code": 5104002,
+                          "msg": "服务端依赖RPC接口报错:RPC调用报错"},
+                         ensure_ascii=False)
+    return client.UpstreamError(
+        "模型网关失败（HTTP 500）", status=500, code="500",
+        kind="upstream_error", detail=payload)
+
+
 def _ok_result():
     return {"choices": [{"message": {"role": "assistant", "content": "ok"},
                          "finish_reason": "stop"}]}
@@ -256,6 +266,45 @@ class QuotaRotationTests(unittest.TestCase):
         self.assertEqual(self.release.call_count, 1)
         self.assertEqual(self.db.added, [])
         self.assertEqual(account.err_count, 0)
+
+    # --- d2) 5104002（依赖 RPC 报错）：同号重试两次，仍不换号 ----------------
+    def test_d2_rpc_internal_error_retries_same_account_twice(self):
+        account = _Account(1)
+        self.accounts = [account]
+        # 首发 + 2 次重试，三次都 RPC 报错
+        self.behaviours = [_rpc_error(), _rpc_error(), _rpc_error()]
+        body = {"model": "main-auto",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 128000}
+
+        with self.assertRaises(client.UpstreamError) as caught:
+            self._run(body)
+
+        # 同一个号打三次（RPC_INTERNAL_RETRIES=2 不含首发），一个号都没换
+        self.assertEqual(self.calls, [(1, 128000), (1, 128000), (1, 128000)])
+        self.assertEqual(self.select_calls, 1)
+        self.assertIn("5104002", caught.exception.detail)
+        # 不计数、不冷却、不落 (账号 × 模型) 隔离 —— 与 5100007 同规格
+        self.note_failure.assert_not_called()
+        self.assertEqual(self.db.added, [])
+        self.assertEqual(account.err_count, 0)
+
+    # --- d3) 5104002 第二次就恢复：出字，且不换号 ------------------------
+    def test_d3_rpc_recovers_after_retry(self):
+        account = _Account(1)
+        self.accounts = [account]
+        self.behaviours = [_rpc_error(), _ok_result()]
+        body = {"model": "main-auto",
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 128000}
+
+        result, picked, _started = self._run(body)
+
+        self.assertEqual(self.calls, [(1, 128000), (1, 128000)])
+        self.assertIs(picked, account)
+        self.assertEqual(result["choices"][0]["message"]["content"], "ok")
+        self.assertEqual(self.select_calls, 1)
+        self.note_failure.assert_not_called()
 
     # --- e) 失败画像带 max_tokens 与 degraded --------------------------
     def test_e_failure_profile_logs_max_tokens_and_degraded(self):

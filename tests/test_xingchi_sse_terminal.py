@@ -161,14 +161,20 @@ def test_eof_without_terminal_is_explicit_failure(g, raw, mode):
     assert not state.get("terminal_received") and state["status"] != "completed"
 
 
-@pytest.mark.parametrize("fault", [http.client.IncompleteRead(b""), ConnectionResetError("synthetic-private"), TimeoutError("synthetic-private")])
+@pytest.mark.parametrize("fault,code", [
+    (http.client.IncompleteRead(b""), "upstream_transport_error"),
+    (ConnectionResetError("synthetic-private"), "upstream_transport_error"),
+    # socket 读超时 = 上游**静默**太久，单独一个 `timeout` 口径：用户要能
+    # 从日志里区分「上游不说话了」和「连接被重置」。
+    (TimeoutError("synthetic-private"), "timeout"),
+])
 @pytest.mark.parametrize("mode", ["responses", "chat"])
-def test_transport_after_output_has_one_failure_no_replay(g, fault, mode):
+def test_transport_after_output_has_one_failure_no_replay(g, fault, code, mode):
     source = Source([wire({"type": "response.output_text.delta", "delta": "partial"}), fault])
     out, state, _, closed = collect(g, source, mode)
-    assert [e["code"] for e in errors(out)] == ["upstream_transport_error"]
+    assert [e["code"] for e in errors(out)] == [code]
     assert b"synthetic-private" not in out
-    assert state["error_kind"] == "upstream_transport_error"
+    assert state["error_kind"] == code
     assert source.reads == 2 and source.closes == 1 and closed == [1]
 
 
@@ -194,6 +200,14 @@ def test_partial_without_terminal_does_not_become_eof_success(g, partial, code):
 
 
 def test_client_cancel_is_not_an_upstream_error_and_releases(g):
+    """客户端取消：仍然不许算成「上游错误」，但要落成失败而不是假成功。
+
+    2026-12-08 线上事故：这里原来把 `error_kind` 清空，客户端卡满 5 分钟
+    自己断开后，`usage_logs` 落库是 `error_kind=''` + token 全 0 ——
+    控制台「结果」列显示成功，用户看到一条「5 分钟完成、上下行 0 token」
+    的假账。现在标 `client_disconnected`（前端已有「客户端断开」文案）：
+    既不是上游的锅，也不能算这一轮交货成功。
+    """
     source, state, closed = Source([asyncio.CancelledError()]), {}, []
     async def run():
         async for _ in g._relay(source, mode="responses", model="synthetic",
@@ -202,7 +216,8 @@ def test_client_cancel_is_not_an_upstream_error_and_releases(g):
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(run())
     assert state.get("client_closed") and state.get("status") == "client_closed"
-    assert not state.get("error_kind") and source.closes == 1 and closed == [1]
+    assert state.get("error_kind") == "client_disconnected"
+    assert source.closes == 1 and closed == [1]
 
 
 @pytest.mark.parametrize("status", ["completed", "incomplete", "failed", "cancelled"])

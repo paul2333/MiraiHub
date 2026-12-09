@@ -161,6 +161,25 @@ def _store_login_result(sess, result: dict, db: Session, account_id: Optional[in
     out = _store_verified_credential(result["credential"], result["meta"] or {}, db,
                                      account_id=account_id)
     out["invitation"] = wb_login.try_bind_invitation(sess, result["credential"])
+    # 短信这条链是**网关自己跑完的**，`sess.client` 的 cookie jar 里已经有
+    # console 会话（见 `wb_login._exchange_code_for_session` 对 KEYCLOAK_SESSION
+    # 的检查）。把它存下来，这个号以后就永久走「纯 HTTP 重登」——
+    # 掉号不再需要浏览器、不需要再发码，`scripts/jar_probe.py --from-store` 一条命令复活。
+    #
+    # 这是「免浏览器」的全部前提：**链路谁跑的，jar 就在谁手里**。
+    # 官方接力那条路做不到 —— 链路在用户浏览器里跑，网关从头到尾碰不到 cookie。
+    #
+    # 一律吞异常：存 jar 是**附加收益**，绝不能因为它失败把一次成功的登录打成失败。
+    try:
+        uid = str(out.get("uid") or (out.get("account") or {}).get("uid") or "").lower()
+        if uid:
+            from admin.platform.workbuddy.core import oneid_jar
+            saved = oneid_jar.save(db, uid, sess.client)
+            if saved:
+                out["oneid_jar_saved"] = saved
+                _logger.info("登录收尾：已存 OneID jar uid=%s 条数=%d", uid[:8], saved)
+    except Exception:                                          # noqa: BLE001
+        _logger.warning("登录收尾：存 OneID jar 失败（不影响登录）", exc_info=True)
     return out
 
 
@@ -505,6 +524,218 @@ def login_status(sid: str, _: bool = Depends(require_admin)):
 
 
 # ---------------------------------------------------------------------------
+# 官方页面接力（免验证码）：/api/login/official/*
+# ---------------------------------------------------------------------------
+# 与公开入口（`/join` 的 `official` 模式）**同一套机制**：
+#
+#     wb_login.start_login()   铺好 OneID 授权链，拿到官方授权页地址
+#     → 用户在那个页面里登录（QQ / 微信 / 手机号都行）
+#     → fetch_credential_by_state(state)   上游把凭证交出来
+#     → _store_verified_credential(...)    校验 + 入池
+#
+# 区别只有两点：**鉴权**（这里是管理端 `X-Admin-Token`）和**回收策略**
+# （这里 5 分钟就收，不等 wb_login 那 15 分钟的 TTL）。
+#
+# ## 为什么账号池里也要有这一条
+#
+# 手机号验证码那条路要给腾讯发短信：60 秒节流、每 IP 每小时 10 条配额、
+# 还要处理「发码结果未知」这种半失败。用户只是想把自己的号加进池子时，
+# 这些全是无谓的门槛。官方页接力只是打开一个网页让他自己登 —— 不发短信、
+# 不占发码配额、失败率也低。两条路并存，按方便选。
+
+#: 官方接力会话的存活上限（秒）。官方页登录通常 1~2 分钟完成；
+#: 沿用 15 分钟只会让一条死会话攥着 `httpx.Client`（连接池 + socket）。
+OFFICIAL_TTL_S = 300
+#: 同一会话两次**上游探测**的最小间隔（秒）。
+#:
+#: 没有它，控制台开三个标签页各 1.5 秒一轮 = 每秒两次 probe 上游，
+#: 而 `_official_poll_core` 每拍都要真打一次腾讯并占 `wb_login.GATE`
+#: 的 8 个名额 —— 直接和正在发码的用户抢资源。
+OFFICIAL_PROBE_MIN_INTERVAL_S = 2.0
+#: 官方接力的前端轮询间隔（秒）。人在浏览器里操作，快了没意义。
+OFFICIAL_POLL_INTERVAL_S = 2.0
+
+_official_lock = threading.Lock()
+#: sid → {"created", "expires_at", "last_probe"}
+_official: dict[str, dict] = {}
+
+
+def _gc_official_locked(now: float) -> list[str]:
+    """回收过期登记，返回需要一并 `drop_session` 的 sid（调用方在锁外做）。"""
+    stale = [k for k, v in _official.items() if float(v.get("expires_at") or 0) <= now]
+    for key in stale:
+        _official.pop(key, None)
+    return stale
+
+
+def _official_view(sid: str, entry: dict | None, now: float) -> dict:
+    """一拍「还在等」的回执（前端只关心 status / expires_in）。"""
+    remaining = max(0, int(float((entry or {}).get("expires_at", now) - now)))
+    return {"sid": sid, "status": "pending", "done": False, "account": None,
+            "error": "", "expires_in": remaining,
+            "poll_interval": OFFICIAL_POLL_INTERVAL_S}
+
+
+class OfficialStartOut(BaseModel):
+    sid: str
+    auth_url: str
+    expires_in: int
+    poll_interval: float
+    hint: str
+
+
+@router.post("/official/start", response_model=OfficialStartOut)
+def official_start(_: bool = Depends(require_admin)):
+    """开一个「官方页授权」会话：给地址，用户去官方页登录，前端轮询入池。
+
+    **不发短信**：用户是在腾讯自己的登录页上完成认证，我们只把 `state`
+    对应的凭证取回来。
+    """
+    now = time.time()
+    with _official_lock:
+        doomed = _gc_official_locked(now)
+    for stale_sid in doomed:
+        wb_login.drop_session(stale_sid)
+
+    with _upstream_slot("official_start"):
+        try:
+            sess = wb_login.start_login()
+        except wb_login.WbLoginError as e:
+            raise _fail(e, 502)
+        except wb_login.httpx.RequestError:
+            raise HTTPException(502, detail={
+                "message": "连不上上游登录服务，请稍后再试",
+                "step": "official_start"}) from None
+
+    auth_url = str(sess.plugin_auth_url or "")
+    if not auth_url:
+        # 地址都没有，这个会话留着只会占连接池
+        wb_login.drop_session(sess.sid)
+        raise HTTPException(502, detail={
+            "message": "上游没有返回官方授权地址，请改用手机号登录",
+            "step": "official_start"})
+
+    with _official_lock:
+        _official[sess.sid] = {"created": now, "expires_at": now + OFFICIAL_TTL_S,
+                               "last_probe": 0.0}
+    _logger.info("wb_login: 官方接力会话已开 sid=%s", sess.sid[:8])
+    return {
+        "sid": sess.sid,
+        "auth_url": auth_url,
+        "expires_in": OFFICIAL_TTL_S,
+        "poll_interval": OFFICIAL_POLL_INTERVAL_S,
+        "hint": ("在打开的官方页面里完成登录（QQ / 微信 / 手机号都行）；"
+                 "登录成功会自动入池，这个窗口不用管。%d 秒内没完成就过期，"
+                 "过期重新点一次即可。" % OFFICIAL_TTL_S),
+    }
+
+
+@router.get("/official/poll")
+def official_poll(sid: str = "", _: bool = Depends(require_admin),
+                  db: Session = Depends(get_db)):
+    """一拍轮询：`pending` / `done` / `failed`。
+
+    ## 节流
+
+    间隔内的请求直接回 `pending`，不打上游、不占名额（原因见常量注释）。
+
+    ## 超时
+
+    超过 `OFFICIAL_TTL_S` 就是终态：登记表删掉，`wb_login` 那边也一起
+    `drop_session` —— 不等它自己的 15 分钟 TTL，否则一条死会话要攥着
+    连接池十几分钟。
+    """
+    sid = str(sid or "").strip()
+    if not sid:
+        raise HTTPException(400, detail="需要 sid")
+
+    now = time.time()
+    expired = False
+    throttled = False
+    with _official_lock:
+        entry = _official.get(sid)
+        if entry is None:
+            pass                                  # 从没登记（或已回收）
+        elif float(entry.get("expires_at") or 0) <= now:
+            _official.pop(sid, None)
+            entry = None
+            expired = True
+        else:
+            last = float(entry.get("last_probe") or 0)
+            if now - last < OFFICIAL_PROBE_MIN_INTERVAL_S:
+                throttled = True
+            else:
+                entry["last_probe"] = now
+
+    if entry is None:
+        if expired:
+            wb_login.drop_session(sid)
+            return {"sid": sid, "status": "failed", "done": False, "account": None,
+                    "error": "授权超时（%d 秒内未完成），请重新开始" % OFFICIAL_TTL_S,
+                    "expires_in": 0, "poll_interval": OFFICIAL_POLL_INTERVAL_S}
+        return {"sid": sid, "status": "failed", "done": False, "account": None,
+                "error": "授权会话不存在或已过期，请重新开始",
+                "expires_in": 0, "poll_interval": OFFICIAL_POLL_INTERVAL_S}
+
+    view = _official_view(sid, entry, now)
+    if throttled:
+        return view
+
+    try:
+        result = _official_poll_core(db, sid, "")
+    except HTTPException as exc:
+        # 名额满了（503）只是「这一拍没排上」，下一拍继续；判定失败会误伤
+        if exc.status_code == 503:
+            return view
+        detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+        return {"sid": sid, "status": "failed", "done": False, "account": None,
+                "error": str(detail.get("message") or "处理授权结果失败"),
+                "expires_in": view["expires_in"],
+                "poll_interval": OFFICIAL_POLL_INTERVAL_S}
+    except Exception as exc:  # noqa: BLE001 - 轮询端点必须自己兜住，不能 500
+        _logger.warning("官方接力轮询异常 sid=%s: %s", sid[:8], exc, exc_info=True)
+        return {"sid": sid, "status": "failed", "done": False, "account": None,
+                "error": "服务端处理授权结果时出错，请重新开始",
+                "expires_in": view["expires_in"],
+                "poll_interval": OFFICIAL_POLL_INTERVAL_S}
+
+    if result.get("terminal"):
+        with _official_lock:
+            _official.pop(sid, None)
+        wb_login.drop_session(sid)
+        return {"sid": sid, "status": "failed", "done": False, "account": None,
+                "error": str(result.get("reason") or "授权未完成，请重新开始"),
+                "expires_in": 0, "poll_interval": OFFICIAL_POLL_INTERVAL_S}
+
+    if not result.get("done"):
+        return view
+
+    with _official_lock:
+        _official.pop(sid, None)
+    account = result.get("account") or {}
+    return {"sid": sid, "status": "done", "done": True,
+            "account": {
+                "id": account.get("id"),
+                "name": account.get("name") or result.get("masked") or "",
+                "uid": account.get("uid") or "",
+            },
+            "error": "", "masked": result.get("masked") or "",
+            "expires_in": 0, "poll_interval": OFFICIAL_POLL_INTERVAL_S}
+
+
+@router.post("/official/cancel")
+def official_cancel(sid: str = "", _: bool = Depends(require_admin)):
+    """显式取消（用户点了取消 / 换登录方式）：立刻收掉会话与连接池。"""
+    sid = str(sid or "").strip()
+    if not sid:
+        return {"ok": True, "canceled": False}
+    with _official_lock:
+        entry = _official.pop(sid, None)
+    dropped = wb_login.drop_session(sid)
+    return {"ok": True, "canceled": bool(entry or dropped)}
+
+
+# ---------------------------------------------------------------------------
 # 自助入口凭证校验（2026-11-02 安全事件新增）
 # ---------------------------------------------------------------------------
 #
@@ -779,7 +1010,11 @@ def _official_poll_core(db: Session, sid: str, ticket: str = "") -> dict:
                 "reason": str(getattr(exc, "message", "") or "换取凭证失败")}
 
     name = str((out.get("account") or {}).get("name") or out.get("uid") or "")
-    result = {"done": True, "masked": _mask_name(name)}
+    result = {"done": True, "masked": _mask_name(name),
+              # ⚠ `account` 是给**管理端**（`/api/login/official/poll`）用的，
+              # 里面带 uid / 账号 id。公开入口（`workbuddy/public_auth.poll`）
+              # 只许取 `masked`，绝不能把它整个吐给外部浏览器。
+              "account": out.get("account") or {}}
     sess.official_result = result
     _logger.info("wb_login: 官方接力入池成功 sid=%s uid=%s", sid[:8], out.get("uid"))
     return result

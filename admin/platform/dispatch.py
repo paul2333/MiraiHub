@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import os
 
+import asyncio
 import contextlib
+import json as _json
 import logging
 import re
 import time
@@ -380,9 +382,30 @@ def _model_of(request) -> str:
     return ""
 
 
+#: 热路径单次操作超过这个秒数就写 WARNING：`loop_watch` 只在整条循环被按住
+#: 3 秒时抓到**一个**采样点，攒不出「到底是哪几次调用一起把循环拖住了」。
+#: 这里补上明细，下次再卡可以按毫秒级对账。
+_SLOW_HOTPATH_SEC = 0.05
+
+#: 「刚解析过的那份 body」的记忆：`(body, model)`。
+#:
+#: 一次请求里 `_model_of_body` 会被调用 8~9 次（后缀解析 / 反查 / 改道判定 /
+#: 退役判定 / 分叉日志 / 选路 …）。前 8KB 正则那条路是几十微秒，无所谓；
+#: 但 `model` 不在前 8KB 时会退回**整段 JSON 解析**，几 MB 的 body 就是几百
+#: 毫秒 × 9 次 —— 这是 2026-12-08 事件循环被按住的主要原因之一。
+#: 这里只记住**走过兜底**的那一份（`is` 比对，不是 `==`），
+#: 明面上的代价是最多钉住一个 body 对象，下一次请求就被替换掉。
+_model_memo: tuple[bytes, str] | None = None
+
+
 def _model_of_body(body: bytes) -> str:
+    """从 body 里取顶层 `model` 名。**尽量不解析整段 JSON。**"""
+    global _model_memo
     if not body:
         return ""
+    memo = _model_memo
+    if memo is not None and memo[0] is body:
+        return memo[1]
     # 大 body 不做整段 json 解析：一轮长对话几 MB，每跳中间件都 parse
     # 一次会明显拖慢首字延迟。顶层 `model` 字段几乎总在最前面，
     # 先在前 8KB 里正则取；取不到再退回完整解析（正确性优先）。
@@ -395,13 +418,21 @@ def _model_of_body(body: bytes) -> str:
             value = match.group(1).decode("utf-8", "replace")
         if value.strip():
             return value.strip()
+    # 兜底：整段解析一次，结果记住，别在同一个请求里重算。
+    t0 = time.monotonic()
     try:
-        import json as _json
-
         payload = _json.loads(body)
-        return str(payload.get("model") or "").strip()
+        value = str(payload.get("model") or "").strip() if isinstance(
+            payload, dict) else ""
     except (ValueError, UnicodeDecodeError):
-        return ""
+        value = ""
+    cost = time.monotonic() - t0
+    _model_memo = (body, value)
+    if cost >= _SLOW_HOTPATH_SEC:
+        logger.warning(
+            "dispatch 取模型名走了整段解析：%.0f ms / %d 字节（前 8KB 里没有 "
+            "顶层 model，请让客户端把 model 放在第一个键）", cost * 1000, len(body))
+    return value
 
 
 def _should_peek(request) -> bool:
@@ -1018,20 +1049,179 @@ def _model_for_platform(db, storage: str, model: str) -> tuple[str, dict | None]
     return model, None
 
 
+def _json_string_bytes(value: str) -> bytes:
+    """把字符串编码成 JSON 字符串字面量的**内容**（不含两侧引号）。"""
+    return _json.dumps(value, ensure_ascii=False)[1:-1].encode("utf-8")
+
+
+#: 顶层 `model` 定位扫描上限。真实客户端（OpenAI / Anthropic / DSH / Cherry）
+#: 都把 `model` 放在第一个键，命中成本是三四十字节；扫到 64 KiB 还没见到，
+#: 或者先撞上了容器值（`{` / `[`），就交给整段解析，不在这里瞎猜。
+_MODEL_SPAN_LIMIT = 65536
+_WS_BYTES = frozenset(b" \t\r\n")
+_SCALAR_STOP = frozenset(b' \t\r\n,:}]')
+
+
+def _skip_ws(buf: bytes, index: int, end: int) -> int:
+    while index < end and buf[index] in _WS_BYTES:
+        index += 1
+    return index
+
+
+def _skip_string(buf: bytes, index: int, end: int) -> int:
+    """`buf[index]` 是开引号；返回**闭引号之后**的下标。"""
+    index += 1
+    while index < end:
+        byte = buf[index]
+        if byte == 0x5C:      # `\`：跳过被转义的字节（含 `\uXXXX` 的 u）
+            index += 2
+            continue
+        if byte == 0x22:      # `"`
+            return index + 1
+        index += 1
+    raise ValueError("字符串未闭合")
+
+
+def _skip_scalar(buf: bytes, index: int, end: int) -> int:
+    if buf[index] == 0x22:
+        return _skip_string(buf, index, end)
+    while index < end and buf[index] not in _SCALAR_STOP:
+        index += 1
+    return index
+
+
+def _model_span(body: bytes) -> tuple[int, int] | None:
+    """定位**顶层** `model` 字符串值在 body 里的 `[开引号, 闭引号之后)`。
+
+    返回 None 表示「拿不准」——调用方退回整段解析。拿不准只有两种情况：
+    `model` 不在可扫描前缀里，或者它前面的值是容器（要跳过几 MB 的
+    `messages` 数组，Python 层字节循环比直接 parse 还慢）。
+
+    为什么不能像 `_model_of_body` 那样直接正则搜 body：用户消息正文里
+    完全可能出现 `"model": "..."` 这种字样（本仓库的排障日志就是例子），
+    按字节位置盲搜会改到**用户内容**里。这里从 `{` 起按 `"key":value` 走，
+    所以改到的必然是顶层那个键。
+    """
+    end = min(len(body), _MODEL_SPAN_LIMIT)
+    index = _skip_ws(body, 0, end)
+    if index >= end or body[index] != 0x7B:      # `{`
+        return None
+    index += 1
+    while True:
+        index = _skip_ws(body, index, end)
+        if index >= end or body[index] in (0x7D, 0x5D):   # `}` / `]`
+            return None
+        if body[index] != 0x22:
+            return None
+        key_start = index
+        try:
+            key_end = _skip_string(body, index, end)
+        except ValueError:
+            return None
+        index = _skip_ws(body, key_end, end)
+        if index >= end or body[index] != 0x3A:          # `:`
+            return None
+        index = _skip_ws(body, index + 1, end)
+        if index >= end:
+            return None
+        if body[index] == 0x22 and body[key_start + 1:key_end - 1] == b"model":
+            try:
+                return index, _skip_string(body, index, end)
+            except ValueError:
+                return None
+        if body[index] in (0x7B, 0x5B):                  # `{` / `[`
+            return None          # 容器值：不在这儿硬跳，交给整段解析
+        try:
+            index = _skip_scalar(body, index, end)
+        except ValueError:
+            return None
+        index = _skip_ws(body, index, end)
+        if index >= end:
+            return None
+        if body[index] == 0x2C:                          # `,`
+            index += 1
+            continue
+        return None
+
+
+#: 改写结果的单槽缓存：`(输入 body, 目标名, 输出 body)`。
+#:
+#: 一次聚合请求里会**连续多次**用同一对 `(body, 目标模型)` 改写
+#: （`_model_id_for` 得到的结果在候选构造里又被用一遍）。没有这层缓存，
+#: 同一个目标名要被重新拼一遍 —— 拼接本身是 memcpy，几 MB 就是 10 ms 起，
+#: 重复 3 次就是 30 ms 压在事件循环上。
+#: 只留一格：`is` 比对输入对象，天然在下一个请求到来时失效。
+_rewrite_memo: tuple[bytes, str, bytes] | None = None
+
+
 def _replace_model(body: bytes, mapped: str) -> bytes:
-    """把 JSON body 里的 `model` 换成目标平台的 id（保留其余字段原样）。"""
+    """把 JSON body 里的 `model` 换成目标平台的 id（保留其余字节原样）。
+
+    ## 为什么不再 `loads` + `dumps`
+
+    原来是整段解析再整段序列化，只为改一个字符串字段。这条路径在一次请求里
+    会被走 **3~5 次**（后缀还原 / slug 还原 / 平台内还原 / 选路每个候选一次），
+    而几 MB 的长对话（带图、长 system、多轮工具调用）单次 `loads`+`dumps`
+    就是几百毫秒到一两秒。
+
+    2026-12-08 17:11 的现场就是这么炸的：`loop_watch` 抓到主线程卡在
+    `dispatch.py:2167 -> _replace_model -> json.loads` 上，全站 3.4 秒无响应。
+
+    现在改成**字节级拼接**：定位顶层 `model` 值的区间，只替换那几个字节。
+    成本是一次前缀扫描 + 一次 memcpy，几 MB 的 body 也在毫秒级。
+    """
+    global _rewrite_memo
     if not body or not mapped:
         return body
-    try:
-        import json as _json
-
-        payload = _json.loads(body)
+    memo = _rewrite_memo
+    if memo is not None and memo[0] is body and memo[1] == mapped:
+        return memo[2]                       # 同一个 body 同一目标：直接命中
+    t0 = time.monotonic()
+    escaped = _json_string_bytes(mapped)
+    old = b""
+    span = _model_span(body)
+    if span is not None:
+        start, stop = span
+        old = body[start + 1:stop - 1]
+        if old == escaped:
+            return body                      # 已经是目标名：一个字节都不动
+        out = body[:start] + b'"' + escaped + b'"' + body[stop:]
+    else:
+        # `model` 在 64 KiB 之后（少见）。正确性优先，整段解析；
+        # 大 body 由 `_replace_model_async` 丢到线程里做。
+        try:
+            payload = _json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            return body
         if not isinstance(payload, dict) or payload.get("model") == mapped:
             return body
+        old = str(payload.get("model") or "").encode("utf-8", "replace")
         payload["model"] = mapped
-        return _json.dumps(payload, ensure_ascii=False).encode()
-    except (ValueError, UnicodeDecodeError):
+        out = _json.dumps(payload, ensure_ascii=False).encode()
+    _rewrite_memo = (body, mapped, out)
+    cost = time.monotonic() - t0
+    if cost >= _SLOW_HOTPATH_SEC:
+        logger.warning(
+            "dispatch 改写 model 耗时 %.0f ms | %d 字节 %r -> %r splice=%s",
+            cost * 1000, len(body), old[:64], mapped, span is not None)
+    return out
+
+
+#: 超过这个体积、且 `model` 不在可扫描前缀里时，整段解析**必须**离开事件循环。
+_OFFLOAD_MIN_BYTES = 1 << 20
+
+
+async def _replace_model_async(body: bytes, mapped: str) -> bytes:
+    """`_replace_model` 的异步包装：大 body 的兜底解析丢到线程池。
+
+    字节拼接那条路（99% 的流量）留在原地执行 —— 它只花几十微秒，
+    换来一次 `to_thread` 反而更贵。
+    """
+    if not body or not mapped:
         return body
+    if len(body) < _OFFLOAD_MIN_BYTES or _model_span(body) is not None:
+        return _replace_model(body, mapped)
+    return await asyncio.to_thread(_replace_model, body, mapped)
 
 
 #: 「模型健康度」缓存：自动选路时每个候选平台都要查一次 24h 失败率，
@@ -1083,8 +1273,60 @@ def _model_health_ok(db, storage: str, model: str) -> bool:
     return verdict
 
 
+#: 选路候选的缓存：`{(模型, Key 归属) -> (时间, 候选表)}`。
+#:
+#: ## 为什么必须缓存
+#:
+#: 一个候选 = 「这个平台有没有可用号」+「这个模型在这个平台有没有冷却」+
+#: 「这个平台对这个模型最近是不是只有失败」。每个平台 3 次查询，7 个平台
+#: 就是 **20 多次 MySQL 往返**（实测 90~150 ms）。这些查询是**同步**的，
+#: 跑在事件循环里，而选路一次请求要问两遍（改道判定 + 候选构造）。
+#:
+#: 2026-12-08 17:11 那次 6.3 秒全站无响应就是这么攒出来的：并发请求一个接一个
+#: 在同一个循环上排队做几十次 MySQL 往返，`loop_watch` 采样时正好停在
+#: `_replace_model` 的 json 解析上（那条已经改成字节拼接了）。
+#:
+#: 30 秒足够短：号池冷却 / 熔断 / 暂停都在分钟级，且候选里带的是字符串，
+#: 不是 ORM 对象，缓存不会持有失效会话。
+_CAND_TTL = 30.0
+_cand_cache: dict[tuple, tuple[float, tuple]] = {}
+
+
+def _cand_key(model: str, key) -> tuple:
+    """把 Key 上与选号有关的字段抽成可哈希的元组（不缓存 ORM 对象）。"""
+    if key is None:
+        return (str(model or "").strip().lower(), 0, "", "", 0, "", True)
+    return (
+        str(model or "").strip().lower(),
+        int(getattr(key, "id", 0) or 0),
+        str(getattr(key, "account_id", "") or ""),
+        str(getattr(key, "account_ids", "") or ""),
+        int(getattr(key, "group_id", 0) or 0),
+        str(getattr(key, "platform", "") or ""),
+        bool(getattr(key, "aggregate", True)),
+    )
+
+
 def _candidates_for_model(db, model: str, key) -> list[tuple[str, str, str]]:
-    """按策略顺序返回可服务该模型的 `(public_platform, realm, target_model)`。"""
+    """按策略顺序返回可服务该模型的 `(public_platform, realm, target_model)`。
+
+    结果按 `(模型, Key 归属)` 缓存 `_CAND_TTL` 秒：这是事件循环里最贵的
+    一段同步数据库工作（见 `_CAND_TTL` 的注释）。
+    """
+    cache_key = _cand_key(model, key)
+    now = time.time()
+    cached = _cand_cache.get(cache_key)
+    if cached is not None and now - cached[0] < _CAND_TTL:
+        return list(cached[1])
+    out = _candidates_uncached(db, model, key)
+    if len(_cand_cache) > 512:       # 模型 × Key 组合有限，防极端增长
+        _cand_cache.clear()
+    _cand_cache[cache_key] = (now, tuple(out))
+    return out
+
+
+def _candidates_uncached(db, model: str, key) -> list[tuple[str, str, str]]:
+    """真正的选路计算：每个平台 2~3 次查询，**别在事件循环里频繁调用**。"""
     platforms = _model_platforms(db, model)
     if not platforms:
         return []
@@ -1699,9 +1941,11 @@ class PlatformDispatchMiddleware:
                     model_name = _model_of_body(body)
                     if record is not None and model_name:
                         record["requested_model"] = model_name[:120]
-                    # 记原始请求体里的 model，用于定位「客户端到底发了什么名字」
-                    logger.info("dispatch 收到 | path=%s model=%r body_head=%r",
-                                path, model_name,
+                    # 记原始请求体里的 model，用于定位「客户端到底发了什么名字」。
+                    # `bytes` 一定要记：`loop_watch` 抓到卡死在 json 解析时，
+                    # 只有知道这次 body 有多大才能判断「是不是几 MB 的长对话」。
+                    logger.info("dispatch 收到 | path=%s bytes=%d model=%r body_head=%r",
+                                path, len(body), model_name,
                                 (body[:220].decode("utf-8", "replace")
                                  if body else ""))
                     # **请求一开始就在实时面板里出现一行 running**：
@@ -1860,7 +2104,7 @@ class PlatformDispatchMiddleware:
                     bare_model = alias_upstream
                     has_suffix = has_suffix or bool(suffix_platform)
                     scope["_wb_requested_model"] = raw_model
-                    body = _replace_model(body, bare_model)
+                    body = await _replace_model_async(body, bare_model)
                     receive = _replay_receive(body, tail)
                     request = Request(scope, receive)
                 elif not has_suffix:
@@ -1874,7 +2118,7 @@ class PlatformDispatchMiddleware:
                         with _db() as _rdb:
                             real = models_router.upstream_of(raw_model, _rdb)
                         if real and real != raw_model:
-                            body = _replace_model(body, real)
+                            body = await _replace_model_async(body, real)
                             receive = _replay_receive(body, tail)
                             request = Request(scope, receive)
                             scope["_wb_requested_model"] = raw_model
@@ -1885,7 +2129,7 @@ class PlatformDispatchMiddleware:
                     # 否则 `xxx-loomy` 调完只剩 `xxx`，客户端分不清落点。
                     scope["_wb_requested_model"] = raw_model
                     if bare_model != raw_model:
-                        body = _replace_model(body, bare_model)
+                        body = await _replace_model_async(body, bare_model)
                         receive = _replay_receive(body, tail)
                         request = Request(scope, receive)
 
@@ -1950,7 +2194,7 @@ class PlatformDispatchMiddleware:
                         _real_mp = _mr.upstream_of_in_platform(
                             _cur_mp, _storage_mp, _rdb)
                     if _real_mp and _real_mp != _cur_mp:
-                        body = _replace_model(body, _real_mp)
+                        body = await _replace_model_async(body, _real_mp)
                         receive = _replay_receive(body, tail)
                         request = Request(scope, receive)
                         logger.debug("模型名按平台还原 | %s -> %s (%s)",
@@ -2081,12 +2325,12 @@ class PlatformDispatchMiddleware:
                         except Exception:  # noqa: BLE001
                             fixed0 = model0
                         if fixed0 != model0:
-                            body = _replace_model(body, fixed0)
+                            body = await _replace_model_async(body, fixed0)
                             receive = _replay_receive(body, tail)
                             request = Request(scope, receive)
                     mapped0 = _model_id_for(_db(), storage0, fixed0) if fixed0 else ""
                     if mapped0 and mapped0 != model0:
-                        body = _replace_model(body, mapped0)
+                        body = await _replace_model_async(body, mapped0)
                         receive = _replay_receive(body, tail)
                         request = Request(scope, receive)
                 except Exception:  # noqa: BLE001 - 映射失败按原样转发
@@ -2147,7 +2391,7 @@ class PlatformDispatchMiddleware:
                 return await JSONResponse(status_code=404,
                                           content={"error": error})(scope, receive, send)
             if mapped != model:
-                body = _replace_model(body, mapped)
+                body = await _replace_model_async(body, mapped)
                 scope["_wb_body"] = body
 
         candidates: list[tuple[str, str, bytes]] = [(platform_id, realm, body)]
@@ -2164,7 +2408,7 @@ class PlatformDispatchMiddleware:
                 if pid in seen:
                     continue
                 seen.add(pid)
-                candidates.append((pid, target_realm, _replace_model(body, mapped)))
+                candidates.append((pid, target_realm, await _replace_model_async(body, mapped)))
             # 首个候选也按目标平台的 model_id 改写（例如
             # `deepseek-flash` -> Loomy 的 `DeepSeek-V4.1-Flash`）。
             try:
@@ -2172,7 +2416,7 @@ class PlatformDispatchMiddleware:
                     mapped = _model_id_for(db, spec.storage(), model) if spec else model
             except Exception:  # noqa: BLE001
                 mapped = model
-            candidates[0] = (platform_id, realm, _replace_model(body, mapped))
+            candidates[0] = (platform_id, realm, await _replace_model_async(body, mapped))
 
         last_response = None
         for index, (target, target_realm, target_body) in enumerate(candidates[:3]):

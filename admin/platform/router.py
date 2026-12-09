@@ -204,6 +204,12 @@ def list_platforms(_: bool = Depends(require_admin), db: Session = Depends(get_d
                 "allowed": env_guard.local_scan_allowed(),
                 "reason": env_guard.local_scan_blocked_reason(),
             },
+            # 「客户端参数」页（/admin/client）：prod 默认 404，
+            # 前端据此把整页的裸 404 换成能照着改的说明。
+            "client_profile": {
+                "allowed": env_guard.client_profile_allowed(),
+                "reason": env_guard.client_profile_blocked_reason(),
+            },
             "fs_ops": {
                 "allowed": env_guard.fs_ops_allowed(),
             },

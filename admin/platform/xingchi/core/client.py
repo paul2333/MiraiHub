@@ -157,6 +157,32 @@ class _PooledOpener:
 
 
 _DEFAULT_OPENER = _PooledOpener()
+#: 上游**静默**多久就判死（秒）。它限制的是「两次读之间空等多久」，不是总时长：
+#: 正常的流式回答会持续吐 delta，读永远不会等满这么久。
+#:
+#: 为什么要有（2026-12-08 实测）：星驰的中继在静默约 180 秒后会放弃生成、
+#: 回 `response.failed`（code=`stream_timeout`），但它**不保证每次都判**——
+#: 同一天有一次静默 5 分钟以上仍不结束，客户端只能自己超时退出，落库就变成
+#: 「耗时 5 分钟、上下行 0 token」。180 秒对齐上游自己的口径：更短会误杀长
+#: 思考的安静期，更长就等于让客户端替网关判超时。
+STREAM_IDLE_ENV = "XINGCHI_STREAM_IDLE_SECONDS"
+STREAM_IDLE_DEFAULT = 180.0
+#: 极端兜底：单次 socket 操作的上限，不允许把网关挂死在这里。
+STREAM_IDLE_MAX = 600.0
+
+
+def stream_idle_seconds() -> float:
+    """静默判死阈值。坏值/越界值一律退回默认 —— 配置写错不能把网关变成秒断。"""
+    raw = (os.environ.get(STREAM_IDLE_ENV) or "").strip()
+    if not raw:
+        return STREAM_IDLE_DEFAULT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return STREAM_IDLE_DEFAULT
+    if not (5.0 <= value <= STREAM_IDLE_MAX):
+        return STREAM_IDLE_DEFAULT
+    return value
 
 
 class UpstreamError(Exception):
@@ -180,8 +206,13 @@ def _opener():
     return _DEFAULT_OPENER
 
 
-def open_stream(path: str, body: dict, key: str, *, timeout: float = 600.0):
-    """发起流式请求，返回原始 HTTPResponse（调用方负责关闭）。"""
+def open_stream(path: str, body: dict, key: str, *, timeout: float | None = None):
+    """发起流式请求，返回原始 HTTPResponse（调用方负责关闭）。
+
+    `timeout` 是**单次 socket 操作**的上限，也就是「上游多久没动静算超时」。
+    不传就用 `stream_idle_seconds()`（默认 180 秒）。传 600 那种「总时长」
+    语义的旧值没有意义：一个正常吐字十分钟的回答，每次读都是毫秒级返回。
+    """
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(BASE + path, data=data, method="POST")
     req.add_header("Authorization", "Bearer " + key)
@@ -190,7 +221,7 @@ def open_stream(path: str, body: dict, key: str, *, timeout: float = 600.0):
     for k, v in CODEX_HEADERS.items():
         req.add_header(k, v)
     try:
-        resp = _opener().open(req, timeout=timeout)
+        resp = _opener().open(req, timeout=stream_idle_seconds() if timeout is None else timeout)
         return resp
     except urllib.error.HTTPError as exc:
         raw = ""

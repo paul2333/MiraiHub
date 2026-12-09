@@ -495,6 +495,132 @@ TASK_RUNNERS = {
 }
 
 
+def _try_jar_relogin(db, account) -> dict:
+    """refresh 已死时，用已存的登录 cookie 走一次纯 HTTP 重登。
+
+    只在**没有 jar** 或**jar 也过期**时返回失败 —— 那才是真的需要人。
+    任何异常都吞掉：保活主流程不能因为重登失败而中断。
+    """
+    try:
+        from admin.platform.workbuddy.core import oneid_jar
+        from admin.platform.workbuddy.core.relogin import relogin
+
+        uid = (getattr(account, "uid", "") or "").lower()
+        if not uid:
+            return {"applied": False, "verdict": "NO-UID"}
+        cookies, _saved_at = oneid_jar.load(db, uid)
+        if not cookies:
+            return {"applied": False, "verdict": "NO-JAR"}
+        return relogin(uid, cookies, db=db, apply_credential=True)
+    except Exception as exc:                                   # noqa: BLE001
+        _logger.warning("jar 重登异常 id=%s: %s", getattr(account, "id", "?"), exc)
+        return {"applied": False, "apply_error": f"{type(exc).__name__}: {exc}"}
+
+
+# ---------------------------------------------------------------------------
+# jar 重登（纯 HTTP，零浏览器）
+# ---------------------------------------------------------------------------
+
+#: 同一账号两次重登的最小间隔。登录行为本身就是信号，不能一掉就狂登。
+_JAR_RELOGIN_MIN_INTERVAL = 6 * 3600
+#: 每账号每天最多重登几次（issue #296 里出现过 22:00 重登、22:32 又被 401）。
+_JAR_RELOGIN_MAX_PER_DAY = 2
+#: 进程内退避台账：uid -> [上次时间, 当日次数, 当日日期]
+_jar_relogin_state: dict[str, list] = {}
+
+
+def _jar_relogin_allowed(uid: str, now: float) -> bool:
+    state = _jar_relogin_state.get(uid)
+    if not state:
+        return True
+    last, count, day = state
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    if day != today:
+        return True
+    return (now - last) >= _JAR_RELOGIN_MIN_INTERVAL and count < _JAR_RELOGIN_MAX_PER_DAY
+
+
+def _jar_relogin_mark(uid: str, now: float) -> None:
+    today = time.strftime("%Y-%m-%d", time.localtime(now))
+    last, count, day = _jar_relogin_state.get(uid, [0, 0, today])
+    if day != today:
+        last, count = 0, 0
+    _jar_relogin_state[uid] = [now, count + 1, today]
+
+
+def run_jar_relogin(db, schedule=None) -> dict:
+    """对「不可续期 / 会话已死」的号，用**库里已存的 jar** 走纯 HTTP 重登。
+
+    这条链是在官方接力之外的第三条路：不需要浏览器、不需要发码、不需要人。
+    前提只有一个 —— 这个号曾经成功导入过一次 cookie（`session` 那一组）。
+
+    为什么挂在调度里而不是请求路径上：重登要发 3~6 个上游请求，
+    放在对话路径会把首包时间拖长；而掉号本身不紧急（AT 还能撑几天）。
+
+    **失败不重试到底**：同一号 6 小时 1 次、每天最多 2 次。issue #296 里
+    出现过 22:00 重登、22:32 又被 401 的现场 —— 无节制重登只会更快被扫。
+    """
+    from admin.models import Account
+    from admin.platform.workbuddy.core import oneid_jar
+
+    now = time.time()
+    rows = (db.query(Account)
+            .filter(Account.platform == "workbuddy")
+            .filter(Account.status.in_(("active", "disabled")))
+            .all())
+
+    ok = failed = skipped_nojar = backoff = 0
+    details: list[str] = []
+    for acc in rows:
+        uid = (acc.uid or "").lower()
+        if not uid:
+            continue
+        # 只处理已经判定「救不回来」的号：能续期的交给保活
+        if (acc.cool_kind or "") not in ("renew_dead", "session_dead"):
+            continue
+        cookies, _saved_at = oneid_jar.load(db, uid)
+        if not cookies:
+            # 没有 jar = 只能重新导入 cookie；把结论写到面板上，别让调度空转
+            acc.last_err_msg = ("不可续期且没有已存的登录 cookie："
+                                "请用 scripts/grab_cookie.py 导入一次")[:255]
+            skipped_nojar += 1
+            db.commit()
+            continue
+        if not _jar_relogin_allowed(uid, now):
+            backoff += 1
+            continue
+        _jar_relogin_mark(uid, now)
+        try:
+            # 从 `admin.platform.workbuddy.core.relogin` 走，**不能依赖 `scripts/`**：
+            # Dockerfile 只 `COPY admin`，scripts 不会被带进镜像 ——
+            # 之前这里写 `from scripts.jar_probe import probe`，
+            # 在 docker 部署里会 ImportError，功能静默失效。
+            from admin.platform.workbuddy.core.relogin import relogin
+            result = relogin(uid, cookies, db=db, apply_credential=True)
+        except Exception as exc:                              # noqa: BLE001
+            db.rollback()
+            failed += 1
+            details.append(f"#{acc.id}: {type(exc).__name__}: {str(exc)[:80]}")
+            continue
+        if result.get("applied"):
+            ok += 1
+            details.append(f"#{acc.id}: 重登成功")
+        else:
+            failed += 1
+            verdict = result.get("verdict") or "?"
+            details.append(f"#{acc.id}: {verdict}")
+            if verdict in ("NO-ONEID-SESSION", "CHAIN-ERR"):
+                acc = db.get(Account, acc.id)
+                if acc is not None:
+                    acc.last_err_msg = (f"jar 重登失败（{verdict}）："
+                                        f"登录 cookie 已过期，请重新导入")[:255]
+                    db.commit()
+
+    return {"task": "jar_relogin", "ok": True, "relogged": ok, "failed": failed,
+            "no_jar": skipped_nojar, "backoff": backoff,
+            "checked": len(rows), "details": details[:10]}
+
+
 def _fill_task_runners() -> None:
     """把已定义的函数填进 `TASK_RUNNERS`（幂等）。
 
@@ -519,6 +645,9 @@ def _fill_task_runners() -> None:
         "run_growth_plan": run_growth_plan,
         "keepalive_tokens": run_keepalive_tokens,
         "ban_recheck": run_ban_recheck,
+        # jar 重登：对「续签已废、AT 还活着」的号，用已存的登录 cookie
+        # 纯 HTTP 换一套新凭证。排在保活之后跑，先保活判死、再重登复活。
+        "jar_relogin": run_jar_relogin,
         # 每日让每个号真的说一句话：只刷 token 不发对话的号，
         # 在上游眼里就是「机器在养号」，比不发请求更容易吃 11140。
         "daily_activity": _run_daily_activity,
@@ -959,6 +1088,33 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                 # Only explicit session failures count toward disabling. Account
                 # restrictions and WAF use the same cooling policy as conversations.
                 if kind == "session_dead":
+                    # ---- 先试 jar 重登，再谈判死 ----------------------------
+                    #
+                    # 上游吊销的是 refreshToken 对应的会话（issue #296：
+                    # `invalid_grant: refresh token revoked`）。refresh 一旦死，
+                    # 后面的 `renew_dead` / 禁用都只是「怎么记录这个坏消息」，
+                    # 号本身救不回来。
+                    #
+                    # 但我们手里有第三样东西：登录时存下的 console 会话 cookie。
+                    # 用它重新走一遍授权链，拿到的是**全新签发**的凭证 ——
+                    # 不依赖 refreshToken 是否还活着。实测 1~2 秒、零浏览器、零发码。
+                    #
+                    # 所以 refresh 失败的这一刻就是重登的最佳时机：晚一晚，
+                    # accessToken 可能已经被一起踢掉了（实测 exp 前 15 天就 401）。
+                    jar_result = _try_jar_relogin(db, a)
+                    if jar_result.get("applied"):
+                        refreshed += 1
+                        ok += 1
+                        if a.session_dead_fails:
+                            a.session_dead_fails = 0
+                        a.last_err_at = None
+                        a.last_err_msg = ""
+                        a.last_upstream_error = ""
+                        db.commit()
+                        if len(errors) < 5:
+                            errors.append(f"#{a.id}: refresh 已死，jar 重登成功复活")
+                        continue
+                    jar_note = jar_result.get("verdict") or jar_result.get("apply_error") or "?"
                     # 权威判定：登录态被上游**明确拒绝**，重试多少次都一样。
                     #
                     # 两种都算权威：
@@ -979,12 +1135,26 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                                          and _access_token_alive(sess))
                     if token_still_alive:
                         a.last_err_at = datetime.utcnow()
-                        a.cool_kind = ""
+                        # `renew_dead` = 「已经救不回来，但此刻还能出流量」。
+                        #
+                        # 原来这里写空串，于是面板与状态接口都看不出这一层：
+                        # 一个续签能力已被上游吊销的号，在界面上和健康号长得
+                        # 一模一样 —— 而 access token 一到期就是硬断服。
+                        # 落成独立状态之后，运维能按它排重登队列、算倒计时。
+                        #
+                        # **不设 cool_until**：AT 还能用，必须继续参与选号。
+                        # 给它上冷却等于提前执行死刑，把还能出流量的号踢出池子。
+                        #
+                        # 文案要避开 `_LOGIN_DEAD_MARKERS` 里的「需重新登录」：
+                        # 那是「已确认不可用、应从选号排除」的判据，这里正好相反。
+                        from admin.upstream_errors import refresh_dead_kind
+                        a.cool_kind = "renew_dead"
+                        a.cool_until = None
                         a.session_dead_fails = 0
                         a.last_err_msg = (
-                            f"保活续签失败（refresh token 已失效，无法再续签）"
-                            f"但 access token 实测仍可用，暂保留出流量；"
-                            f"请尽快重新登录：{msg[:120]}"
+                            f"不可续期（{refresh_dead_kind(msg)}）："
+                            f"refresh token 已失效，但 access token 实测仍可用，"
+                            f"继续出流量；请尽快重新登录：{msg[:100]}"
                         )[:255]
                         db.commit()
                         failed += 1

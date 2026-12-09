@@ -260,6 +260,20 @@ export const usePlatformStore = defineStore('platform', () => {
   const localScanAllowed = computed<boolean>(() => capabilities.value.local_scan?.allowed !== false)
   const localScanReason = computed<string>(() => String(capabilities.value.local_scan?.reason || ''))
 
+  /**
+   * 「客户端参数」页在这个部署里可用吗（`/api/client-profile*`）。
+   *
+   * 与 `localScanAllowed` 同一套：prod 下后端 404，前端据此把整页的
+   * 「加载失败：Not Found」换成 `clientProfileReason`（含要设的变量名）。
+   * 老后端没有这个字段 → `undefined` → 当作可用（保持旧行为）。
+   */
+  const clientProfileAllowed = computed<boolean>(
+    () => capabilities.value.client_profile?.allowed !== false,
+  )
+  const clientProfileReason = computed<string>(
+    () => String(capabilities.value.client_profile?.reason || ''),
+  )
+
   /** 重新拉 /api/platforms 并刷新账号数（导入/删除/刷新账号后调用）。 */
   async function refreshCounts(): Promise<void> {
     const list = await fetchList()
@@ -383,6 +397,8 @@ export const usePlatformStore = defineStore('platform', () => {
     capabilities,
     localScanAllowed,
     localScanReason,
+    clientProfileAllowed,
+    clientProfileReason,
     loaded,
     busy,
     current,

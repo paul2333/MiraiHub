@@ -19,7 +19,7 @@
 import { http } from './http'
 import { inflightCount } from './xingchi-inflight'
 import { EXPORT_CONFIRM_HEADER, EXPORT_CONFIRM_VALUE, isExportConfirmRequired } from './platforms-admin'
-import { fmtCredit, fmtExpiry, fmtInt, fmtRelative, expiryTone } from '@/utils/format'
+import { fmtCredit, fmtExpiry, fmtFullTime, fmtInt, fmtRelative, expiryTone } from '@/utils/format'
 import { t as defaultTranslate, type Translate } from '@/i18n'
 
 export const ACCOUNT_STATUS_TABS = ['all', 'active', 'disabled', 'cooling', 'breaker'] as const
@@ -518,7 +518,8 @@ export function accountStatusMeta(
       (item.gateway_until
         ? ' · ' +
           tr('status.account.until', {
-            time: String(item.gateway_until).replace('T', ' ').slice(0, 16),
+            // 库里存 UTC、序列化不带时区后缀，直接切字符串在东八区会差 8 小时。
+            time: fmtFullTime(item.gateway_until),
           })
         : '')
     return { key, label, tone: 'warn', title }

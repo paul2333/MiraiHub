@@ -2363,6 +2363,15 @@ def _looks_login_dead(acc: Account, now: datetime) -> bool:
     # 把候选全部排掉（那会让选号直接返回 None，比漏过一个坏号更严重）。
     if (getattr(acc, "status", "active") or "active") != "active":
         return True                      # 已禁用/停用，本就不该被选
+    # `renew_dead`：续签能力已被上游吊销，但 access token 实测**仍可用** ——
+    # 这类号必须继续参与选号，否则等于把还能出流量的号提前踢出池子。
+    #
+    # 写成显式状态而不是依赖 `last_err_msg` 的措辞：文案随时会改，状态不会。
+    # 这条门控很脆——`_LOGIN_DEAD_MARKERS` 里有「需重新登录」，而 renew_dead
+    # 的文案是「请尽快重新登录」，一旦有人顺手改成「需重新登录」，
+    # 整批还能出流量的号会立刻从选号里消失，且线上只表现为「可用账号变少」。
+    if (getattr(acc, "cool_kind", "") or "") == "renew_dead":
+        return False
     last_err_at = getattr(acc, 'last_err_at', None)
     # 没有 last_err_at 就没有**带时间戳的失效证据**。所有写入 session_dead
     # 结论的路径（对话策略 / 保活 / 复核）都会同时写 last_err_at；它为空

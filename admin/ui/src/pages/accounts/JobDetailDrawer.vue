@@ -27,13 +27,31 @@ const head = computed(() =>
 )
 
 function rowName(row: Record<string, unknown>, index: number): string {
-  return String(row.account || row.name || '#' + String(row.account_id || index + 1))
+  // 星驰批量建号的明细是 `{email, state}`，没有 account / name。
+  return String(row.account || row.name || row.email || '#' + String(row.account_id || index + 1))
+}
+
+/** 后端各 worker 的上报结构不一样，失败判定必须都认。
+ *
+ *  · 刷新 / 批量类任务：`{ok: false}`
+ *  · 星驰批量建号（`routers/accounts.py::_register_worker`）：
+ *    `{state: 'ok' | 'error' | 'skipped', email, error}`
+ *
+ * 原来只认 `ok === false`，星驰的失败行没有 `ok` 字段（undefined !== false），
+ * 于是一律渲染成「完成」—— 10 个号只成功 1 个，详情里却显示 10 个「完成」，
+ * 而账号池只涨 1 个，正好对不上。
+ */
+const FAILED_STATES = new Set(['error', 'failed', 'skipped'])
+
+function rowFailed(row: Record<string, unknown>): boolean {
+  if (row.ok === false) return true
+  return typeof row.state === 'string' && FAILED_STATES.has(row.state)
 }
 
 function rowText(row: Record<string, unknown>): string {
-  const text = String(row.summary || row.reason || '')
+  const text = String(row.summary || row.reason || row.error || '')
   if (text) return text
-  return row.ok === false ? t('page.accounts.jobItemFailed') : t('page.accounts.jobItemDone')
+  return rowFailed(row) ? t('page.accounts.jobItemFailed') : t('page.accounts.jobItemDone')
 }
 </script>
 
@@ -51,7 +69,7 @@ function rowText(row: Record<string, unknown>): string {
         v-for="(row, index) in items"
         :key="index"
         class="acc-job__row"
-        :class="{ 'is-failed': row.ok === false }"
+        :class="{ 'is-failed': rowFailed(row) }"
       >
         <span class="acc-job__name">{{ rowName(row, index) }}</span>
         <span class="acc-job__text">{{ rowText(row) }}</span>
