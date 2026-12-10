@@ -2200,6 +2200,75 @@ def _send_guard(upstream_body: dict, stats: dict, *, hard_limit: int | None = No
     return stats
 
 
+
+#: Codex 会把「函数输出 / 推理正文」包成 type=encrypted_content 的 content part
+#: 回传。星驰上游解不开这份密文，直接以 invalid_encrypted_content 拒绝：
+#:   "Encrypted function output content could not be decrypted or decoded."
+#: 2026-12-10 实测：把该 part 的 type 改成 input_text、正文放进 text（外层 item
+#: 的 type，例如 agent_message，原样保留），上游接受，且模型能读到正文
+#: （模型准确复述了正文里的数字）。
+#:
+#: 只改 content part，不动 reasoning item 顶层的 encrypted_content —— 那条走的是
+#: 另一条判据，改了反而会让推理块失去原生语义。
+ENCRYPTED_PART_TYPE = "encrypted_content"
+ENCRYPTED_REWRITE_ENV = "XINGCHI_ENCRYPTED_CONTENT_AS_TEXT"
+
+
+def _encrypted_rewrite_enabled() -> bool:
+    """改写开关（默认开）。传 0/false/off/no 关闭，回退到原样透传。"""
+    raw = (os.environ.get(ENCRYPTED_REWRITE_ENV) or "").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def _plain_encrypted_parts(body: dict) -> dict:
+    """把 content part 的 encrypted_content 改写成等价的 input_text。
+
+    幂等：改过的 part 不再带 encrypted_content 键，重复调用不会二次改写。
+    没有可呈现正文的 part 原样留着：宁可让上游明确报错，也不塞空文本
+    假装成功（那会让模型以为这一轮什么都没发生）。
+    """
+    if not _encrypted_rewrite_enabled():
+        return body
+    items = body.get("input")
+    if not isinstance(items, list):
+        return body
+    rewritten_items = []
+    changed = 0
+    for item in items:
+        if not isinstance(item, dict):
+            rewritten_items.append(item)
+            continue
+        content = item.get("content")
+        if not isinstance(content, list):
+            rewritten_items.append(item)
+            continue
+        parts, touched = [], False
+        for part in content:
+            if not isinstance(part, dict) or part.get("type") != ENCRYPTED_PART_TYPE:
+                parts.append(part)
+                continue
+            text = part.get("text")
+            if not isinstance(text, str) or not text:
+                raw_value = part.get("encrypted_content")
+                text = raw_value if isinstance(raw_value, str) else ""
+            if not text:
+                parts.append(part)
+                continue
+            rewritten = {key: value for key, value in part.items()
+                         if key not in ("encrypted_content", "type")}
+            rewritten["type"] = "input_text"
+            rewritten["text"] = text
+            parts.append(rewritten)
+            touched = True
+            changed += 1
+        rewritten_items.append({**item, "content": parts} if touched else item)
+    if not changed:
+        return body
+    logger.info("星驰上游不支持 encrypted_content：已把 %d 个内容块改写为 input_text",
+                changed)
+    return {**body, "input": rewritten_items}
+
+
 def _compact_fold(body: dict, limit: int, *, hard_limit: int | None = None,
                   compact_mode: str = "fold", aggressive: bool = False) -> tuple[dict, dict]:
     """Prepare the actual native history, then guard it in every mode."""
@@ -2208,6 +2277,9 @@ def _compact_fold(body: dict, limit: int, *, hard_limit: int | None = None,
         prepared = dict(body)
         prepared["input"] = [{"type": "message", "role": "user",
             "content": [{"type": "input_text", "text": body["input"]}]}]
+    # 上游解不开 Codex 的密文：先把 encrypted_content 的内容块摊成 input_text，
+    # 再进折叠与计数 —— 顺序很重要，改写后再折叠，模型才能在转录里读到正文。
+    prepared = _plain_encrypted_parts(prepared)
     target = limit if compact_mode in {"fold", "flatten_all"} else 0
     sent, stats = _fold_body(prepared, target, hard_limit=hard_limit,
                              compact_mode=compact_mode, aggressive=aggressive)
