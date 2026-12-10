@@ -85,6 +85,10 @@ DEFAULT_ACCOUNT_INFLIGHT = MAX_INFLIGHT
 XINGCHI_BASE_INFLIGHT = "XINGCHI_BASE_INFLIGHT"
 XINGCHI_MAX_INFLIGHT = "XINGCHI_MAX_INFLIGHT"
 XINGCHI_CONCENTRATE = "XINGCHI_CONCENTRATE"
+XINGCHI_STICKY_INFLIGHT = "XINGCHI_STICKY_INFLIGHT"
+#: 同一会话的并发亲和上限：owner 已跑到这个路数，后续并行请求借号。
+#: 默认 1 = 同会话完全摊开（星驰上游无状态，网关每次还原全量历史，换号不改变语义）。
+STICKY_INFLIGHT_DEFAULT = 1
 XINGCHI_PRIMARY_ACCOUNT_ID = "XINGCHI_PRIMARY_ACCOUNT_ID"
 _base_cache: dict = {"value": None, "at": 0.0}
 _CONCENTRATE_FOCUS_ID: int | None = None
@@ -640,6 +644,29 @@ def _load_concentrate_settings() -> tuple[bool, int | None]:
         return concentrate_val, primary_val
 
 
+def sticky_inflight_limit() -> int:
+    """同一会话允许压在同一个号上的并发路数（默认 1 = 完全分散）。
+
+    为什么要这道闸：会话亲和本意是「同一段对话别乱换号」，但原来的判据是
+    「owner 没到 hard_cap 就直接复用」，而 hard_cap 默认就是上游的单号并发上限
+    （10）。于是同一会话的并行请求会一路堆到 10 路，正好顶死上游限额，
+    表现为上游流内 rate_limit_exceeded —— 号池里还有几十个号一个没用上。
+
+    星驰上游是无状态的（网关每次把 stateful 历史还原成全量 input 再发），
+    同会话换号不改变语义，所以这里按「水位」而不是「硬上限」复用：
+    超过这个路数就借号，借号不迁移原绑定。
+    """
+    import os
+
+    raw = (os.environ.get(XINGCHI_STICKY_INFLIGHT) or "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except (TypeError, ValueError):
+            pass
+    return STICKY_INFLIGHT_DEFAULT
+
+
 def concentrate_enabled(*, cfg_override: bool | None = None) -> bool:
     """Whether pack-first single-account concentration is active (default True)."""
     import os
@@ -757,23 +784,50 @@ def pick(db, *, exclude: set[int] | None = None, session_key: str = "",
     sticky_id = binding_token[0] if binding_token is not None and reuse_owner else None
     if not reuse_owner and selection_state is not None:
         selection_state.update(selection_reason="cold", owner_account_id=None)
-    if sticky_id is not None:
-        bound = next((a for a in cands if a.id == sticky_id), None)
-        if bound is not None:
-            if selection_state is not None:
-                selection_state.update(selection_reason="sticky_owner",
-                                       selected_account_id=bound.id)
-            return bound
-        if selection_state is not None:
-            borrowed = any(a.id == sticky_id for a in eligible)
-            selection_state.update(borrowed=borrowed,
-                                   selection_reason=("borrow_hard_full" if borrowed
-                                                     else "owner_invalid"))
+    # 水位提前算：会话亲和的复用判据要用它，而不是 hard_cap。
     target = dynamic_target(cands)
     if target <= 0:
         if selection_state is not None:
             selection_state["selection_reason"] = "no_capacity"
         return None
+    if sticky_id is not None:
+        bound = next((a for a in cands if a.id == sticky_id), None)
+        if bound is not None:
+            # 复用绑定号的判据是「已经压在它上面的路数 < 亲和上限」，不是
+            # 「没到硬上限」。hard_cap 默认等于上游单号并发上限（10），
+            # 用它当判据等于允许同一会话把单号铺满，正好撞上游的限额 ——
+            # 号池里其余几十个号一个不参与。亲和只保证「不随随便便换号」，
+            # 并发该摊还是要摊：星驰上游无状态，换号不影响语义。
+            bound_cap = min(max(1, target), hard_cap(bound), sticky_inflight_limit())
+            if inflight_of(bound.id) < bound_cap:
+                if selection_state is not None:
+                    selection_state.update(selection_reason="sticky_owner",
+                                           selected_account_id=bound.id)
+                return bound
+            if selection_state is not None:
+                # 借号：保留 owner 绑定（不迁移），只是这一路去别的号跑。
+                selection_state.update(borrowed=True,
+                                       selection_reason="borrow_sticky_busy")
+            # 「借号」必须是**别的**号。只把 owner 排在后面是不够的：
+            # 水位 target 是整池口径（默认 10），owner 只跑了 1 路时仍然
+            # 「有容量」，concentrate 排序又会把它拉回第一位 —— 实测借号
+            # 分支走了，选出来还是 owner。这里直接把它摘出候选。
+            cands = [a for a in cands if a.id != sticky_id]
+            if not cands:
+                if selection_state is not None:
+                    selection_state["selection_reason"] = "no_capacity"
+                return None
+            # 候选变了，水位要按新集合重算，否则溢出判据还按旧池算。
+            target = dynamic_target(cands)
+            if target <= 0:
+                if selection_state is not None:
+                    selection_state["selection_reason"] = "no_capacity"
+                return None
+        elif selection_state is not None:
+            borrowed = any(a.id == sticky_id for a in eligible)
+            selection_state.update(borrowed=borrowed,
+                                   selection_reason=("borrow_hard_full" if borrowed
+                                                     else "owner_invalid"))
     ready = [a for a in cands if inflight_of(a.id) < min(target, hard_cap(a))]
     if not ready:
         if selection_state is not None:
@@ -1314,8 +1368,15 @@ def _epoch(value) -> float:
         return 0.0
 
 def _pick_rank(acc: Account) -> tuple:
-    """新分配排序键：**余额降序** → 最久没被选 → id。"""
+    """新分配排序键：**最空优先** → 余额降序 → 最久没被选 → id。
+
+    首键为什么是 in-flight 而不是余额：星驰上游限的是**单号并发**，而余额在
+    一个批次里基本不动，只看余额会让所有请求一路压在余额最高的那个号上 ——
+    号池里其它号一个不参与，撞上游限额就报 rate_limit_exceeded。
+    最空优先让负载在整池摊平；余额作次级，余额高的仍会被优先消耗。
+    """
     return (
+        inflight_of(acc.id),
         -balance_of(acc),
         _epoch(getattr(acc, "last_picked_at", None)),
         int(acc.id or 0),

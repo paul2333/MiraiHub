@@ -360,16 +360,20 @@ def test_soft_start_controls_real_ranked_admission(h, setting, env, override, ex
 
 
 def test_healthy_owner_precedence(h):
+    """空闲的绑定 owner 优先于余额更高的号：亲和 > 余额排序。
+
+    2026-12-10 起口径变更：亲和只保证「不随随便便换号」，并发超过亲和上限
+    （XINGCHI_STICKY_INFLIGHT，默认 1 路）就借号 —— 原来「铺到 hard_cap
+    （= 上游单号并发上限 10）才借」会让同一会话把单号顶死，号池其余号闲置。
+    忙时的借号语义由 tests/test_xingchi_sticky_spread.py 覆盖；这里只钉
+    「owner 空闲时不会被余额更高的号抢走」。
+    """
     h.reset_pool([dict(auth=dict(key='synthetic-a', balance=1, round_used=100000)),
                   dict(auth=dict(key='synthetic-b', balance=1000))])
     xa.sticky_set('owner', 1)
-    for _ in range(4):
-        xa.hold(1)
     state = {}
     assert h.pick('owner', selection_state=state).id == 1
     assert state['selection_reason'] == 'sticky_owner'
-    for _ in range(4):
-        xa.release(1)
 
 
 def test_atomic_admission_24_threads(h):
