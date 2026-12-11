@@ -2294,6 +2294,12 @@ def _compaction_response_header(original: dict, sent: dict) -> dict[str, str]:
     return {COMPACTION_HEADER: "%d/%d" % (_count_model_turns(sent), _count_model_turns(original))}
 
 
+def history_counts(items):
+    """history.counts 的薄包装：给出 (user 轮次, 模型条目数) 供诊断对照。"""
+    from admin.platform.xingchi.services import history as _history
+    return _history.counts(list(items or []))
+
+
 async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
                                     compact_mode: str = "fold"):
     """Keep bounded same-account retries, with safety and progress before each send."""
@@ -2311,6 +2317,20 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
             return resp, packed
         except client.UpstreamError as exc:
             reported = compaction.parse_upstream_reported_turns(exc.body) or 0
+            # 诊断：上游 400 时把「我们算的轮次」与「上游报的数字」并列记下来。
+            # 折到 79 轮仍被拒说明两边计数口径不同，没有这行无从判断。
+            if exc.status == 400:
+                _items = packed.get("input") if isinstance(packed.get("input"), list) else []
+                try:
+                    _users, _models = history_counts(_items)
+                except Exception:  # noqa: BLE001
+                    _users, _models = -1, -1
+                logger.warning(
+                    "星驰上游 400 收窄 | attempt=%d reported=%d "
+                    "count_model_turns=%d input_items=%d history_counts=(user=%d, model=%d) "
+                    "hard_limit=%d body=%s",
+                    attempt, reported, _count_model_turns(packed), len(_items),
+                    _users, _models, send_limit, str(exc.body)[:240])
             if (compact_mode not in {"fold", "flatten_all"} or turn_limit <= 0
                     or exc.status != 400 or attempt >= MAX_TIGHTEN or reported <= 0):
                 raise

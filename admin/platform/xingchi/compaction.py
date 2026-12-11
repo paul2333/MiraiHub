@@ -1108,6 +1108,21 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
     # This explicit, zero-budget context is not a native tool receipt. Its
     # complete original object stays at the same position in the transcript,
     # even beyond the raw-turn frontier; it never consumes the step quota.
+    # 当前这一轮的边界：**最后一个 user 消息之后的所有条目都不许折**。
+    #
+    # 为什么必须这样：模型判断「我这一轮有没有工具可用」看的是原生
+    # tool_use / tool_result。一旦把当前轮的工具链折成文本，模型就读不到
+    # 自己的工具结果，表现为「我无法在这一轮直接操作工作区，因此没有修改或
+    # 验证代码」——请求还是 200，模型也在正常回话，只是它以为自己是白手起家。
+    # 这也符合 history.py 的安全边界：只能在 user 消息处切。
+    last_user_idx = -1
+    for _idx, _item in enumerate(items):
+        if _role_of(_item) == "user" and _type_of(_item) in ("", "message"):
+            last_user_idx = _idx
+
+    def after_last_user(unit) -> bool:
+        return any(idx > last_user_idx for idx in unit["items"])
+
     for unit in units:
         if unit["state"] == "standalone_agent_context":
             take(unit)
@@ -1121,7 +1136,8 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
     if _budget_aware:
         candidates = [unit for unit in units if unit["weight"] > 0
                       and id(unit) not in taken and not unit["malformed"]
-                      and not in_recent_tail(unit)]
+                      and not in_recent_tail(unit)
+                      and (step_mode or not after_last_user(unit))]
         required = step_quota if step_mode else max(0, before - removed_budget - target_budget)
         maximum = required if step_mode else required + max(
             (unit["weight"] for unit in candidates), default=1) - 1
@@ -1140,7 +1156,8 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
         candidates = [unit for unit in units if unit["weight"] > 0
                       and all(idx < step_prefix_end for idx in unit["items"])
                       and not unit["malformed"]
-                      and not in_recent_tail(unit)]
+                      and not in_recent_tail(unit)
+                      and (step_mode or not after_last_user(unit))]
         reachable = {0: []}
         for unit in candidates:
             weight = unit["weight"]
