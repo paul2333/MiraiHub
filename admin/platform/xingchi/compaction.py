@@ -1145,6 +1145,21 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
     def after_last_user(unit) -> bool:
         return any(idx > last_user_idx for idx in unit["items"])
 
+    def carries_tool(unit) -> bool:
+        """该 unit 是否含工具调用/工具结果。
+
+        **工具链永远不折**：模型判断「我这一轮有没有工具可用」看的是原生
+        tool_use / tool_result。一旦折成文本，模型就读不到自己的工具结果，
+        表现成「当前无法执行本轮编译 / 我无法访问本地执行环境」——请求还是
+        200，模型也在正常回话，只是它以为自己是白手起家。
+        宁可折不动时明确 blocked，也不要让模型带着失忆的历史干活。
+        """
+        for idx in unit["items"]:
+            typ = _type_of(items[idx]) if 0 <= idx < len(items) else ""
+            if _is_call_type(typ) or _is_output_type(typ):
+                return True
+        return False
+
     for unit in units:
         if unit["state"] == "standalone_agent_context":
             take(unit)
@@ -1156,17 +1171,28 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
             if unit["malformed"] or (flatten_all and (unit["weight"] if turns_mode else unit["calls"])):
                 take(unit)
     if _budget_aware:
-        candidates = [unit for unit in units if unit["weight"] > 0
-                      and id(unit) not in taken and not unit["malformed"]
-                      and not in_recent_tail(unit)
-                      and (step_mode or last_user_idx <= 0 or not after_last_user(unit))]
+        base = [unit for unit in units if unit["weight"] > 0
+                and id(unit) not in taken and not unit["malformed"]
+                and not in_recent_tail(unit)
+                and (step_mode or last_user_idx <= 0 or not after_last_user(unit))]
         required = step_quota if step_mode else max(0, before - removed_budget - target_budget)
-        maximum = required if step_mode else required + max(
-            (unit["weight"] for unit in candidates), default=1) - 1
         selection_states = {idx: unit["state"] for unit in units for idx in unit["items"]}
-        selected = _bounded_archive_selection(
-            items, candidates, minimum=required, maximum=maximum, initial=folded,
-            states=selection_states, line_chars=line_chars, digest_chars=digest_chars)
+
+        def _select(pool):
+            if not pool:
+                return None
+            mx = required if step_mode else required + max(
+                (unit["weight"] for unit in pool), default=1) - 1
+            return _bounded_archive_selection(
+                items, pool, minimum=required, maximum=mx, initial=folded,
+                states=selection_states, line_chars=line_chars, digest_chars=digest_chars)
+
+        # 两级候选：先只折「不含工具」的 unit —— 模型判断自己有没有工具可用看的是
+        # 原生 tool_use / tool_result，折掉就会说「当前无法执行本轮编译」。
+        # 折不下来再退回含工具的 unit：宁可让模型历史变文本，也别把请求直接拒掉。
+        selected = _select([u for u in base if not carries_tool(u)])
+        if selected is None:
+            selected = _select(base)
         if selected is None:
             return (step_unavailable("step_quota_unavailable") if step_mode else blocked(
                 "protected_turns_exceed_limit" if before > hard_limit else "protected_turns_exceed_target"))
@@ -1179,7 +1205,8 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
                       and all(idx < step_prefix_end for idx in unit["items"])
                       and not unit["malformed"]
                       and not in_recent_tail(unit)
-                      and (step_mode or last_user_idx <= 0 or not after_last_user(unit))]
+                      and (step_mode or last_user_idx <= 0 or not after_last_user(unit))
+                      and not carries_tool(unit)]
         reachable = {0: []}
         for unit in candidates:
             weight = unit["weight"]
