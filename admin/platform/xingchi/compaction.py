@@ -918,8 +918,13 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
             # 这时收缩就等于违背「不牺牲最近回执」的契约，直接不试
             # （test_blocked_instead_of_sacrificing_recent_receipts 钉这条）。
             if _shrink_tail_enabled() and count_tool_calls(items) > tail_calls:
-                for reduced in (tail_calls // 2, tail_calls // 4, 16, 0):
-                    if 0 <= reduced < tail_calls:
+                # 下限是 16，**绝不降到 0**：最近的工具调用/结果一旦被折成
+                # 文本，模型就看不到原生 tool_use / tool_result，会认为这些
+                # 工具根本没执行过 —— 实测表现是「我无法在这一轮直接操作
+                # 工作区，因此没有修改或验证代码」，比报错更难查。
+                # 折不到就 blocked（明确失败），不要让模型带着失忆的历史干活。
+                for reduced in (tail_calls // 2, tail_calls // 4, 16):
+                    if 0 < reduced < tail_calls:
                         plans.append((hard_limit, 1, 0, reduced))
         for retry_target, retry_block, retry_step, retry_tail in plans:
             recovered, recovered_stats = fold_items(
@@ -1202,6 +1207,9 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
         return (step_unavailable("digest_budget_exceeded") if step_mode
                 else blocked("digest_budget_exceeded"))
     after = count_model_turns(out, mode=mode, aggressive=aggressive)
+    if folded:
+        logger.info("星驰折叠：轮次 %d→%d（硬限 %d / 目标 %d），折 %d 条 / %d 个工具调用",
+                    before, after, hard_limit, target_budget, len(taken), folded_calls)
     hard_fallback = turns_mode and before > hard_limit and target_budget < after <= hard_limit
     if turns_mode and after > hard_limit:
         return blocked("protected_turns_exceed_limit", after)
