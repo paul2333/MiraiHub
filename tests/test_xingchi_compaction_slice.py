@@ -15,6 +15,21 @@ from admin.platform.xingchi import gateway
 from admin.platform.xingchi.services import history
 
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _allow_tool_folding(monkeypatch):
+    """本文件钉的是「用尽安全容量」的旧契约：显式打开 XINGCHI_FOLD_TOOLS。
+
+    生产默认关闭（折工具 = 模型失忆），关闭时的行为由
+    test_xingchi_fold_resilience.py 覆盖。
+    """
+    monkeypatch.setenv("XINGCHI_FOLD_TOOLS", "1")
+
+
+
+
 def message(role: str, text: str) -> dict:
     return {"type": "message", "role": role,
             "content": [{"type": "input_text", "text": text}]}

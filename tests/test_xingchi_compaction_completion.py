@@ -18,6 +18,21 @@ from admin.platform.xingchi import rich_transcript as rich
 from admin.platform.xingchi.services import history as legacy_history
 
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _allow_tool_folding(monkeypatch):
+    """本文件钉的是「工具对可折」的旧契约：显式打开 XINGCHI_FOLD_TOOLS。
+
+    生产默认关闭（折工具 = 模型失忆），关闭时的行为由
+    test_xingchi_fold_resilience.py 覆盖。
+    """
+    monkeypatch.setenv("XINGCHI_FOLD_TOOLS", "1")
+
+
+
+
 def user(i=0, **extra):
     return {"type": "message", "role": "user", "content": [
         {"type": "input_text", "text": "synthetic-%d" % i}], **extra}

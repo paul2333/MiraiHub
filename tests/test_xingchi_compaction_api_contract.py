@@ -13,6 +13,21 @@ from admin.platform.xingchi import compaction as c
 from admin.platform.xingchi import gateway as g
 
 
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _allow_tool_folding(monkeypatch):
+    """本文件钉的是「用尽安全容量」的旧契约：显式打开 XINGCHI_FOLD_TOOLS。
+
+    生产默认关闭（折工具 = 模型失忆），关闭时的行为由
+    test_xingchi_fold_resilience.py 覆盖。
+    """
+    monkeypatch.setenv("XINGCHI_FOLD_TOOLS", "1")
+
+
+
+
 API_CONTRACT = {
     "GATEWAY_CALL_LIMIT": False,
     "count_model_turns": True,

@@ -78,6 +78,21 @@ _REQUIRES_OUTPUT = frozenset({
 })
 _TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text", "refusal"})
 
+#: 是否允许把工具调用/结果折成文本（默认**关**）。
+#: 折掉工具链后模型读不到自己的 tool_use / tool_result，会回
+#: 「当前无法执行本轮编译 / 我无法访问本地执行环境」—— 请求是 200、
+#: 模型也在正常回话，但它以为这一轮什么都没执行过，比明确报错更难查。
+#: 宁可让请求明确 400，也不要让模型带着失忆的历史继续干活。
+FOLD_TOOLS_ENV = "XINGCHI_FOLD_TOOLS"
+
+
+def fold_tools_enabled() -> bool:
+    """工具折叠总开关。默认关；传 1/true/yes/on 才允许折工具链。"""
+    raw = (os.environ.get(FOLD_TOOLS_ENV) or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+
 #: 表头不含任何会变的计数（写「共 N 回合」会让每次折叠都作废整个前缀）。
 _TRANSCRIPT_OPEN = "[历史转录 JSONL · 每行一个对象 · 原始角色结构已折叠]"
 
@@ -1120,6 +1135,14 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
         if (not flatten_all and not unit["malformed"]
                 and in_recent_tail(unit)):
             return False
+        # 工具链硬保护（默认开）：折掉 function_call / function_call_output
+        # 后模型读不到自己的 tool_use / tool_result，会回「当前无法执行本轮
+        # 编译」—— 请求是 200、模型也在正常回话，但它以为这一轮什么都没执行。
+        # 这里统一兜住**所有** take 路径（含 turns_mode 兜底与 step 之外的
+        # staircase），只在显式打开 XINGCHI_FOLD_TOOLS 时放行。
+        if (not fold_tools_enabled() and not unit["malformed"]
+                and carries_tool(unit)):
+            return False
         if id(unit) not in taken:
             taken.add(id(unit))
             folded.update(unit["items"])
@@ -1191,7 +1214,9 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
         # 原生 tool_use / tool_result，折掉就会说「当前无法执行本轮编译」。
         # 折不下来再退回含工具的 unit：宁可让模型历史变文本，也别把请求直接拒掉。
         selected = _select([u for u in base if not carries_tool(u)])
-        if selected is None:
+        if selected is None and fold_tools_enabled():
+            # 默认不走这一级：折工具 = 模型失忆。只有显式打开
+            # XINGCHI_FOLD_TOOLS 才允许拿「历史变文本」换「请求不被拒」。
             selected = _select(base)
         if selected is None:
             return (step_unavailable("step_quota_unavailable") if step_mode else blocked(
