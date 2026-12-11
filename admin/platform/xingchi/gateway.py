@@ -2325,6 +2325,26 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
         stats = _send_guard(packed, stats, hard_limit=send_limit)
         if stats.get("blocked_reason"):
             raise CompactionBlocked(stats["blocked_reason"])
+        # 出站前记录 input 的类型直方图（只记类型与数量，不记正文）。
+        # 线上 attempt=0 是 438 条 / counts=(user=5, model=233)，而本地构造的
+        # 同 counts 形状全部 200 OK —— 差异藏在某个未观察到的类型里。
+        # 有了这行，下次跑起来就能直接看到真实构成，不必再靠猜。
+        try:
+            _out_items = packed.get("input") if isinstance(packed.get("input"), list) else []
+            if len(_out_items) >= 100:
+                _t = {}
+                for _it in _out_items:
+                    if isinstance(_it, dict):
+                        _k = str(_it.get("type") or "")
+                        if _k == "message":
+                            _k = "message:" + str(_it.get("role") or "")
+                        _t[_k] = _t.get(_k, 0) + 1
+                logger.info("星驰出站 | attempt=%d items=%d calls=%d types=%s",
+                            attempt, len(_out_items),
+                            compaction.count_upstream_turns(_out_items),
+                            dict(sorted(_t.items(), key=lambda kv: -kv[1])))
+        except Exception:  # noqa: BLE001
+            logger.debug("出站直方图记录失败", exc_info=True)
         try:
             resp = await _thread_result(client.open_stream, "/v1/responses", packed, key,
                                         on_abandoned=_close_source)
