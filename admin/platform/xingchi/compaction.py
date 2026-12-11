@@ -85,6 +85,16 @@ _TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text", "refusal"})
 #: 宁可让请求明确 400，也不要让模型带着失忆的历史继续干活。
 FOLD_TOOLS_ENV = "XINGCHI_FOLD_TOOLS"
 
+#: 是否沿用旧的「工具调用 + user + agent_message」预算口径（默认关）。
+#: 上游实测只数工具调用，旧口径更严，会在不该折的时候折、不该拒的时候拒。
+STRICT_BUDGET_ENV = "XINGCHI_STRICT_BUDGET"
+
+
+def _strict_budget_enabled() -> bool:
+    """旧预算口径开关。默认关（对齐上游：只数工具调用）。"""
+    raw = (os.environ.get(STRICT_BUDGET_ENV) or "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
 
 def fold_tools_enabled() -> bool:
     """工具折叠总开关。默认关；传 1/true/yes/on 才允许折工具链。"""
@@ -413,8 +423,20 @@ def count_model_turns(items: Iterable[Any], *, mode: str | None = None,
     values = list(items or [])
     calls = count_tool_calls(values)
     if mode not in ("calls", "assistant", "both"):
-        return calls + sum(_role_of(item) == "user" for item in values) + sum(
-            _type_of(item) == "agent_message" for item in values)
+        # 2026-12-12 实测对齐：上游只数工具调用（105 个 OK、106 个 400
+        # 「已回复 105 轮」），user / assistant / reasoning / agent_message
+        # 全部不计数。
+        #
+        # 旧口径是「工具调用 + user + agent_message」，比上游严得多：
+        # 线上 calls=79 远未超限，加上 20 条 user 就撞到 100 被判 blocked
+        # （422），而请求本来能正常发出去。同一口径还会让网关在不该折的
+        # 时候折历史，把工具链折成文本导致模型失忆。
+        #
+        # 与上游一致后：不该折的不折，模型看得到完整工具链；真超限才折。
+        if _strict_budget_enabled():
+            return calls + sum(_role_of(item) == "user" for item in values) + sum(
+                _type_of(item) == "agent_message" for item in values)
+        return calls
     assistant = sum(_role_of(item) in _MODEL_ROLES and _type_of(item) != "function_call"
                     and not is_gateway_transcript(item) for item in values)
     if aggressive:

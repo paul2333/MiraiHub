@@ -24,6 +24,7 @@ def _allow_tool_folding(monkeypatch):
     test_xingchi_fold_resilience.py 覆盖。
     """
     monkeypatch.setenv("XINGCHI_FOLD_TOOLS", "1")
+    monkeypatch.setenv("XINGCHI_STRICT_BUDGET", "1")
 
 
 
@@ -32,6 +33,7 @@ API_CONTRACT = {
     "GATEWAY_CALL_LIMIT": False,
     "count_model_turns": True,
     "count_upstream_turns": True,
+    "_strict_budget_enabled": True,
     "count_model_runs": True,
     "count_tool_calls": True,
     "env_mode": True,

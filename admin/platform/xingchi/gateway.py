@@ -2579,6 +2579,7 @@ _COMPACTION_API_CONTRACT = {
     "GATEWAY_CALL_LIMIT": False,
     "count_model_turns": True,
     "count_upstream_turns": True,
+    "_strict_budget_enabled": True,
     "count_model_runs": True,
     "count_tool_calls": True,
     "env_mode": True,
@@ -2610,10 +2611,19 @@ def validate_compaction_api() -> tuple[str, ...]:
     #   · 105 个 function_call OK，106 个被拒（400「已回复 105 轮」）
     # 上游只数工具调用。旧探针把 user 和 agent_message 也算 1，导致网关切到
     # 79「轮」时工具调用一个没减，上游照样 400，而模型因历史被折反而失忆。
-    probes = [({"role": "user"}, 1), ({"type": "agent_message"}, 1),
-              ({"type": "function_call"}, 1), ({"type": "custom_tool_call"}, 1),
-              ({"role": "developer"}, 0), ({"role": "assistant"}, 0),
-              ({"type": "reasoning"}, 0), ({"type": "function_call_output"}, 0)]
+    # 探针按当前生效的预算口径校验（默认对齐上游：只数工具调用）。
+    if compaction._strict_budget_enabled():
+        probes = [({"role": "user"}, 1), ({"type": "agent_message"}, 1),
+                  ({"type": "function_call"}, 1), ({"type": "custom_tool_call"}, 1),
+                  ({"role": "developer"}, 0), ({"role": "assistant"}, 0),
+                  ({"type": "reasoning"}, 0), ({"type": "function_call_output"}, 0)]
+    else:
+        # 2026-12-12 实测：上游只数工具调用（105 OK / 106 报「已回复 105 轮」），
+        # user / agent_message / assistant / reasoning 全部不计数。
+        probes = [({"role": "user"}, 0), ({"type": "agent_message"}, 0),
+                  ({"type": "function_call"}, 1), ({"type": "custom_tool_call"}, 1),
+                  ({"role": "developer"}, 0), ({"role": "assistant"}, 0),
+                  ({"type": "reasoning"}, 0), ({"type": "function_call_output"}, 0)]
     if any(compaction.count_model_turns([item], mode="turns") != expected for item, expected in probes):
         raise RuntimeError("xingchi compaction.count_model_turns turns contract is incomplete")
     return tuple(sorted(_COMPACTION_API_CONTRACT))

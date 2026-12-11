@@ -29,6 +29,7 @@ def _allow_tool_folding(monkeypatch):
     test_xingchi_fold_resilience.py 覆盖。
     """
     monkeypatch.setenv("XINGCHI_FOLD_TOOLS", "1")
+    monkeypatch.setenv("XINGCHI_STRICT_BUDGET", "1")
 
 
 
