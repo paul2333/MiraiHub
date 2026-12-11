@@ -2331,12 +2331,21 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
                     _users, _models = history_counts(_items)
                 except Exception:  # noqa: BLE001
                     _users, _models = -1, -1
+                _types = {}
+                for _it in _items:
+                    if isinstance(_it, dict):
+                        _k = str(_it.get("type") or "")
+                        if _k == "message":
+                            _k = "message:" + str(_it.get("role") or "")
+                        _types[_k] = _types.get(_k, 0) + 1
                 logger.warning(
                     "星驰上游 400 收窄 | attempt=%d reported=%d "
                     "count_model_turns=%d input_items=%d history_counts=(user=%d, model=%d) "
-                    "hard_limit=%d body=%s",
+                    "hard_limit=%d types=%s body=%s",
                     attempt, reported, _count_model_turns(packed), len(_items),
-                    _users, _models, send_limit, str(exc.body)[:240])
+                    _users, _models, send_limit,
+                    dict(sorted(_types.items(), key=lambda kv: -kv[1])),
+                    str(exc.body)[:200])
             if (compact_mode not in {"fold", "flatten_all"} or turn_limit <= 0
                     or exc.status != 400 or attempt >= MAX_TIGHTEN or reported <= 0):
                 raise
