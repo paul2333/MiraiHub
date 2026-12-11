@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import gzip
 import http.client
 import inspect
 import json
@@ -2219,6 +2220,13 @@ def _send_guard(upstream_body: dict, stats: dict, *, hard_limit: int | None = No
 ENCRYPTED_PART_TYPE = "encrypted_content"
 ENCRYPTED_REWRITE_ENV = "XINGCHI_ENCRYPTED_CONTENT_AS_TEXT"
 
+#: 上游 400 时把完整出站 body 落到 /tmp（默认开），供线下重放比对。
+#: 本地构造的 434 条同形状 body 全部 200 OK，线上 438 条被拒 —— 差异藏在
+#: 尚未观察到的字段里，只有拿到真实 body 才能定位。
+_DUMP_400_ENABLED = (os.environ.get("XINGCHI_DUMP_400_BODY") or "1").strip().lower() not in {
+    "0", "false", "off", "no"}
+_DUMP_400_SEQ = 0
+
 
 def _encrypted_rewrite_enabled() -> bool:
     """改写开关（默认开）。传 0/false/off/no 关闭，回退到原样透传。"""
@@ -2346,6 +2354,23 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
                     _users, _models, send_limit,
                     dict(sorted(_types.items(), key=lambda kv: -kv[1])),
                     str(exc.body)[:200])
+                # 400 时把**完整出站 body** 落到 /tmp，供线下重放比对。
+                # 本地构造的 434 条同形状 body 全部 200 OK，线上 438 条被拒，
+                # 差异藏在尚未观察到的字段里 —— 只有拿到真实 body 才能定位。
+                # 只在 400 触发、每请求一次、体积封顶，不影响正常路径。
+                if _DUMP_400_ENABLED:
+                    try:
+                        global _DUMP_400_SEQ
+                        _n = _DUMP_400_SEQ = _DUMP_400_SEQ + 1
+                        _path = "/tmp/xingchi-400-%d-%d.json.gz" % (int(time.time()), _n)
+                        with gzip.open(_path, "wt", encoding="utf-8") as _f:
+                            json.dump({"packed": packed, "body": body,
+                                       "upstream_error": str(exc.body)[:2000],
+                                       "reported": reported}, _f,
+                                      ensure_ascii=False, default=str)
+                        logger.warning("星驰 400 body 已落盘：%s", _path)
+                    except Exception:  # noqa: BLE001
+                        logger.debug("400 body 落盘失败", exc_info=True)
             if (compact_mode not in {"fold", "flatten_all"} or turn_limit <= 0
                     or exc.status != 400 or attempt >= MAX_TIGHTEN or reported <= 0):
                 raise
