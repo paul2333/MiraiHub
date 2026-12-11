@@ -2298,9 +2298,9 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
                                     compact_mode: str = "fold"):
     """Keep bounded same-account retries, with safety and progress before each send."""
     packed, stats = _compact_fold(body, turn_limit, compact_mode=compact_mode)
+    send_limit = compaction.GATEWAY_CALL_LIMIT
     if stats.get("blocked_reason"):
         raise CompactionBlocked(stats["blocked_reason"])
-    send_limit = compaction.GATEWAY_CALL_LIMIT
     for attempt in range(MAX_TIGHTEN + 1):
         stats = _send_guard(packed, stats, hard_limit=send_limit)
         if stats.get("blocked_reason"):

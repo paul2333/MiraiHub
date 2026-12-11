@@ -7,6 +7,19 @@ from pathlib import Path
 
 import pytest
 
+
+import pytest as _pytest
+
+
+@_pytest.fixture(autouse=True)
+def _no_tail_shrink(monkeypatch):
+    """本文件钉的是「超限时不许牺牲最近原生回执」的契约：关闭 tail 收缩，
+    回到宁可 blocked 的旧行为。默认开启的收缩（让 100 轮限制能被折下去）
+    由 tests/test_xingchi_fold_resilience.py 覆盖。"""
+    monkeypatch.setenv("XINGCHI_SHRINK_TAIL", "0")
+
+
+
 SOURCE = Path(__file__).parents[1] / "admin/platform/xingchi/compaction.py"
 spec = importlib.util.spec_from_file_location("xingchi_budget_pure", SOURCE)
 c = importlib.util.module_from_spec(spec)

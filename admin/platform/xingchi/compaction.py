@@ -618,6 +618,24 @@ _ARCHIVE_RECOVERY_EXPANSIONS = 50_000
 _ARCHIVE_RECOVERY_BEAM = 8
 
 
+SHRINK_TAIL_ENV = "XINGCHI_SHRINK_TAIL"
+
+
+def _shrink_tail_enabled() -> bool:
+    """超限时是否允许收缩「原生尾巴」的保护范围再折一次（默认开）。
+
+    背景：tail_calls 默认保留最近 65 个工具调用的原生形状。但一条工具密集的
+    会话里，tail 保护 + 受保护条目本身就可能把轮次顶过 100，此时 compaction
+    只能报 protected_turns_exceed_limit —— 请求带着超限轮次发给上游，用户看到
+    400「当前会话模型已回复 100 轮」，任务直接卡死。
+
+    收缩只改「保留多少条原生尾巴」，折叠仍走原生配对校验（validate），
+    内容进 transcript 不丢。传 0/false/off/no 可回到旧行为（宁可 blocked）。
+    """
+    raw = (os.environ.get(SHRINK_TAIL_ENV) or "").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
 def _bounded_archive_selection(items: list, units: list[dict], *,
                                minimum: int, maximum: int,
                                initial: set[int], states: dict[int, str],
@@ -631,21 +649,32 @@ def _bounded_archive_selection(items: list, units: list[dict], *,
     """
     if minimum < 0 or maximum < minimum:
         return None
+    # 成本表必须覆盖「initial ∪ 所有 unit 的索引」，且要容忍越界/缺失：
+    # initial（已折叠集合）与 states（由 units 构建）来源不同，历史上出现过
+    # initial 里有索引不在 states 里、或索引超出 items 长度的情况 ——
+    # 那会让 cost() 在 row_cost[i] 上 KeyError，把整条折叠链打断，
+    # 请求带着超限轮次发给上游，用户看到的就是 400「已回复 100 轮」。
+    # 这里宁可把这些索引当作 0 成本，也不能让折叠整体崩掉。
+    def _row_of(idx) -> int:
+        if not isinstance(idx, int) or idx < 0 or idx >= len(items):
+            return 0
+        row = _j({"event": "history_item", "index": idx,
+                  "state": states.get(idx, ""), "item": items[idx]})
+        return len(row) + 1  # the LF preceding every JSON record
+
     row_cost = {}
     for idx in initial | {i for unit in units for i in unit["items"]}:
-        row = _j({"event": "history_item", "index": idx,
-                  "state": states[idx], "item": items[idx]})
-        row_cost[idx] = len(row) + 1  # the LF preceding every JSON record
-    if line_chars > 0 and any(row_cost[i] - 1 > line_chars for i in initial):
+        row_cost[idx] = _row_of(idx)
+    if line_chars > 0 and any(row_cost.get(i, 0) - 1 > line_chars for i in initial):
         return None
     eligible = [unit for unit in units if line_chars <= 0 or all(
-        row_cost[i] - 1 <= line_chars for i in unit["items"])]
+        row_cost.get(i, 0) - 1 <= line_chars for i in unit["items"])]
 
     def cost(indices):
         ordered = sorted(indices)
         runs = sum(pos == 0 or idx != ordered[pos - 1] + 1
                    for pos, idx in enumerate(ordered))
-        return sum(row_cost[i] for i in ordered) + runs * len(_TRANSCRIPT_OPEN)
+        return sum(row_cost.get(i, 0) for i in ordered) + runs * len(_TRANSCRIPT_OPEN)
 
     # Common long histories need no combinatorial search. Seed with both
     # earliest safe units and low-character units, validating actual run cost.
@@ -684,7 +713,7 @@ def _bounded_archive_selection(items: list, units: list[dict], *,
                 combined = indices | frozenset(unit["items"])
                 # Even one envelope cannot fit this lower bound; adding
                 # further complete rows cannot repair it.
-                lower = sum(row_cost[i] for i in combined) + (len(_TRANSCRIPT_OPEN) if combined else 0)
+                lower = sum(row_cost.get(i, 0) for i in combined) + (len(_TRANSCRIPT_OPEN) if combined else 0)
                 if digest_chars > 0 and lower > digest_chars:
                     continue
                 additions.setdefault(new_amount, []).append((cost(combined), (*chosen, pos), combined))
@@ -869,12 +898,32 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
                                   "protected_turns_exceed_target"}
                 or any(unit["malformed"] for unit in all_units)):
             return None
-        plans = [(max_calls, block_calls, step_turns)]
+        plans = [(max_calls, block_calls, step_turns, tail_calls)]
         if before > hard_limit:
-            plans.append((hard_limit, 1, 0))
-        for retry_target, retry_block, retry_step in plans:
+            plans.append((hard_limit, 1, 0, tail_calls))
+            # 最近 tail 是「原生保留」的，但它本身就可能把轮次顶过上限：
+            # tail_calls 默认 65，再叠加受保护条目，一条工具密集的会话很容易
+            # 一折就还是 > hard_limit。这时**逐步收缩 tail** 再折一次 ——
+            # 收缩只影响「保留多少条原生尾巴」，折叠仍然走原生配对校验，
+            # 不会把工具链拆断，也不牺牲内容（进 transcript，不是丢弃）。
+            #
+            # 为什么不是回退 services.history.pack：那是 lossy 路径，项目
+            # 明确禁止（test_all_modes_guard_actual_asgi_send 里直接
+            # pytest.fail("lossy legacy pack") 钉死）。
+            # tail_calls >= len(items) 表示用户要求「全部原生保留」
+            # （test_switch_on_raises_before_sending_when_blocked 用 tail=1000
+            # 钉这条）：此时没有可收缩的余地，收缩就等于违背配置，直接不试。
+            # tail 的语义是「保留多少个**工具调用**的原生尾巴」，不是条目数。
+            # 当 tail_calls >= 实际工具调用数时，最近的回执全在保护范围内 ——
+            # 这时收缩就等于违背「不牺牲最近回执」的契约，直接不试
+            # （test_blocked_instead_of_sacrificing_recent_receipts 钉这条）。
+            if _shrink_tail_enabled() and count_tool_calls(items) > tail_calls:
+                for reduced in (tail_calls // 2, tail_calls // 4, 16, 0):
+                    if 0 <= reduced < tail_calls:
+                        plans.append((hard_limit, 1, 0, reduced))
+        for retry_target, retry_block, retry_step, retry_tail in plans:
             recovered, recovered_stats = fold_items(
-                items, max_calls=retry_target, tail_calls=tail_calls,
+                items, max_calls=retry_target, tail_calls=retry_tail,
                 block_calls=retry_block, digest_chars=digest_chars,
                 line_chars=line_chars, count_mode=mode, aggressive=aggressive,
                 tail_users=keep_users, step_turns=retry_step, hard_limit=hard_limit,
