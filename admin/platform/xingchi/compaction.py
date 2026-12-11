@@ -906,6 +906,13 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
             stats["blocked_reason"] = "protected_turns_exceed_limit"
         return items, stats
     target_budget = min(max_calls, hard_limit) if turns_mode else max_calls
+    # 2026-12-12：软目标（默认 90）比上游硬限（实测 105）严，导致 calls=98
+    # 这种**上游能过**的请求被要求折到 90；而工具折叠默认关闭后折不动，
+    # 直接 422 step_quota_unavailable。已经在硬限内就原样放行 —— 上游只数
+    # 工具调用，98 < 105 完全合法。
+    if turns_mode and not _strict_budget_enabled() and before <= hard_limit:
+        stats.update(target=target_budget, hard_limit=hard_limit, target_unmet=False)
+        return items, stats
     try:
         step_turns = int(step_turns)
     except (TypeError, ValueError):
@@ -1253,7 +1260,7 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
                       and not unit["malformed"]
                       and not in_recent_tail(unit)
                       and (step_mode or last_user_idx <= 0 or not after_last_user(unit))
-                      and not carries_tool(unit)]
+                      and (fold_tools_enabled() or not carries_tool(unit))]
         reachable = {0: []}
         for unit in candidates:
             weight = unit["weight"]
