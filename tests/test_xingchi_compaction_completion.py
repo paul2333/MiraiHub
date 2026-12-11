@@ -84,7 +84,10 @@ def transport(monkeypatch):
     terminal = g._sse({"type": "response.completed", "response": {
         "status": "completed", "output": []}})
     def opened(_path, body, _key):
-        assert c.count_model_turns(body["input"], mode="turns") <= 100
+        # 发送守卫用上游口径：上游只数工具调用（实测上限 105）。
+        # count_model_turns 是网关自己的预算口径（含 user / agent_message），
+        # 拿它判会让 assistant/user 密集的合法请求被误拒。
+        assert c.count_upstream_turns(body["input"]) <= 100
         assert c.validate(body["input"]) == []
         state.sent.append(copy.deepcopy(body))
         source = io.BytesIO(terminal)
@@ -111,7 +114,19 @@ def test_all_modes_guard_actual_asgi_send(transport, monkeypatch, mode, total, s
         monkeypatch.setenv("XINGCHI_COMPACT_MODE", mode)
     original = history(total, shape)
     effective_mode = mode or "fold"
-    expected = 422 if total > 100 and (effective_mode not in {"fold", "flatten_all"} or shape == "control") else 200
+    # 超限判定用上游口径（只数工具调用，实测上限 105）。旧写法用 total，
+    # 而 total 对 shape="users" 是纯 user 消息 —— 实测 120 条 user 上游
+    # 照样 200 OK，按 total 判会误报 422。
+    # 判据按实测口径对齐：
+    #   · 超预算 = 工具调用数 > 100（上游只数 function_call，实测上限 105）
+    #   · control 形状：compaction_trigger 需要精确豁免，条目数 > 100 时恒拒
+    over = c.count_upstream_turns(original) > 100
+    # control 形状：折叠模式下没有精确豁免 → 恒拒；off/shadow 不折叠也不拒，
+    # 原样透传（上游自己会判）。
+    control_blocked = (shape == "control" and total > 100
+                       and effective_mode in {"fold", "flatten_all"})
+    expected = 422 if control_blocked or (
+        over and effective_mode not in {"fold", "flatten_all"}) else 200
     response = transport.http.post("/v1/responses", json={"input": original, "stream": stream,
         "model": "synthetic", "prompt_cache_key": "synthetic-pck"})
     assert response.status_code == expected, response.text
@@ -293,7 +308,8 @@ def test_over_budget_default_archives_and_recovers_all_old_records(transport):
 @pytest.mark.parametrize("turns", ["0", "-1", "invalid"])
 def test_explicit_legacy_disable_still_refuses_over_budget_before_send(transport, monkeypatch, turns):
     monkeypatch.setenv("XINGCHI_COMPACT_TURNS", turns)
-    response = transport.http.post("/v1/responses", json={"input": history(300, "users")})
+    # 用带工具调用的历史：上游只数工具调用，纯 user 消息实测不触发上限。
+    response = transport.http.post("/v1/responses", json={"input": history(300)})
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "compaction_unsupported"
     assert transport.sent == [] and transport.bills == []

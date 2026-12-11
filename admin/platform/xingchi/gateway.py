@@ -2177,7 +2177,13 @@ def _send_guard(upstream_body: dict, stats: dict, *, hard_limit: int | None = No
     except (TypeError, ValueError):
         limit = compaction.GATEWAY_CALL_LIMIT
     limit = max(1, min(limit, compaction.GATEWAY_CALL_LIMIT))
-    if _count_model_turns(upstream_body) > limit:
+    # 校验口径必须与上游一致：上游只数工具调用（实测上限 105），
+    # 用 count_model_turns（工具调用 + user + agent_message）会把 assistant
+    # 密集的会话误判成超限 —— 折到 79「轮」时工具调用一个没减，上游照样
+    # 400，而模型因为历史被折掉反而失忆。
+    # 注意传 input 列表，不是整个 body：count_upstream_turns 遍历的是条目，
+    # 传 dict 只会遍历到键名，恒为 0，守卫等于失效。
+    if compaction.count_upstream_turns(upstream_body.get("input")) > limit:
         return {**stats, "blocked_reason": "request_turn_limit_exceeded"}
     items = upstream_body.get("input")
     if (not isinstance(items, list) or not items
@@ -2518,6 +2524,7 @@ async def _open_upstream(key: str, body: dict):
 _COMPACTION_API_CONTRACT = {
     "GATEWAY_CALL_LIMIT": False,
     "count_model_turns": True,
+    "count_upstream_turns": True,
     "count_model_runs": True,
     "count_tool_calls": True,
     "env_mode": True,
@@ -2544,6 +2551,11 @@ def validate_compaction_api() -> tuple[str, ...]:
                      or must_call and not callable(getattr(compaction, name)))
     if invalid:
         raise RuntimeError("xingchi compaction API missing/noncallable: " + ", ".join(invalid))
+    # 探针口径按 2026-12-11 控制变量实测（真实账号直打上游 /v1/responses）：
+    #   · 120 条 user / 200 条 assistant / 200 条 reasoning 全部 200 OK
+    #   · 105 个 function_call OK，106 个被拒（400「已回复 105 轮」）
+    # 上游只数工具调用。旧探针把 user 和 agent_message 也算 1，导致网关切到
+    # 79「轮」时工具调用一个没减，上游照样 400，而模型因历史被折反而失忆。
     probes = [({"role": "user"}, 1), ({"type": "agent_message"}, 1),
               ({"type": "function_call"}, 1), ({"type": "custom_tool_call"}, 1),
               ({"role": "developer"}, 0), ({"role": "assistant"}, 0),

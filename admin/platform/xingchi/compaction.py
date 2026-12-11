@@ -42,6 +42,8 @@ logger = logging.getLogger("admin.platform.xingchi.compaction")
 #: 网关策略硬限：按用户口径 100（超过 100 折到 <=100，目标 90 soft）。
 #: 注意：2026-12-03 直连探测 101 个纯 user / assistant / user+assistant
 #: 仍返回 200，说明“100”不是简单的总条数上限；这里按用户指定策略执行。
+#: 上游实测上限 105（106 个 function_call 触发 400「已回复 105 轮」）。
+#: 这里取 100 留 5 的余量，避免刚好卡在边界上被拒。
 UPSTREAM_CALL_LIMIT = 100
 GATEWAY_CALL_LIMIT = UPSTREAM_CALL_LIMIT
 UPSTREAM_TURN_LIMIT = UPSTREAM_CALL_LIMIT
@@ -410,6 +412,26 @@ def count_model_turns(items: Iterable[Any], *, mode: str | None = None,
     if mode == "both":
         return calls + assistant
     return calls
+
+
+def count_upstream_turns(items) -> int:
+    """上游真正在数的那个口径：只数工具调用。
+
+    2026-12-11 控制变量实测（真实账号直打上游 /v1/responses）：
+      - 120 条 assistant 文本  -> 200 OK（不计数）
+      - 200 条 reasoning       -> 200 OK（不计数）
+      - 120 条 user 消息       -> 200 OK（不计数）
+      - 105 个 function_call   -> 200 OK
+      - 106 个 function_call   -> 400「当前会话模型已回复 105 轮」
+
+    上游只数工具调用，上限 105。count_model_turns 是网关自己的预算口径
+    （工具调用 + user + agent_message），拿它去对齐上游会误判：一条工具密集
+    的任务里 assistant 正文上百条，网关切到 79「轮」而工具调用一个没减，
+    上游照样 400，模型却因为历史被折掉而失忆。
+
+    发上游前的最终校验与折叠目标都应使用本函数。
+    """
+    return count_tool_calls(list(items or []))
 
 
 # ---------------------------------------------------------------------------
@@ -1137,7 +1159,7 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
         candidates = [unit for unit in units if unit["weight"] > 0
                       and id(unit) not in taken and not unit["malformed"]
                       and not in_recent_tail(unit)
-                      and (step_mode or not after_last_user(unit))]
+                      and (step_mode or last_user_idx <= 0 or not after_last_user(unit))]
         required = step_quota if step_mode else max(0, before - removed_budget - target_budget)
         maximum = required if step_mode else required + max(
             (unit["weight"] for unit in candidates), default=1) - 1
@@ -1157,7 +1179,7 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
                       and all(idx < step_prefix_end for idx in unit["items"])
                       and not unit["malformed"]
                       and not in_recent_tail(unit)
-                      and (step_mode or not after_last_user(unit))]
+                      and (step_mode or last_user_idx <= 0 or not after_last_user(unit))]
         reachable = {0: []}
         for unit in candidates:
             weight = unit["weight"]
