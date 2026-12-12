@@ -2316,14 +2316,30 @@ def _compact_fold(body: dict, limit: int, *, hard_limit: int | None = None,
         # 全部 582 条 user 消息，模型看到几百条用户要求却没有对应工具执行，
         # 直接失忆回「我无法操作代码」。成段丢保持 user/tool 比例匹配。
         _dropped_items, _dropped_segs = compaction.drop_oldest_segments(_in_items, _hard)
+        # 成段丢必须保留最后一轮（当前请求所在轮）。若最后一轮本身就超限
+        # （单轮塞了几百个 call），成段丢无法达标 —— 这时对结果再按 call 对
+        # 丢弃兜底。比例会失衡，但比直接 422 可用。
+        if _dropped_segs > 0 and compaction._upstream_turn_load(_dropped_items) > _hard:
+            _pair_items, _pair_dropped = compaction.drop_oldest_call_pairs(
+                _dropped_items, _hard)
+            if _pair_dropped > 0:
+                logger.info("星驰成段丢弃后最后一轮仍超限，再丢弃 %d 个 call 对",
+                            _pair_dropped)
+                _dropped_items = _pair_items
         if _dropped_segs > 0:
             _rebuilt = dict(body)
             _rebuilt["input"] = _dropped_items
             _recheck = _send_guard(_rebuilt, {}, hard_limit=_hard)
             # 丢弃后必须重新过结构校验：不支持的媒体、悬空引用、破坏的
             # 工具配对都不能靠「丢历史」绕过 —— 那类请求必须保持 422。
-            if (not _recheck.get("blocked_reason")
-                    and not compaction.validate(_dropped_items)):
+            _v = compaction.validate(_dropped_items)
+            if _recheck.get("blocked_reason") or _v:
+                logger.warning("星驰丢弃后仍被拒 | recheck_blocked=%s validate=%s "
+                               "R+C=%d items=%d",
+                               _recheck.get("blocked_reason"), _v,
+                               compaction._upstream_turn_load(_dropped_items),
+                               len(_dropped_items))
+            if (not _recheck.get("blocked_reason") and not _v):
                 logger.info("星驰超限成段丢弃最早 %d 轮（上游计数 R+C %d → %d，items %d → %d）",
                             _dropped_segs,
                             compaction._upstream_turn_load(_in_items),
