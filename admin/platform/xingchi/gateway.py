@@ -2298,6 +2298,32 @@ def _compact_fold(body: dict, limit: int, *, hard_limit: int | None = None,
     sent, stats = _fold_body(prepared, target, hard_limit=hard_limit,
                              compact_mode=compact_mode, aggressive=aggressive)
     guarded = _send_guard(sent, stats, hard_limit=hard_limit)
+    # 折叠折不动时（blocked），按时间顺序丢弃最早的 call/output 对。
+    # 工具链结构保持完整（成对删除，不留悬空引用），模型仍能继续用工具，
+    # 只是丢失早期上下文 —— 比「折叠成文本导致失忆」和「直接 422」都可用。
+    # 只对「配额/轮次」类阻断启用丢弃。native_validation_failed、
+    # unresolved_item_reference 等结构性阻断必须保持 —— 不支持的媒体、
+    # 悬空引用不能靠丢历史绕过。
+    _DROPPABLE = {"step_quota_unavailable", "protected_turns_exceed_limit",
+                  "protected_turns_exceed_target", "protected_calls_exceed_limit",
+                  "request_turn_limit_exceeded"}
+    if (guarded.get("blocked_reason") in _DROPPABLE
+            and not compaction._strict_budget_enabled()):
+        _in_items = body.get("input") if isinstance(body.get("input"), list) else []
+        _hard = hard_limit if hard_limit is not None else compaction.GATEWAY_CALL_LIMIT
+        _dropped_items, _dropped = compaction.drop_oldest_call_pairs(_in_items, _hard)
+        if _dropped > 0:
+            _rebuilt = dict(body)
+            _rebuilt["input"] = _dropped_items
+            _recheck = _send_guard(_rebuilt, {}, hard_limit=_hard)
+            # 丢弃后必须重新过结构校验：不支持的媒体、悬空引用、破坏的
+            # 工具配对都不能靠「丢历史」绕过 —— 那类请求必须保持 422。
+            if (not _recheck.get("blocked_reason")
+                    and not compaction.validate(_dropped_items)):
+                logger.info("星驰超限丢弃最早工具调用：%d 对（calls %d → %d），工具链结构完整",
+                            _dropped, compaction.count_upstream_turns(_in_items),
+                            compaction.count_upstream_turns(_dropped_items))
+                sent, guarded = _rebuilt, _recheck
     # 每次折叠都记一行：before/after/blocked 原因。422 时这是唯一线索 ——
     # 原来 blocked 完全不打日志，线上只看到 422 不知道卡在哪一步。
     try:
@@ -2595,6 +2621,7 @@ _COMPACTION_API_CONTRACT = {
     "count_model_turns": True,
     "count_upstream_turns": True,
     "_strict_budget_enabled": True,
+    "drop_oldest_call_pairs": True,
     "count_model_runs": True,
     "count_tool_calls": True,
     "env_mode": True,

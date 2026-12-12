@@ -451,6 +451,50 @@ def count_model_turns(items: Iterable[Any], *, mode: str | None = None,
     return calls
 
 
+def drop_oldest_call_pairs(items: list, keep_calls: int) -> tuple[list, int]:
+    """超限时按时间顺序丢弃最早的 call/output 对，直到工具调用数 <= keep_calls。
+
+    为什么用「丢弃」而不是「折叠成文本」：
+    折叠会把 function_call / function_call_output 变成 transcript 里的一行文本，
+    模型读不到原生 tool_use / tool_result，就会回「我无法执行本轮编译」——
+    请求是 200、模型也在正常回话，但它以为这一轮什么都没执行过。
+
+    丢弃最早的整对 call+output：工具链结构完整（配对不破），模型能继续用
+    工具，只是丢失了早期上下文。这比「失忆」和「直接 422」都可用。
+
+    成对丢弃：call 与它的 output 一起删，不会留下悬空引用。
+    返回 (新 items, 丢弃的对数)。
+    """
+    if not isinstance(items, list) or keep_calls < 0:
+        return items, 0
+    if count_tool_calls(items) <= keep_calls:
+        return items, 0
+    dropped = 0
+    out: list = []
+    pending_call_ids: set[str] = set()
+    for item in items:
+        typ = _type_of(item) if isinstance(item, dict) else ""
+        if _is_call_type(typ):
+            if count_tool_calls(out) + 1 <= keep_calls:
+                out.append(item)
+                cid = str(item.get("call_id") or item.get("id") or "")
+                if cid:
+                    pending_call_ids.add(cid)
+            else:
+                dropped += 1
+            continue
+        if _is_output_type(typ):
+            cid = str(item.get("call_id") or "") if isinstance(item, dict) else ""
+            # output 只在它对应的 call 还在时才保留，避免悬空引用
+            if cid and cid not in pending_call_ids:
+                dropped += 1
+                continue
+            out.append(item)
+            continue
+        out.append(item)
+    return out, dropped
+
+
 def count_upstream_turns(items) -> int:
     """上游真正在数的那个口径：只数工具调用。
 

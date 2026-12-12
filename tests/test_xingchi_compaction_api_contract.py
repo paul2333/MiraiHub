@@ -34,6 +34,7 @@ API_CONTRACT = {
     "count_model_turns": True,
     "count_upstream_turns": True,
     "_strict_budget_enabled": True,
+    "drop_oldest_call_pairs": True,
     "count_model_runs": True,
     "count_tool_calls": True,
     "env_mode": True,
