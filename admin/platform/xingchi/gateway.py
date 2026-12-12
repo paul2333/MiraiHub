@@ -2311,8 +2311,12 @@ def _compact_fold(body: dict, limit: int, *, hard_limit: int | None = None,
             and not compaction._strict_budget_enabled()):
         _in_items = body.get("input") if isinstance(body.get("input"), list) else []
         _hard = hard_limit if hard_limit is not None else compaction.GATEWAY_CALL_LIMIT
-        _dropped_items, _dropped = compaction.drop_oldest_call_pairs(_in_items, _hard)
-        if _dropped > 0:
+        # 成段丢弃：按 user 分轮，从最早丢整轮，直到上游计数（R+C）达标。
+        # 只删 call 会造成比例失衡 —— 线上实测把 1445 个 call 砍到 100 却保留
+        # 全部 582 条 user 消息，模型看到几百条用户要求却没有对应工具执行，
+        # 直接失忆回「我无法操作代码」。成段丢保持 user/tool 比例匹配。
+        _dropped_items, _dropped_segs = compaction.drop_oldest_segments(_in_items, _hard)
+        if _dropped_segs > 0:
             _rebuilt = dict(body)
             _rebuilt["input"] = _dropped_items
             _recheck = _send_guard(_rebuilt, {}, hard_limit=_hard)
@@ -2320,10 +2324,23 @@ def _compact_fold(body: dict, limit: int, *, hard_limit: int | None = None,
             # 工具配对都不能靠「丢历史」绕过 —— 那类请求必须保持 422。
             if (not _recheck.get("blocked_reason")
                     and not compaction.validate(_dropped_items)):
-                logger.info("星驰超限丢弃最早工具调用：%d 对（calls %d → %d），工具链结构完整",
-                            _dropped, compaction.count_upstream_turns(_in_items),
-                            compaction.count_upstream_turns(_dropped_items))
+                logger.info("星驰超限成段丢弃最早 %d 轮（上游计数 R+C %d → %d，items %d → %d）",
+                            _dropped_segs,
+                            compaction._upstream_turn_load(_in_items),
+                            compaction._upstream_turn_load(_dropped_items),
+                            len(_in_items), len(_dropped_items))
                 sent, guarded = _rebuilt, _recheck
+        else:
+            # 只有一轮（当前请求所在轮）时不能丢，退回按 call 对丢弃兜底
+            _dropped_items, _dropped = compaction.drop_oldest_call_pairs(_in_items, _hard)
+            if _dropped > 0:
+                _rebuilt = dict(body)
+                _rebuilt["input"] = _dropped_items
+                _recheck = _send_guard(_rebuilt, {}, hard_limit=_hard)
+                if (not _recheck.get("blocked_reason")
+                        and not compaction.validate(_dropped_items)):
+                    logger.info("星驰超限丢弃最早工具调用：%d 对（单轮兜底）", _dropped)
+                    sent, guarded = _rebuilt, _recheck
     # 每次折叠都记一行：before/after/blocked 原因。422 时这是唯一线索 ——
     # 原来 blocked 完全不打日志，线上只看到 422 不知道卡在哪一步。
     try:
@@ -2622,6 +2639,8 @@ _COMPACTION_API_CONTRACT = {
     "count_upstream_turns": True,
     "_strict_budget_enabled": True,
     "drop_oldest_call_pairs": True,
+    "drop_oldest_segments": True,
+    "_upstream_turn_load": True,
     "count_model_runs": True,
     "count_tool_calls": True,
     "env_mode": True,

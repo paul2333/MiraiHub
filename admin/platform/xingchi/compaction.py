@@ -501,6 +501,78 @@ def drop_oldest_call_pairs(items: list, keep_calls: int) -> tuple[list, int]:
     return out, dropped
 
 
+def _upstream_turn_load(items) -> int:
+    """上游计数的口径：reasoning + 各类 *_call（实测上限 105）。
+
+    2026-12-12 控制变量实测（真实账号直打上游）：
+        R=98  C=22  sum=120  -> 400「已回复 105 轮」
+        R=98  C=7   sum=105  -> 200 OK
+        R=90  C=15  sum=105  -> 200 OK
+        R=0   C=105 sum=105  -> 200 OK
+        R=0   C=106 sum=106  -> 400
+    user / function_call_output / assistant 全部不计数。
+    """
+    load = 0
+    for item in items or []:
+        typ = _type_of(item) if isinstance(item, dict) else ""
+        if typ == "reasoning" or _is_call_type(typ):
+            load += 1
+    return load
+
+
+def drop_oldest_segments(items: list, keep_turns: int) -> tuple[list, int]:
+    """超限时按「轮」成段丢弃最早的历史，直到上游计数 <= keep_turns。
+
+    为什么必须成段丢，而不是只删 call 对：
+    只删 call 会造成比例失衡 —— 线上实测把 1445 个 call 砍到 100、却保留
+    全部 582 条 user 消息，模型看到几百条「用户要求了什么」却几乎没有对应
+    的工具执行，直接失忆，回「我无法操作代码 / goal」。
+
+    成段丢（一轮 = 一条 user 消息 + 它之后到下一条 user 之前的全部条目）
+    保持剩余部分的上下文连贯：user 与 tool 数量匹配，模型能理解自己做过什么。
+
+    最后一轮（当前请求所在的那一轮）永远保留 —— 丢了模型就不知道现在要干嘛。
+
+    返回 (新 items, 丢弃的轮数)。
+    """
+    if not isinstance(items, list) or keep_turns < 0:
+        return items, 0
+    if _upstream_turn_load(items) <= keep_turns:
+        return items, 0
+
+    # 分轮：role=user（或 type=message 且 role=user）开启新一轮
+    segments: list[list] = []
+    for item in items:
+        is_user = (isinstance(item, dict)
+                   and _role_of(item) == "user"
+                   and _type_of(item) in ("", "message"))
+        if is_user or not segments:
+            segments.append([item])
+        else:
+            segments[-1].append(item)
+
+    if len(segments) <= 1:
+        # 只有一轮：不能丢，否则模型看不到当前请求
+        return items, 0
+
+    # 最后一轮必须保留
+    tail = segments[-1]
+    head = segments[:-1]
+
+    # 从最早开始丢，直到总量达标
+    keep_from = 0
+    while keep_from < len(head):
+        remaining = head[keep_from:] + [tail]
+        flat = [it for seg in remaining for it in seg]
+        if _upstream_turn_load(flat) <= keep_turns:
+            break
+        keep_from += 1
+
+    kept = head[keep_from:] + [tail]
+    out = [it for seg in kept for it in seg]
+    return out, keep_from
+
+
 def count_upstream_turns(items) -> int:
     """上游真正在数的那个口径：只数工具调用。
 
