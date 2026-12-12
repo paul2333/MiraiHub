@@ -472,10 +472,16 @@ def drop_oldest_call_pairs(items: list, keep_calls: int) -> tuple[list, int]:
     dropped = 0
     out: list = []
     pending_call_ids: set[str] = set()
+    # 剩余可保留的 call 配额：一次算好、递减计数。
+    # 原来每轮都 count_tool_calls(out) 遍历整个已构建列表，是 O(n^2) ——
+    # 线上 items=740 时单次折叠就要算 740*740 次，把 2 核机器的 uvicorn
+    # 打到 108% CPU，请求排队到 900 秒超时。
+    remaining = keep_calls
     for item in items:
         typ = _type_of(item) if isinstance(item, dict) else ""
         if _is_call_type(typ):
-            if count_tool_calls(out) + 1 <= keep_calls:
+            if remaining > 0:
+                remaining -= 1
                 out.append(item)
                 cid = str(item.get("call_id") or item.get("id") or "")
                 if cid:
