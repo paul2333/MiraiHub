@@ -2297,7 +2297,22 @@ def _compact_fold(body: dict, limit: int, *, hard_limit: int | None = None,
     target = limit if compact_mode in {"fold", "flatten_all"} else 0
     sent, stats = _fold_body(prepared, target, hard_limit=hard_limit,
                              compact_mode=compact_mode, aggressive=aggressive)
-    return sent, _send_guard(sent, stats, hard_limit=hard_limit)
+    guarded = _send_guard(sent, stats, hard_limit=hard_limit)
+    # 每次折叠都记一行：before/after/blocked 原因。422 时这是唯一线索 ——
+    # 原来 blocked 完全不打日志，线上只看到 422 不知道卡在哪一步。
+    try:
+        _in = body.get("input") if isinstance(body.get("input"), list) else []
+        _out = sent.get("input") if isinstance(sent.get("input"), list) else []
+        logger.info("星驰折叠结果 | in_items=%d in_calls=%d out_items=%d out_calls=%d "
+                    "target=%s hard_limit=%s mode=%s blocked=%s quota_unavail=%s",
+                    len(_in), compaction.count_upstream_turns(_in),
+                    len(_out), compaction.count_upstream_turns(_out),
+                    stats.get("target"), stats.get("hard_limit"),
+                    compact_mode, guarded.get("blocked_reason"),
+                    stats.get("quota_unavailable_reason"))
+    except Exception:  # noqa: BLE001
+        logger.debug("折叠结果日志失败", exc_info=True)
+    return sent, guarded
 
 
 def _compaction_response_header(original: dict, sent: dict) -> dict[str, str]:
