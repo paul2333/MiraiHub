@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import os
 import threading
 import weakref
 from datetime import datetime, timedelta, timezone
@@ -1544,30 +1545,96 @@ def touch_autofill_register_at(db) -> None:
     _write_setting(db, AUTOFILL_SETTING_KEY, cfg)
 
 
+def _probe_real_request_enabled() -> bool:
+    """真实请求探活开关，默认开。"""
+    raw = (os.environ.get("XINGCHI_PROBE_REAL_REQUEST") or "").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def _classify_probe_error(text: str) -> str:
+    """把上游错误归类成补号逻辑认得的标签。"""
+    low = text.lower()
+    if "USER_INACTIVE" in text or "account is not active" in low:
+        return "inactive"
+    if "session_turn_limit" in low or "已回复" in text:
+        # 会话轮次上限与号无关，账号本身是活的
+        return "ok"
+    if "not supported" in low and "model" in low:
+        return "model_unsupported"
+    if "余额" in text or "insufficient" in low or "quota" in low:
+        return "no_balance"
+    if "401" in text or "unauthorized" in low:
+        return "inactive"
+    if "403" in text:
+        return "forbidden"
+    return f"error:{text[:60]}"
+
+
 def probe_usability(db, *, timeout: float = 12.0, workers: int = 3) -> dict:
-    """真实探活：拿每个 active 号的 key 打一次上游 `/v1/models`。
+    """真实探活：拿每个 active 号的 key 打上游，确认它**真能出活**。
+
+    为什么不能只打 `/v1/models`（2026-12-14 实测）：
+    `/v1/models` 只要 key 没被停用就回 200，但**不代表这个号能发请求**。
+    实测 40 个号：`/v1/models` 全部 200，而用固定模型 `gpt-6.1-sol` 打真实
+    `/v1/responses` 全部 404「Model is not supported」—— 这些号的分组只支持
+    `gpt-6.3-astra`。旧探测把这种号算作存活，补号逻辑永远不会触发。
+
+    所以现在分两步：
+      1. `/v1/models` 拿这个 key **实际支持**的模型（拿不到就是 key 废了）；
+      2. 用那个模型发一条最小真实请求，'hi' 一个字，stream 起来就关。
 
     `usable()` 只看 DB 字段（status / cool_until / round_used / inflight）——
     账号被上游标成 `USER_INACTIVE` 时它**依然算可用**。补号判断必须用这个函数，
     否则号全废了池子还显示「满员」，永远不会触发补号。
+
+    只在批量探活时跑（手动/定时触发），**不在每个业务请求前多打一跳**。
     """
     from concurrent.futures import ThreadPoolExecutor
 
     from admin.platform.xingchi.core import client as xclient
 
     accs = [a for a in list_accounts(db) if a.status == "active"]
+    use_real = _probe_real_request_enabled()
 
     def _one(acc):
         info = _load(acc)
         key = info.get("key") or ""
         if not key:
             return acc.id, "no_key"
+        # 第一步：拿这个 key 实际支持的模型
         try:
-            xclient.list_models(key, timeout=timeout)
+            models = xclient.list_models(key, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            return acc.id, _classify_probe_error(str(exc))
+        if not use_real:
+            return acc.id, "ok"
+        model = str((models[0] or {}).get("id") or "") if models else ""
+        if not model:
+            return acc.id, "no_model"
+        # 第二步：用它自己的模型发一条最小真实请求
+        try:
+            resp = xclient.open_stream("/v1/responses", {
+                "model": model,
+                "input": [{"role": "user",
+                           "content": [{"type": "input_text", "text": "hi"}]}],
+                "stream": True, "store": False,
+                "tools": [], "tool_choice": "auto",
+            }, key)
+            try:
+                for _ in range(12):
+                    line = resp.readline()
+                    if not line:
+                        break
+                    if b"response.created" in line or b"response.failed" in line:
+                        break
+            finally:
+                try:
+                    resp.close()
+                except Exception:  # noqa: BLE001
+                    pass
             return acc.id, "ok"
         except Exception as exc:  # noqa: BLE001
-            text = str(exc)
-            return acc.id, "inactive" if "USER_INACTIVE" in text else f"error:{text[:60]}"
+            return acc.id, _classify_probe_error(str(exc))
 
     if not accs:
         return {"total": 0, "usable": 0, "inactive": 0, "details": {},
