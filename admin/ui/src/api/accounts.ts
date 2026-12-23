@@ -75,6 +75,7 @@ export interface AccountItem {
   id: number
   name: string
   uid: string
+  password?: string
   enterprise_id?: string
   /** 落库平台（workbuddy / trae / qoder / loomy …）。 */
   platform: string
@@ -302,7 +303,7 @@ export function catTravelBatchAsync(): Promise<AccountJobSnapshot> {
 
 export interface ExportRequest {
   ids?: number[]
-  format?: 'raw' | 'client'
+  format?: 'backup' | 'client'
   include_disabled?: boolean
   all_platforms?: boolean
   status?: 'active' | 'disabled'
@@ -821,6 +822,41 @@ export function jobDoneText(
 export function exportTokenOf(snapshot: AccountJobSnapshot | null | undefined): string {
   const result = (snapshot?.result || {}) as Record<string, unknown>
   return typeof result.file_token === 'string' ? result.file_token : ''
+}
+
+export interface AccountExportFile {
+  token: string
+  filename: string
+  count: number
+  skipped: number
+}
+
+export interface ExportSaveResult {
+  ok: boolean
+  path: string
+  directory: string
+  filename: string
+  size: number
+  count?: number
+  skipped?: number
+  source?: string
+  opened?: boolean
+}
+
+export function exportFileOf(snapshot: AccountJobSnapshot | null | undefined): AccountExportFile | null {
+  const token = exportTokenOf(snapshot)
+  if (!token) return null
+  const result = snapshot?.result || {}
+  return { token, filename: String(result.filename || 'miraihub-accounts.jsonl'),
+    count: Number(result.count) || 0, skipped: Number(result.skipped) || 0 }
+}
+
+export function saveExportFile(token: string, directory?: string): Promise<ExportSaveResult> {
+  return http('POST', '/api/accounts/export-save', { body: { token, directory } })
+}
+
+export function revealExportFile(token: string, directory?: string): Promise<ExportSaveResult> {
+  return http('POST', '/api/accounts/export-reveal', { body: { token, directory } })
 }
 
 /* ---------------------------- 平台能力声明 ---------------------------- */

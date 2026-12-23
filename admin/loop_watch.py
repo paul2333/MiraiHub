@@ -47,7 +47,32 @@ _STATE = {
     "started": False,
     "armed_at": 0.0,
     "task": None,
+    #: 关停期间静音：见 `mute()`。
+    "muted": False,
 }
+
+
+def mute(reason: str = "") -> None:
+    """关停开始后不再报「卡死」。
+
+    关闭阶段主线程本来就会长时间停在 `GetQueuedCompletionStatus` 等 IOCP ——
+    这时没有业务事件，只有定时器，探针看到的是"十几秒没心跳"，于是打出
+
+        事件循环卡死 13.5 秒！主线程调用栈（这就是全站无响应的原因）
+
+    而那时全站正在关闭，这句告警只会让人以为又出了新故障。真正需要它报警的
+    是**运行中**的阻塞，不是收尾。
+    """
+    _STATE["muted"] = True
+    _STATE["blocked_since"] = 0.0
+    if reason:
+        logger.debug("事件循环探针已静音：%s", reason)
+
+
+def unmute() -> None:
+    """恢复报警（测试 / 重新启动探针时用）。"""
+    _STATE["muted"] = False
+    _STATE["beat"] = time.monotonic()
 
 
 def _enabled() -> bool:
@@ -77,6 +102,11 @@ def _watch() -> None:
         time.sleep(BEAT)
         try:
             now = time.monotonic()
+            if _STATE.get("muted"):
+                # 关停中：不报警，同时把心跳基准追平，恢复后不会算出假阻塞。
+                _STATE["beat"] = now
+                _STATE["blocked_since"] = 0.0
+                continue
             lag = now - _STATE["beat"]
             if lag < THRESHOLD:
                 if _STATE["blocked_since"]:

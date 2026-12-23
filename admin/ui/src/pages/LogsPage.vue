@@ -413,6 +413,9 @@ function refreshFromStream(): void {
   }
   if (typeof document !== 'undefined' && document.hidden) return
   if (usageBusy) return
+  // A push may arrive during initial load or a manual filter/page request.
+  // Let those finish instead of aborting and resubmitting the same work.
+  if (listLoading.value || summaryLoading.value) return
   // 只有第一页需要自动刷新：后面的页按 keyset 游标取，插入新行会让页码错位
   if (table.state.page !== 1) return
   usageBusy = true

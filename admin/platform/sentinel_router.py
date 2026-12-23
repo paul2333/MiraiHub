@@ -30,12 +30,13 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger(__name__)
 
 from admin import sentinel
-from admin.db import get_db
+from admin.db import get_stats_db as get_db
+from admin.observation import ObservationRoute, run_observation
 from admin.models import SystemSetting
 from admin.platform import registry
 from admin.security import require_admin
 
-router = APIRouter(prefix="/api/sentinel", tags=["sentinel"])
+router = APIRouter(route_class=ObservationRoute, prefix="/api/sentinel", tags=["sentinel"])
 
 PAUSE_KEY = "sentinel:pause"
 
@@ -266,10 +267,14 @@ async def sentinel_traffic_stream(window: int = Query(default=3600, ge=60, le=86
         first = True
         idle = 0
         while True:
+            from admin.routers.logs import _drain_requested, _drain_frame
+            if _drain_requested():
+                yield _drain_frame()
+                return
             if request is not None and await request.is_disconnected():
                 break
             try:
-                snap = traffic_stats.snapshot(window)
+                snap = await run_observation(traffic_stats.snapshot, window)
             except Exception as exc:  # noqa: BLE001 - 采样失败不该断流
                 yield "event: error\ndata: %s\n\n" % _json.dumps(
                     {"message": str(exc)[:200]}, ensure_ascii=False)

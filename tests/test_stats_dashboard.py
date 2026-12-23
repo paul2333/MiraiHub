@@ -27,6 +27,7 @@ from sqlalchemy.pool import StaticPool
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from admin import stats_cache  # noqa: E402
+from admin.db import get_stats_db
 from admin.db import get_db  # noqa: E402
 from admin.models import (Account, Base, ModelConfig, UsageLog)  # noqa: E402
 from admin.routers import stats as stats_routes  # noqa: E402
@@ -50,6 +51,7 @@ def make_app():
 
     app.dependency_overrides[require_admin] = lambda: True
     app.dependency_overrides[get_db] = _override
+    app.dependency_overrides[get_stats_db] = _override
     return app, session_factory
 
 

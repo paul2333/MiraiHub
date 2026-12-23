@@ -109,12 +109,19 @@ describe('其它平台既有导入合同', () => {
     }
   })
 
-  it('其它 text 平台保留原文粘贴与文件凭证拼接分支', () => {
+  it('其它 text 平台只发送预览中仍勾选的记录，文件与粘贴口径相同', () => {
     const other = { storage_platform: 'qoder' }
     const text = '[{"uid":1},{"uid":2}]'
     const pasted = parseImportSources(text, [], other)
-    expect(buildImportSubmission(other, pasted.rows, [2], text, false, false)?.text).toBe(text)
+    expect(buildImportSubmission(other, pasted.rows, [2], text, false, false)?.text).toBe('[{"uid":2}]')
     const files = parseImportSources('', [{ name: 'records.json', size: 1, text }], other)
-    expect(buildImportSubmission(other, files.rows, [2], '', true, false)?.text).toBe('{"uid":2}')
+    expect(buildImportSubmission(other, files.rows, [2], '', true, false)?.text).toBe('[{"uid":2}]')
+  })
+  it('普通平台的格式化备份和大整数凭证在选择后保持原文', () => {
+    const other = { storage_platform: 'qoder' }
+    const raw = '{\n"uid":9007199254740993, "token":"value"\n}'
+    const source = '[' + raw + ',{"uid":2}]'
+    const preview = parseImportSources(source, [], other)
+    expect(buildImportSubmission(other, preview.rows, [1], source, false, false)?.text).toBe('[' + raw + ']')
   })
 })

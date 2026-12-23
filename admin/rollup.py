@@ -51,6 +51,7 @@ _BACKFILL_BUDGET = 2.0
 #: 中途 `ensure_schema -> rebuild` 还要再拿一次（同线程），普通 Lock 会自锁。
 _lock = threading.RLock()
 _thread = None
+_stop_event = threading.Event()
 _schema_ready = False
 
 
@@ -527,7 +528,7 @@ def ensure_coverage(db: Session, *, until: datetime | None = None,
         cursor = state.covered_to or earliest
         if state.covered_to is None:
             cursor = earliest
-        while cursor < target_to and time.monotonic() < deadline:
+        while cursor < target_to and time.monotonic() < deadline and not _stop_event.is_set():
             chunk_end = min(cursor + timedelta(hours=_BACKFILL_CHUNK_HOURS), target_to)
             for row in _aggregate_raw(db, cursor, chunk_end):
                 _upsert(db, row, replace=True)
@@ -540,7 +541,7 @@ def ensure_coverage(db: Session, *, until: datetime | None = None,
         # 2) 再补「头部」（窗口比已有覆盖更早的那一段）。
         if state.covered_from is not None:
             start = state.covered_from
-            while start > earliest and time.monotonic() < deadline:
+            while start > earliest and time.monotonic() < deadline and not _stop_event.is_set():
                 chunk_start = max(earliest, start - timedelta(hours=_BACKFILL_CHUNK_HOURS))
                 for row in _aggregate_raw(db, chunk_start, start):
                     _upsert(db, row, replace=True)
@@ -555,13 +556,14 @@ def start_backfill_thread(*, interval: float = 300.0) -> None:
     global _thread
     if _thread is not None and _thread.is_alive():
         return
+    _stop_event.clear()
 
     def worker():
-        from admin.db import SessionLocal
-        while True:
-            db = SessionLocal()
+        from admin.db import SchedulerSessionLocal
+        while not _stop_event.is_set():
+            db = SchedulerSessionLocal()
             try:
-                ensure_coverage(db, budget=30.0)
+                ensure_coverage(db, budget=5.0)
             except Exception as exc:  # noqa: BLE001 - 后台任务不能把进程带崩
                 logger.warning("用量汇总后台回填失败：%s", exc)
             finally:
@@ -569,15 +571,21 @@ def start_backfill_thread(*, interval: float = 300.0) -> None:
             # 数据保留（默认关闭，ADMIN_RETENTION_ENABLED=1 打开）：每天最多一轮，
             # 只删已被汇总表覆盖的明细，见 admin/retention.py。顺带在这个线程里跑，
             # 不再多开一个常驻线程。
+            if _stop_event.is_set():
+                break
             try:
                 from admin import retention
                 retention.maybe_run()
             except Exception as exc:  # noqa: BLE001
                 logger.warning("数据保留后台任务失败：%s", exc)
-            time.sleep(interval)
+            _stop_event.wait(interval)
 
     _thread = threading.Thread(target=worker, name="usage-rollup-backfill", daemon=True)
     _thread.start()
+
+
+def stop_backfill_thread():
+    _stop_event.set()
 
 
 # ---------------------------------------------------------------------------

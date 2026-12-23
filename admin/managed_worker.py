@@ -31,6 +31,7 @@ import logging
 import os
 import secrets
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -39,6 +40,68 @@ import uvicorn
 from admin import lifecycle_control as control
 
 logger = logging.getLogger("admin.managed_worker")
+
+#: 停止排空的兜底秒数：到点仍未归零就强制收尾。0 表示关掉（永不强退）。
+STOP_WATCHDOG_ENV = "WB_STOP_WATCHDOG"
+DEFAULT_STOP_WATCHDOG = 30.0
+
+#: 排空进度日志的间隔（秒）；0 表示不打印。粘贴日志时最缺的就是"还在等什么"。
+DRAIN_PROGRESS_ENV = "WB_DRAIN_PROGRESS"
+DEFAULT_DRAIN_PROGRESS = 5.0
+
+#: uvicorn 关停时等"连接都关完"的上限（秒）。None 会变成无限等待 —— 一个
+#: 客户端占着 keep-alive 不放手，进程就永远停在 pid 还在、端口不听的中间态。
+GRACEFUL_ENV = "WB_SHUTDOWN_GRACE"
+DEFAULT_GRACEFUL = 10.0
+
+#: 排空上限（秒）：用户主动停/重启时等业务归零的最长时间，0 = 不限。
+#: 实测一个长任务（星驰奖励启动补跑，47 个账号逐个打上游）能让 `--stop`
+#: 卡满一分钟以上，用户除了强杀没有任何办法 —— 这就是它存在的理由。
+DRAIN_TIMEOUT_ENV = "ADMIN_SHUTDOWN_DRAIN_TIMEOUT"
+DEFAULT_DRAIN_TIMEOUT = 15.0
+
+#: 信号停止（Ctrl+C / SIGTERM）的排空上限（秒），默认比上面更短。
+#: 按 Ctrl+C 的人是在当下就要它停，跟后台点 --stop 不是同一种耐心。
+SIGNAL_DRAIN_ENV = "WB_SIGNAL_DRAIN_TIMEOUT"
+DEFAULT_SIGNAL_DRAIN = 8.0
+
+
+def _graceful_timeout(value):
+    """`--timeout-graceful-shutdown` 的默认值：有界，不让关停无限等。
+
+    优先级：显式命令行参数 → 后台面板（`SHUTDOWN_GRACE`）→ `.env` 的
+    `WB_SHUTDOWN_GRACE` → 10 秒。`None` 会让 uvicorn 无限等"连接都关完"，
+    一个不撒手的 keep-alive 就能把进程卡在"pid 还在、端口不听"。
+    """
+    if value is not None:
+        return value
+    seconds = _tuning("SHUTDOWN_GRACE", GRACEFUL_ENV, DEFAULT_GRACEFUL)
+    return int(seconds) if seconds > 0 else None
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _tuning(attr: str, env_name: str, default: float) -> float:
+    """读一项可运行时调整的参数：面板覆盖 → .env → 代码默认值。
+
+    面板保存的值由 `admin.runtime_settings.apply_overrides()` 写进 settings
+    单例（lifespan startup 里执行）。停服相关参数是在**真正要停的时候**才读，
+    所以这里拿到的一定是最新值 —— 不用为了改一个超时重开进程。
+    """
+    try:
+        from admin.runtime_settings import tuning
+
+        return float(tuning(attr, _env_float(env_name, default)))
+    except Exception:  # noqa: BLE001 - 读不到就走环境变量
+        return _env_float(env_name, default)
 
 #: 正常停止（用户点了停止/退出，或收到 SIGTERM）。
 EXIT_OK = 0
@@ -54,32 +117,253 @@ _ACTIVE: "ManagedWorker | None" = None
 def _run_with_loop_factory(coro, factory):
     """`asyncio.run(coro, loop_factory=...)`，兼容 Python < 3.12。
 
-    `loop_factory` 是 3.12 才加的 kwarg。本仓库要跑在 3.10 / 3.11 上
-    （生产机就是 3.10），直接传会 TypeError：
+    `loop_factory` 是 3.12 才加的 kwarg，本仓库要跑在 3.10 / 3.11 上（生产机
+    就是 3.10）。旧写法用 `try: asyncio.run(...) except TypeError:` 兜底，有两
+    个毛病：
 
-        run() got an unexpected keyword argument 'loop_factory'
+    1. 3.10 上每次启动都会真的抛一次 TypeError，异常上下文被带进新建的循环，
+       连接断开时刷出来的 `Exception in callback` 里就挂着
+       `run() got an unexpected keyword argument 'loop_factory'`，看着像根因，
+       其实只是兜底路径的残留；
+    2. 如果协程**自己**抛 TypeError，也会被当成"版本不支持"重跑一遍 —— 同一份
+       serve() 被执行两次。
 
-    于是 worker 永远 ready 不了（`test_lifecycle_resume` 就是这么挂的）。
-    低版本走"自己建循环 + asyncio.run"等价路径：语义一致 —— 新建事件循环、
-    设成当前循环、跑完关掉。
+    所以这里按版本分支，兜底路径照抄 3.12 `asyncio.run` 的收尾顺序：取消剩余
+    task、关异步生成器、关默认线程池、关循环。少一步就会留下线程/任务把进程
+    卡在退出上（"关闭卡半天"的另一半原因）。
     """
-    if factory is None:
-        return asyncio.run(coro)
-    try:
+    if sys.version_info >= (3, 12):
         return asyncio.run(coro, loop_factory=factory)
-    except TypeError:
-        # 3.12 以下：手动建循环
-        loop = factory()
+    return _run_legacy(coro, factory)
+
+
+def _run_legacy(coro, factory):
+    """3.12 以下：重实现 `asyncio.run` 的等价语义（含完整收尾）。"""
+    loop = factory() if factory is not None else asyncio.new_event_loop()
+    try:
+        asyncio.set_event_loop(loop)
         try:
-            asyncio.set_event_loop(loop)
             return loop.run_until_complete(coro)
         finally:
-            try:
-                loop.run_until_complete(loop.shutdown_asyncgens())
-            except Exception:  # noqa: BLE001 - 收尾失败不覆盖退出结果
-                pass
-            asyncio.set_event_loop(None)
+            _cancel_pending(loop)
+            for closing in (loop.shutdown_asyncgens,):
+                if callable(closing):
+                    try:
+                        loop.run_until_complete(closing())
+                    except Exception:  # noqa: BLE001 - 收尾失败不覆盖退出结果
+                        pass
+            shutdown_default = getattr(loop, "shutdown_default_executor", None)
+            if callable(shutdown_default):
+                try:
+                    loop.run_until_complete(shutdown_default())
+                except Exception:  # noqa: BLE001 - 线程池里已经是别人在退
+                    pass
+    finally:
+        asyncio.set_event_loop(None)
+        try:
             loop.close()
+        except Exception:  # noqa: BLE001 - 已经关了就算了
+            pass
+
+
+def _cancel_pending(loop) -> None:
+    """取消循环里还在跑的 task，并给它们一次跑完取消的机会。"""
+    try:
+        tasks = [task for task in asyncio.all_tasks(loop) if not task.done()]
+    except RuntimeError:
+        return
+    if not tasks:
+        return
+    for task in tasks:
+        task.cancel()
+    try:
+        loop.run_until_complete(asyncio.gather(*tasks, return_exceptions=True))
+    except Exception:  # noqa: BLE001 - 收尾阶段不允许再抛
+        pass
+
+
+def _harden_proactor_transports() -> None:
+    """补上 3.10 proactor 收尾里的一处漏收（Windows 10054 刷屏的根因）。
+
+    `_ProactorBasePipeTransport._call_connection_lost` 的 finally 是：
+
+        if hasattr(self._sock, 'shutdown') and self._sock.fileno() != -1:
+            self._sock.shutdown(socket.SHUT_RDWR)   # ← 对端已 RST 时抛 10054
+        self._sock.close()
+        ...
+        server._detach()
+        self._called_connection_lost = True
+
+    对端强制断开时 shutdown() 抛 ConnectionResetError，后面三行全部被跳过：
+    套接字不 close（fd 泄漏）、asyncio server 不 detach、`_called_connection_lost`
+    一直是 False。表现为每次断连刷一条
+
+        Exception in callback ... _call_connection_lost(None)
+
+    并且积压的连接让 uvicorn 关停时一直等不到"连接都关完了"。这里把异常吃掉
+    并把剩下的收尾补完。
+    """
+    if os.name != "nt":
+        return
+    try:
+        from asyncio import proactor_events
+    except Exception:  # noqa: BLE001 - 非 proactor 实现
+        return
+    cls = getattr(proactor_events, "_ProactorBasePipeTransport", None)
+    if cls is None or getattr(cls, "_wb_hardened", False):
+        return
+    original = cls._call_connection_lost
+
+    def _call_connection_lost(self, exc):
+        try:
+            original(self, exc)
+        except (ConnectionResetError, ConnectionAbortedError, OSError):
+            # 收尾容错：写到这里说明 shutdown() 失败，把剩下的自己收干净。
+            try:
+                sock = getattr(self, "_sock", None)
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    self._sock = None
+            except Exception:  # noqa: BLE001
+                pass
+            server = getattr(self, "_server", None)
+            if server is not None:
+                try:
+                    server._detach()
+                except Exception:  # noqa: BLE001
+                    pass
+                self._server = None
+            self._called_connection_lost = True
+            self._closing = True
+
+    _call_connection_lost._wb_wrapped = True
+    cls._call_connection_lost = _call_connection_lost
+    cls._wb_hardened = True
+
+
+def _harden_accept_loop() -> None:
+    """让监听套接字扛住"accept 完成前客户端就 RST"（Windows 上真会打死服务）。
+
+    CPython 3.10 `BaseProactorEventLoop._start_serving` 里的 accept 循环是：
+
+        try:
+            conn, addr = f.result()        # ← 客户端 RST 时抛 OSError(64)
+            ...建 transport...
+            f = self._proactor.accept(sock)
+        except OSError:
+            if sock.fileno() != -1:
+                self.call_exception_handler(...)
+                sock.close()               # ← 把**监听套接字**关了，还不再挂 accept
+
+    也就是说，一个连上来就断的客户端（扫描器、反代的健康探测、被掐断的
+    客户端）会让服务"进程还在、端口不再接受连接"：健康检查连不上，控制台
+    看着还在运行，重启也换不回来 —— 这就是现场那种"没有任何服务在听，
+    但登记说它在跑"的局面之一。
+
+    这里用同签名实现替换：OSError 只降级成日志 + 重新挂 accept，监听套接字
+    只在循环关闭或套接字真的没了的时候才关。
+    """
+    if os.name != "nt":
+        return
+    try:
+        from asyncio import exceptions as asyncio_exceptions
+        from asyncio import proactor_events
+    except Exception:  # noqa: BLE001 - 非 proactor 实现
+        return
+    loop_cls = getattr(proactor_events, "BaseProactorEventLoop", None)
+    if loop_cls is None or getattr(loop_cls, "_wb_accept_hardened", False):
+        return
+    if not hasattr(loop_cls, "_start_serving"):
+        return
+
+    def _start_serving(self, protocol_factory, sock, sslcontext=None, server=None,
+                       backlog=100, ssl_handshake_timeout=None):
+        def loop(f=None):
+            try:
+                if f is not None:
+                    conn, addr = f.result()
+                    if self.is_closed():
+                        try:
+                            conn.close()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        return
+                    protocol = protocol_factory()
+                    if sslcontext is not None:
+                        self._make_ssl_transport(
+                            conn, protocol, sslcontext, server_side=True,
+                            extra={"peername": addr}, server=server,
+                            ssl_handshake_timeout=ssl_handshake_timeout)
+                    else:
+                        self._make_socket_transport(
+                            conn, protocol, extra={"peername": addr}, server=server)
+                if self.is_closed():
+                    return
+                f = self._proactor.accept(sock)
+            except OSError as exc:
+                # 关键差异：不再 sock.close()，而是记一笔然后重新挂 accept。
+                if self.is_closed() or sock.fileno() == -1:
+                    try:
+                        sock.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return
+                logger.debug("accept 失败，继续监听（%s）", exc)
+                try:
+                    self.call_soon(loop)
+                except RuntimeError:
+                    return
+                return
+            except asyncio_exceptions.CancelledError:
+                try:
+                    sock.close()
+                except Exception:  # noqa: BLE001
+                    pass
+                return
+            self._accept_futures[sock.fileno()] = f
+            f.add_done_callback(loop)
+
+        self.call_soon(loop)
+
+    _start_serving._wb_wrapped = True
+    loop_cls._start_serving = _start_serving
+    loop_cls._wb_accept_hardened = True
+
+
+def _install_quiet_exception_handler(loop) -> None:
+    """吞掉"对端重置"级别的 transport 噪音，其余异常照旧交给默认处理器。
+
+    这些不是运行器的问题：连接被客户端/反代掐断时，proactor 回调里会抛
+    ConnectionResetError/ConnectionAbortedError，一条断连一条 traceback，
+    真正的错误反而看不见了。
+    """
+    if loop is None or getattr(loop, "_wb_quiet_handler", False):
+        return
+    default_handler = loop.get_exception_handler()
+
+    def handler(active_loop, context):
+        exc = context.get("exception")
+        message = str(context.get("message") or "")
+        if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
+            logger.debug("忽略断连噪音：%s", message)
+            return
+        if "connection_lost" in message and isinstance(exc, OSError):
+            logger.debug("忽略 transport 收尾噪音：%s", message)
+            return
+        if ("Accept failed" in message or "accept" in message.lower()) and isinstance(exc, OSError):
+            # 监听套接字已经由 _harden_accept_loop 保住，这里只降噪。
+            logger.debug("忽略 accept 噪音：%s（%s）", message, exc)
+            return
+        if default_handler is not None:
+            default_handler(active_loop, context)
+        else:
+            active_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(handler)
+    loop._wb_quiet_handler = True
 
 
 def active_runner() -> "ManagedWorker | None":
@@ -128,6 +412,7 @@ class ManagedWorker:
         self.instance_id = instance_id
         self.authkey = bytes(authkey) if authkey else None
         self.supervised = bool(supervised)
+        timeout_graceful_shutdown = _graceful_timeout(timeout_graceful_shutdown)
         self.config = uvicorn.Config(
             app, host=host, port=port, loop=loop, http=http, ws=ws, lifespan="on",
             proxy_headers=proxy_headers, log_level=log_level, log_config=log_config,
@@ -146,6 +431,12 @@ class ManagedWorker:
         self._watching_op: str | None = None
         self._watch_task: asyncio.Task | None = None
         self.drained = False
+        #: 停止排空的兜底定时器（loop.call_later 句柄，None 表示没挂）。
+        self._stop_watchdog = None
+        #: 排空进度日志的定时器句柄。
+        self._progress_handle = None
+        #: 本次排空开始的时刻，只用于日志里的"已等待 N 秒"。
+        self._drain_started = 0.0
 
     # -- 公开信息 -----------------------------------------------------------
     @property
@@ -180,6 +471,12 @@ class ManagedWorker:
         global _ACTIVE
         _ACTIVE = self
         self._loop = asyncio.get_running_loop()
+        # 两件事，都是"让退出不再卡住/不再刷屏"的前置：
+        # 1) 3.10 的 proactor 收尾在 10054 上会半途而废（fd + 服务器计数都不收）；
+        # 2) 断连噪音不该盖住真正的错误。
+        _harden_proactor_transports()
+        _harden_accept_loop()
+        _install_quiet_exception_handler(self._loop)
         lifecycle = self._resolve_lifecycle()
         self.lifecycle = lifecycle
         instance = (self.instance_id or control.read_control_env().instance_id
@@ -217,6 +514,8 @@ class ManagedWorker:
         try:
             await self.server.serve()
         finally:
+            self._cancel_stop_watchdog()
+            self._cancel_progress()
             if self.control_server is not None:
                 self.control_server.stop()
                 self.control_server = None
@@ -269,12 +568,201 @@ class ManagedWorker:
         ctx.valid = False
         ctx.rearm = False
         ctx.changed.set()
+        self._cancel_progress()
         if ctx.task is not None and not ctx.task.done():
             ctx.task.cancel()
         if self._drain_context is ctx:
             self._drain_context = None
             self._watch_task = None
             self._watching_op = None
+
+    # -- 有界退出 -----------------------------------------------------------
+    def _refresh_shutdown_grace(self) -> None:
+        """停服前把「等旧连接关闭」的上限刷新成面板里的值。
+
+        为什么不能只读一次：`uvicorn.Config` 是在 `__init__` 里定死的，而面板
+        保存的值要到 lifespan startup 才由 `apply_overrides()` 写进 settings ——
+        中间隔着整个启动过程。只读一次的话，面板里改 `SHUTDOWN_GRACE` 永远不
+        生效（改了没反应，比没有这个开关更糟）。
+
+        uvicorn 是在 shutdown 阶段才读 `config.timeout_graceful_shutdown`，所以
+        在置 `should_exit` 之前刷新就够了，且不影响任何在途请求。
+
+        没被面板覆盖时**不动**：命令行 `--timeout-graceful-shutdown` 是更硬的
+        约定（父进程/容器可能刻意指定），不该被一个默认值盖掉。
+        """
+        try:
+            from admin.runtime_settings import override_of
+
+            overridden, value = override_of("SHUTDOWN_GRACE")
+        except Exception:  # noqa: BLE001 - 读不到就保留原值
+            return
+        if not overridden:
+            return
+        try:
+            seconds = float(value or 0)
+        except (TypeError, ValueError):
+            return
+        self.config.timeout_graceful_shutdown = int(seconds) if seconds > 0 else None
+        logger.warning("停服：等连接关闭上限按面板设置刷新为 %s 秒",
+                       int(seconds) if seconds > 0 else "不等待")
+
+    def _begin_shutdown(self, *, force: bool) -> None:
+        """统一的收尾入口：静音探针 → 决定等不等连接 → 让 uvicorn 开始关。
+
+        `force=True` 表示"不再等任何连接"（用户第二次按 Ctrl+C、或排空兜底
+        到点）：把 `timeout_graceful_shutdown` 直接置 0。
+
+        为什么要在这里 mute 事件循环探针：关停阶段主线程本来就会长时间停在
+        `GetQueuedCompletionStatus` 等 IOCP（没有业务事件，只有定时器），
+        探针会把它报成「事件循环卡死 13.5 秒」—— 而那时全站正在关闭，这句
+        告警只会让人以为又出新故障了。
+        """
+        try:
+            from admin import loop_watch
+
+            loop_watch.mute("shutdown")
+        except Exception:  # noqa: BLE001 - 探针静音失败不影响关停
+            pass
+        self._cancel_stop_watchdog()
+        self._cancel_progress()
+        if force:
+            try:
+                self.config.timeout_graceful_shutdown = 0
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            self._refresh_shutdown_grace()
+        # 两个开关都要拨：should_exit 让 uvicorn 开始走 shutdown，
+        # force_exit 让它不再等"连接都关完"。lifespan 的关闭顺序照旧执行。
+        self.server.force_exit = force or bool(getattr(self.server, "force_exit", False))
+        self.server.should_exit = True
+
+    def _emergency_exit(self, signum: int) -> None:
+        """第二次停止信号：立刻退，不再排空、不再等连接。
+
+        第一次信号是"请你体面地停"（排空、等在途请求收尾）；第二次是"我现在
+        就要它停"。通用约定（uvicorn / gunicorn / systemd 的 SIGINT 连按）都
+        是这个语义，而原来这里印的是「重复的停止信号已忽略（幂等）」—— 用户
+        越急越没用，只能去任务管理器强杀。
+        """
+        logger.warning("收到第 %d 次停止信号（%s）：立即退出，不再等待在途请求",
+                       2, signum)
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(self._apply_emergency_exit)
+        except RuntimeError:
+            pass
+
+    def _apply_emergency_exit(self) -> None:
+        self.drained = False
+        self._retire_drain(self._drain_context)
+        if self._exit_action is None:
+            self._exit_action = "stop"
+        self._begin_shutdown(force=True)
+        logger.warning("已强制收尾：不等待在途请求与连接，直接进入关闭流程")
+
+    def _cancel_stop_watchdog(self) -> None:
+        handle = self._stop_watchdog
+        self._stop_watchdog = None
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:  # noqa: BLE001 - 定时器已经随循环收走
+                pass
+
+    def _cancel_progress(self) -> None:
+        handle = self._progress_handle
+        self._progress_handle = None
+        if handle is not None:
+            try:
+                handle.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def _arm_stop_watchdog(self, signum: int) -> None:
+        """停止被受理之后挂一个有界兜底：排空到点不归零就强制收尾。
+
+        为什么需要它：`_watch_drain` 等的是业务**真实**计数归零，而一个卡死的
+        长连接（客户端不读、上游不吐字节）可以让这个等待永不到头 —— 用户只能
+        在控制台连按 Ctrl+C，看到"重复的停止信号已忽略"，然后等下去。这里给
+        一个看得见、可配置的上限，到点自己收尾，不留一个只能强杀的进程。
+        """
+        if self._stop_watchdog is not None:
+            return
+        timeout = _tuning("STOP_WATCHDOG", STOP_WATCHDOG_ENV, DEFAULT_STOP_WATCHDOG)
+        if timeout <= 0:
+            return
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            self._stop_watchdog = loop.call_later(
+                timeout, self._stop_watchdog_fire, signum)
+        except RuntimeError:
+            self._stop_watchdog = None
+
+    def _stop_watchdog_fire(self, signum: int) -> None:
+        self._stop_watchdog = None
+        if not self._stop_requested:
+            return
+        try:
+            timeout = _tuning("STOP_WATCHDOG", STOP_WATCHDOG_ENV, DEFAULT_STOP_WATCHDOG)
+        except Exception:  # noqa: BLE001 - 日志字段都取不到也要能退
+            timeout = DEFAULT_STOP_WATCHDOG
+        snapshot = {}
+        try:
+            if self.local is not None:
+                snapshot = self.local.snapshot() or {}
+        except Exception:  # noqa: BLE001 - 只是日志字段
+            snapshot = {}
+        logger.warning(
+            "停止已等待 %.1f 秒仍未归零（剩余 %s 个请求、%s 个后台任务，"
+            "operation_id=%s，信号 %s）：强制收尾，不再等下去",
+            timeout,
+            snapshot.get("active_requests"), snapshot.get("active_jobs"),
+            snapshot.get("operation_id"), signum)
+        self.drained = False
+        self._begin_shutdown(force=True)
+
+    def _arm_progress(self, ctx: _DrainContext) -> None:
+        """排空期间定期打一行"还在等什么"，避免控制台静默几十秒。"""
+        if self._progress_handle is not None:
+            return
+        interval = _tuning("DRAIN_PROGRESS", DRAIN_PROGRESS_ENV, DEFAULT_DRAIN_PROGRESS)
+        if interval <= 0:
+            return
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+
+        def tick():
+            self._progress_handle = None
+            if not self._owns_drain(ctx):
+                return
+            snapshot = {}
+            try:
+                snapshot = ctx.lifecycle.snapshot() or {}
+            except Exception:  # noqa: BLE001 - 日志字段
+                snapshot = {}
+            logger.warning(
+                "仍在排空：剩余 %s 个请求、%s 个后台任务（阶段 %s，已等待 %.0f 秒，"
+                "operation_id=%s）",
+                snapshot.get("active_requests"), snapshot.get("active_jobs"),
+                snapshot.get("phase"),
+                max(0.0, time.monotonic() - self._drain_started),
+                snapshot.get("operation_id"))
+            try:
+                self._progress_handle = loop.call_later(interval, tick)
+            except RuntimeError:
+                self._progress_handle = None
+
+        try:
+            self._progress_handle = loop.call_later(interval, tick)
+        except RuntimeError:
+            self._progress_handle = None
 
     def _ensure_drain_task(self, ctx: _DrainContext) -> None:
         if not self._owns_drain(ctx):
@@ -325,6 +813,8 @@ class ManagedWorker:
             self._drain_context = ctx
             self._watching_op = operation_id
             self.drained = False
+            self._drain_started = time.monotonic()
+            self._arm_progress(ctx)
         ctx.changed.set()
         self._ensure_drain_task(ctx)
         return ctx
@@ -391,8 +881,64 @@ class ManagedWorker:
                     child.cancel()
             await asyncio.gather(waiter, changed, return_exceptions=True)
 
+    def _drain_deadline(self, action: str | None, operation_id: str = ""):
+        """这一轮排空最多等多久；`None` 表示不限（只有 upgrade_hold 配得上）。
+
+        为什么用户主动停/重启要设上限：等的是业务**真实**归零，而一个长任务
+        （实测是星驰奖励启动补跑，47 个账号逐个打上游）能让这个等待跑满一分钟
+        以上 —— 用户在控制台看到的只有"正在排空 · 已等待 55 秒"，没有任何
+        可以做的事。到点如实记录"仍未归零 + 谁没还租约"，然后照常走 lifespan
+        收尾，不谎报已排空。
+
+        信号停止（Ctrl+C / SIGTERM）用**更短**的上限：那是用户当下就要它停，
+        和在后台点的 --stop 不是同一种耐心。连按第二次会走 `_emergency_exit`，
+        直接不等。
+
+        预排空（upgrade_hold）不设上限：它不是"要退出"，而是"等这一轮做完再
+        换代码"，等得起，也不该被一个超时提前腰斩。
+        """
+        if action == "upgrade_hold":
+            return None
+        if str(operation_id or "").startswith("signal-"):
+            seconds = _tuning("SIGNAL_DRAIN_TIMEOUT", SIGNAL_DRAIN_ENV,
+                              DEFAULT_SIGNAL_DRAIN)
+        else:
+            seconds = _tuning("SHUTDOWN_DRAIN_TIMEOUT",
+                              "ADMIN_SHUTDOWN_DRAIN_TIMEOUT",
+                              DEFAULT_DRAIN_TIMEOUT)
+        if seconds <= 0:
+            return None
+        return time.monotonic() + seconds
+
+    @staticmethod
+    def _describe_leases(lifecycle) -> str:
+        """把未释放的租约摊开：种类 + 短 id。日志里没有这行就查不出是谁。"""
+        try:
+            leases = lifecycle.active_leases()
+        except Exception:  # noqa: BLE001 - 诊断取不到不能影响收尾
+            return "（租约明细不可用）"
+        if not leases:
+            return "（已无未释放租约）"
+        counts: dict[str, int] = {}
+        for item in leases:
+            counts[item["kind"]] = counts.get(item["kind"], 0) + 1
+        detail = "、".join("%s×%d" % (kind, count) for kind, count in sorted(counts.items()))
+        ids = "、".join("%s:%s" % (item["kind"], item["id"]) for item in leases[:6])
+        return "%s（%s）" % (detail, ids)
+
+    async def _wait_empty_bounded(self, ctx: _DrainContext, deadline):
+        """等归零，但不超过 deadline；超时抛 `asyncio.TimeoutError`。"""
+        if deadline is None:
+            return await self._wait_drain_or_change(ctx, ctx.lifecycle.wait_empty())
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise asyncio.TimeoutError
+        return await self._wait_drain_or_change(
+            ctx, asyncio.wait_for(ctx.lifecycle.wait_empty(), remaining))
+
     async def _watch_drain(self, ctx: _DrainContext) -> None:
         """wait 成功和当前严格零缺一不可；故障保持封口并允许后续控制唤醒。"""
+        deadline = None
         while self._owns_drain(ctx):
             # 先清通知，再读取当前状态，避免吞掉读状态之后到达的 commit/force。
             ctx.changed.clear()
@@ -400,8 +946,32 @@ class ManagedWorker:
             try:
                 if self._drain_state(ctx) is None:
                     return
+                action = ctx.local.effective_action()
+                if deadline is None and action != "upgrade_hold":
+                    deadline = self._drain_deadline(action, ctx.operation_id)
                 stage = "wait_empty"
-                complete = await self._wait_drain_or_change(ctx, ctx.lifecycle.wait_empty())
+                try:
+                    complete = await self._wait_empty_bounded(ctx, deadline)
+                except asyncio.TimeoutError:
+                    # 到点了还没归零：如实记录，然后照常收尾。
+                    state = self._drain_state(ctx)
+                    self.drained = False
+                    if state is not None:
+                        logger.warning(
+                            "排空超时：%s 秒内未归零（剩余 %s 个请求、%s 个后台任务），"
+                            "不再等待，按当前状态收尾。未释放的租约：%s",
+                            _tuning("SHUTDOWN_DRAIN_TIMEOUT",
+                                    "ADMIN_SHUTDOWN_DRAIN_TIMEOUT", DEFAULT_DRAIN_TIMEOUT),
+                            state[1].get("active_requests"), state[1].get("active_jobs"),
+                            self._describe_leases(ctx.lifecycle))
+                        self._exit_action = state[0]
+                        self._refresh_shutdown_grace()
+                        self.server.should_exit = True
+                    else:
+                        logger.warning("排空超时且状态不可判别，按当前动作收尾：%s",
+                                       self._describe_leases(ctx.lifecycle))
+                        self.server.should_exit = True
+                    return
                 state = self._drain_state(ctx)
                 if state is None:
                     return
@@ -447,6 +1017,8 @@ class ManagedWorker:
                 if action not in ("stop", "restart", "update"):
                     continue
                 self._exit_action = action
+                # 真正要退了：把面板里的关停上限刷新进来（详见该方法注释）。
+                self._refresh_shutdown_grace()
                 self.server.should_exit = True
                 return
             except asyncio.CancelledError:
@@ -509,7 +1081,9 @@ class ManagedWorker:
 
     def _request_stop(self, signum: int) -> None:
         if self._stop_requested:
-            logger.info("重复的停止信号 %s 已忽略（幂等）", signum)
+            # 第二次：用户已经等不下去了。原来这里打的是"重复信号已忽略（幂等）"，
+            # 结果是越急越没用 —— 只能去任务管理器强杀。改成立刻退。
+            self._emergency_exit(signum)
             return
         self._stop_requested = True
         loop = self._loop
@@ -539,6 +1113,9 @@ class ManagedWorker:
             # 没有受理任何操作才允许下一次人工信号重试；不自动强退或循环重试。
             if not local.snapshot().get("operation_id"):
                 self._stop_requested = False
+            return
+        # 受理了才挂兜底：排空到点不归零就自己收尾，别让人只能强杀进程。
+        self._arm_stop_watchdog(signum)
 
     # -- 退出码 -------------------------------------------------------------
     def _exit_code(self) -> int:

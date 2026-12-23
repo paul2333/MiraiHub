@@ -15,6 +15,7 @@ MACOS = sys.platform == 'darwin'
 name = (f'miraihub-{version}-macos-{ARCH}' if MACOS
         else f'miraihub-{version}-windows-x64')
 datas = [(str(root / 'admin/static'), 'admin/static'),
+         (str(root / 'admin/platform/marvis/core/qimei_default.json'), 'admin/platform/marvis/core'),
          # 后台前端只有一个实现（Vue 3 构建产物）。旧的 admin/console 已在
          # 1.1.6 删除，spec 若继续收它，PyInstaller 会报
          # 「Unable to find 'admin/console'」并中断整个构建。
@@ -26,7 +27,11 @@ datas = [(str(root / 'admin/static'), 'admin/static'),
          # 「trae 目录加载失败」——不影响启动，但模型列表会缺兜底数据。
          (str(root / 'admin/platform/trae/data'), 'admin/platform/trae/data'),
          (str(root / 'turing_helper.js'), '.'),
+         # 配置模板：客户端版没有仓库目录，靠它才知道"这版新增了哪些开关"。
+         # 漏打包不致命（env_sync 找不到模板就跳过），但用户就永远看不到新配置。
+         (str(root / '.env.example'), '.'),
          (str(root / 'desktop/version.json'), 'desktop'),
+         (str(root / 'desktop/splash.html'), 'desktop'),
          (str(root / 'desktop/apply-update.ps1'), 'desktop'),
          (str(root / 'desktop/assets/app.svg'), 'desktop/assets'),
          # 图标由构建脚本从 app.svg 生成：Windows 是 .ico，macOS 是 .icns。
@@ -42,7 +47,9 @@ hidden = collect_submodules('admin') + collect_submodules('desktop')
 hidden += ['uvicorn.logging', 'uvicorn.loops.asyncio', 'uvicorn.protocols.http.h11_impl',
            'uvicorn.lifespan.on', 'sqlalchemy.dialects.sqlite', 'sqlalchemy.dialects.mysql.pymysql',
            'converter', 'anthropic_adapter', 'responses_adapter', 'responses_projection',
-           'desensitize', 'upstream_compat', 'repository_instructions', 'model_metadata', 'wb_install', 'wb_asar', 'wb_envcheck']
+           'desensitize', 'upstream_compat', 'repository_instructions', 'model_metadata']
+# 安装目录发现 / asar 读写 / 环境自检已归位到 admin.platform.workbuddy.core.*，
+# 由上面的 collect_submodules('admin') 收集，不必再单独列。
 # 各平台的 WebView / 托盘后端：只收当前目标平台的那一个（另一端的模块在
 # 这里的解释器里根本不装，收进去只会让构建报「找不到」）。
 if MACOS:

@@ -1010,14 +1010,17 @@ def _inprocess_generate(mac: str) -> str:
     自己的 loop —— 直接 asyncio.run 会撞上已有 loop。线程带 daemon，超时后
     调用方拿到 QimeiGenError，不会把分配卡死。
     """
-    if (os.environ.get("QIMEI_PYTHON_GENERATOR_ENABLED") or "").strip() != "1":
-        raise QimeiGenError("进程内生成需要 QIMEI_PYTHON_GENERATOR_ENABLED=1")
+    if (os.environ.get("QIMEI_PYTHON_GENERATOR_ENABLED") or "1").strip() != "1":
+        raise QimeiGenError("Python QIMEI 生成器已显式禁用")
     config_path = (os.environ.get("QIMEI_PYTHON_GENERATOR_CONFIG") or "").strip()
     if not config_path:
         raise QimeiGenError("进程内生成需要 QIMEI_PYTHON_GENERATOR_CONFIG 指向配置文件")
     try:
         from . import qimei_generate as generator
         config = generator.load_config(config_path)
+        app_key = (os.environ.get("MARVIS_QIMEI_APP_KEY") or "").strip()
+        if app_key:
+            config["app_key"] = app_key
     except Exception as exc:  # noqa: BLE001
         raise QimeiGenError("进程内生成器不可用：%s" % type(exc).__name__) from exc
 
@@ -1052,14 +1055,16 @@ def _inprocess_generate(mac: str) -> str:
 
 
 def generate_real_qimei(*, mac: str | None = None) -> str:
-    """生成一台设备的真品 qimei36：HTTP 服务 > 进程内生成 > 本机脚本。"""
+    """默认用进程内 Python；显式 HTTP/命令路由仍可覆盖。"""
     mac = mac or random_mac()
     url = (os.environ.get("QIMEI_GEN_URL") or "").strip()
     if url:
         return _http_generate(url, mac)
-    if (os.environ.get(INPROCESS_ENV) or "").strip() == "1":
-        return _inprocess_generate(mac)
+    inprocess = (os.environ.get(INPROCESS_ENV) or "").strip()
     cmd = (os.environ.get("QIMEI_GEN_CMD") or DEFAULT_GEN_CMD).strip()
+    if inprocess == "1" or (inprocess != "0" and (not cmd or
+            Path(cmd).resolve() == Path(__file__).with_name("qimei_generate.py").resolve())):
+        return _inprocess_generate(mac)
     if not cmd or not os.path.exists(cmd):
         raise QimeiGenError(
             "生成器不可用：QIMEI_GEN_CMD=%r 不存在（配 QIMEI_GEN_URL 指向外部"
@@ -1267,8 +1272,26 @@ def release(uid, *, state_dir=None, reason: str = "") -> dict:
 
 
 # ---------------------------------------------------------------------------
-# 显式快照轮换：不影响旧双文件分配/回收，也不自动安排任务。
+# 503 请求内恢复（两种状态后端）与显式快照轮换。
 # ---------------------------------------------------------------------------
+def refresh_after_503(uid, *, expected_qimei: str, generator=None, state_dir=None) -> dict:
+    """Replace the rejected binding once; concurrent failures reuse the winner."""
+    user = normalize_uid(uid)
+    expected = normalize_qimei(expected_qimei)
+    if not user or user.startswith("_") or QIMEI_RE.fullmatch(expected) is None:
+        raise QimeiPoolError("503 recovery requires an existing real assignment")
+    with _locked(_state_dir(state_dir)):
+        state = load_state(state_dir)
+        current = state.table.get(user)
+        if current is None or state.pool[current]["real"] is not True:
+            raise QimeiPoolError("503 recovery requires an existing real assignment")
+        if current != expected:
+            return {"qimei36": current, "rotated": 0}
+        report = _rotation_commit(state, [user], generator=generator, dry_run=False,
+                                  eligible=1)
+        return {"qimei36": state.table[user], "rotated": report["rotated"]}
+
+
 def _rotation_mode() -> None:
     if _snapshot_path() is None:
         raise QimeiPoolError("rotation requires QIMEI_SNAPSHOT_PATH")

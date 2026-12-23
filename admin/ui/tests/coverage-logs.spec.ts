@@ -19,7 +19,13 @@ const getLive = vi.mocked(logsApi.getLiveRequests)
 const getCapture = vi.mocked(logsApi.getCaptureSettings)
 const getTicket = vi.mocked(logsApi.requestStreamTicket)
 
-class FakeEventSource { onmessage: ((e: MessageEvent) => void) | null = null; onerror: (() => void) | null = null; addEventListener() {} close() {} }
+class FakeEventSource extends EventTarget {
+  static instances: FakeEventSource[] = []
+  onmessage: ((e: MessageEvent) => void) | null = null
+  onerror: (() => void) | null = null
+  constructor(_url: string) { super(); FakeEventSource.instances.push(this) }
+  close() {}
+}
 
 const Host = defineComponent({ components: { RouterView, NConfigProvider, NMessageProvider, NDialogProvider },
   template: `<n-config-provider><n-message-provider><n-dialog-provider><router-view /></n-dialog-provider></n-message-provider></n-config-provider>` })
@@ -35,6 +41,8 @@ async function mountPage() {
   return mounted
 }
 beforeEach(() => {
+  vi.clearAllMocks()
+  FakeEventSource.instances = []
   vi.stubGlobal('EventSource', FakeEventSource)
   listLogs.mockResolvedValue({ items: [], has_more: false, total: 0 } as never)
   getSummary.mockResolvedValue({ items: [] } as never)
@@ -46,6 +54,25 @@ beforeEach(() => {
 afterEach(() => { mounted?.wrapper.unmount(); mounted = null; document.body.innerHTML = ''; vi.unstubAllGlobals() })
 
 describe('LogsPage 覆盖率补测', () => {
+  it('推送等待当前列表完成，避免取消后重复查询', async () => {
+    let finish!: (value: logsApi.UsageLogListPayload) => void
+    listLogs.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    const { wrapper } = await mountPage()
+    const stream = FakeEventSource.instances[0]!
+    expect(stream).toBeTruthy()
+    const before = listLogs.mock.calls.length
+    const signal = listLogs.mock.calls[0][1]!
+    stream.dispatchEvent(new Event('usage'))
+    await flush()
+    expect(listLogs.mock.calls.length).toBe(before)
+    expect(signal.aborted).toBe(false)
+    finish({ items: [], has_more: false, total: 0, stats: null, page: 1, page_size: 20, next_before_id: null })
+    await flush()
+    expect(wrapper.text()).not.toContain('加载用量日志失败')
+    stream.dispatchEvent(new Event('usage'))
+    await flush()
+    expect(listLogs.mock.calls.length).toBe(before + 1)
+  })
   it('首屏渲染用量日志与空表', async () => {
     const { wrapper } = await mountPage()
     expect(wrapper.find('h1').text()).toContain('用量日志')

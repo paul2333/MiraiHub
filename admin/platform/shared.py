@@ -75,6 +75,151 @@ class PlatformRejected(Exception):
             headers=self.headers)
 
 
+def upstream_error_fields(exc, *, platform: str = "", hint: str = "",
+                          status: int | None = None,
+                          extra: dict | None = None) -> tuple[int, dict, dict]:
+    """把平台 ``UpstreamError`` 还原成上游真实错误，而不是网关自造文案。
+
+    约定（与科搭 Codar 的 ``_fail`` 一致）：
+
+      * HTTP 状态优先用上游给的 4xx/5xx，只有上游没给才由网关补 502/503；
+      * ``code`` / ``message`` 优先从 ``exc.detail``（上游原始响应体）解析，
+        其次才用客户端已经提取好的 ``exc.code`` / ``exc.message``；
+      * 账号级建议只放 ``gateway_hint``，不改写上游 message，不把 401/403/429
+        压成 503，也不把业务码换成 ``service_unavailable``；
+      * 网关自己的判断放在 ``gateway`` 字段，客户端/排障都能区分来源。
+    """
+    from admin import upstream_errors
+
+    raw_status = int(getattr(exc, "status", 0) or 0)
+    upstream_status = raw_status if 400 <= raw_status <= 599 else 0
+    kind = str(getattr(exc, "kind", "") or "upstream_error")
+    detail = getattr(exc, "detail", "")
+    if not detail:
+        body = getattr(exc, "body", "")
+        if isinstance(body, str):
+            detail = body
+        elif body:
+            try:
+                detail = json.dumps(body, ensure_ascii=False)
+            except (TypeError, ValueError):
+                detail = str(body)
+    detail_text = str(detail or "")
+    message = str(getattr(exc, "message", "") or "").strip()
+    code = getattr(exc, "code", None)
+    if isinstance(code, bool):
+        code = None
+    code = "" if code is None else str(code).strip()
+
+    info = upstream_errors.error_info(detail_text, raw_status) if detail_text else {}
+    up_code = str(info.get("code") or "").strip()
+    up_msg = str(info.get("message") or "").strip()
+    raw = str(info.get("raw") or "").strip()
+    if not up_msg and raw and "<" not in raw and len(raw) <= 400:
+        # 非 JSON 的短文本通常就是上游自己的错误说明。
+        up_msg = raw
+
+    final_status = upstream_status or (
+        int(status) if status and 400 <= int(status) <= 599 else 502)
+    final_code = up_code or code or (
+        str(upstream_status) if upstream_status else "upstream_error")
+    final_msg = up_msg or message or (
+        f"上游返回 HTTP {raw_status}" if raw_status else kind)
+
+    err = {"message": final_msg, "type": kind, "code": final_code}
+    display = info.get("display_message")
+    if display not in (None, "", {}):
+        err["display_message"] = display
+    raw_detail = raw or detail_text
+    if raw_detail:
+        # 管理员排障入口：保留上游原始详情（客户端已脱敏的 detail）。
+        err["detail"] = raw_detail
+    if upstream_status:
+        err["http_status"] = upstream_status
+        evidence = {
+            "http_status": upstream_status,
+            "code": up_code or None,
+            "message": up_msg or None,
+        }
+        if display not in (None, "", {}):
+            evidence["display_message"] = display
+        if raw_detail:
+            evidence["raw"] = raw_detail
+        if info.get("body") is not None:
+            evidence["body"] = info["body"]
+        err["upstream"] = evidence
+        source = "upstream"
+    else:
+        err["upstream"] = None
+        source = "gateway"
+    if hint:
+        err["gateway_hint"] = hint
+    err["gateway"] = {"platform": platform or "", "kind": kind, "source": source}
+    if extra:
+        err.update(extra)
+
+    headers: dict[str, str] = {}
+    retry_after = getattr(exc, "retry_after", 0)
+    if retry_after:
+        try:
+            headers["Retry-After"] = str(max(1, int(float(retry_after))))
+        except (TypeError, ValueError):
+            pass
+    return final_status, err, headers
+
+
+def upstream_error_response(exc, *, platform: str = "", hint: str = "",
+                            anthropic: bool = False, status: int | None = None,
+                            extra: dict | None = None):
+    """``upstream_error_fields`` 的 FastAPI 响应形态（默认 OpenAI 错误体）。"""
+    from starlette.responses import JSONResponse
+
+    http_status, err, headers = upstream_error_fields(
+        exc, platform=platform, hint=hint, status=status, extra=extra)
+    if anthropic:
+        content = {"type": "error", "error": err}
+    else:
+        content = {"error": err}
+    return JSONResponse(status_code=http_status, content=content,
+                        headers=headers or None)
+
+
+def with_upstream_evidence(response, exc, *, platform: str = ""):
+    """给已有的 JSON 错误响应补上完整上游证据，不改动 status / code / message。
+
+    平台网关里仍保留了不少「语义分类后再回包」的分支（例如 Marvis 的额度族、
+    内容风控等）。这些分支的分类可以保留，但管理员排障需要的原始 detail、
+    http_status、code、message 与解析后的 body 不能再丢。
+    """
+    from starlette.responses import JSONResponse
+
+    try:
+        data = json.loads(getattr(response, "body", b"") or b"")
+    except (TypeError, ValueError):
+        return response
+    if not isinstance(data, dict):
+        return response
+    targets = [data["error"]] if isinstance(data.get("error"), dict) else [data]
+    try:
+        _, evidence, _ = upstream_error_fields(exc, platform=platform)
+    except Exception:  # noqa: BLE001 - 补证据失败不能反过来影响错误响应
+        return response
+    for target in targets:
+        if not isinstance(target, dict):
+            continue
+        for key in ("detail", "upstream", "display_message"):
+            value = evidence.get(key)
+            if key not in target and value not in (None, "", {}):
+                target[key] = value
+        upstream_code = (evidence.get("upstream") or {}).get("code")
+        if upstream_code and "upstream_code" not in target:
+            target["upstream_code"] = upstream_code
+    headers = {k: v for k, v in dict(response.headers).items()
+               if k.lower() not in ("content-length", "content-type")}
+    return JSONResponse(status_code=int(getattr(response, "status_code", 500)),
+                        content=data, headers=headers or None)
+
+
 # ---------------------------------------------------------------------------
 # 平台判定
 # ---------------------------------------------------------------------------
@@ -278,7 +423,7 @@ def iter_account_batches(db: Session, *, storage: str, realm: str = "",
 
 
 def run_account_batch(account_ids, worker, *, concurrency: int | None = None,
-                      label: str = "") -> list[dict]:
+                      label: str = "", session_factory=None, should_stop=None) -> list[dict]:
     """在**线程池**里并发处理一批账号；每个任务用**自己的 Session**。
 
     `worker(session, account)` 负责单个账号的全部动作（含提交），返回一个
@@ -288,23 +433,29 @@ def run_account_batch(account_ids, worker, *, concurrency: int | None = None,
     异常一律收敛成 `{"ok": False, "error": ...}`，绝不让一个坏号打断整批 ——
     「批量任务跑到一半整个挂掉」是这类后台作业最常见的事故。
 
-    线程数固定为 `concurrency`（默认见 `batch_concurrency()`）：
+    线程数最多 3 个（为调度主会话和回填保留连接），默认见 `batch_concurrency()`：
     任务本身是 I/O 等待，线程是廉价且最直接的并发手段，不需要 async 改造；
     SQLAlchemy 的同步 Session 也**不能跨线程共享**，每任务一个才是对的。
     """
-    from concurrent.futures import ThreadPoolExecutor
+    from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 
-    from admin.db import SessionLocal
+    from admin.db import SchedulerSessionLocal
+    from admin import jobrunner, scheduler
     from admin.models import Account
 
     ids = [int(x) for x in (account_ids or []) if x]
     if not ids:
         return []
-    workers = max(1, int(concurrency or batch_concurrency()))
+    workers = min(3, max(1, int(concurrency or batch_concurrency())))
+    factory = session_factory or SchedulerSessionLocal
+    should_stop = should_stop or (lambda: scheduler.stop_requested() or jobrunner.admission_closed())
 
     def one(account_id: int) -> dict:
-        session = SessionLocal()
+        if should_stop():
+            return {"account_id": account_id, "ok": True, "skipped": "stopping"}
+        session = None
         try:
+            session = factory()
             account = session.get(Account, account_id)
             if account is None:
                 return {"account_id": account_id, "ok": False,
@@ -323,14 +474,32 @@ def run_account_batch(account_ids, worker, *, concurrency: int | None = None,
                 session.rollback()      # 未提交的改动一律丢弃，避免脏写
             except Exception:  # noqa: BLE001
                 pass
-            session.close()
+            if session is not None:
+                session.close()
 
     # 线程数不得超过任务数：100 个号配 8 线程没问题，2 个号别开 8 个空转
     workers = min(workers, len(ids))
     with ThreadPoolExecutor(max_workers=workers,
                             thread_name_prefix=(label or "batch")) as pool:
-        # `map` 保持输入顺序，结果天然稳定（前端按账号 id 排就好读）
-        return list(pool.map(one, ids))
+        # Keep only `workers` submitted jobs. executor.map enqueues the entire
+        # account pool and shutdown then waits for all of it, even after drain.
+        results = [None] * len(ids)
+        cursor = 0
+        pending = {}
+        while pending or cursor < len(ids):
+            stopping = should_stop()
+            while not stopping and cursor < len(ids) and len(pending) < workers:
+                pending[pool.submit(one, ids[cursor])] = cursor
+                cursor += 1
+            if not pending:
+                break
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for future in done:
+                index = pending.pop(future)
+                results[index] = future.result()
+        for index in range(cursor, len(ids)):
+            results[index] = {"account_id": ids[index], "ok": True, "skipped": "stopping"}
+        return results
 
 
 # ---------------------------------------------------------------------------
@@ -1087,7 +1256,8 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
                  error_kind: str = "", client_ip: str = "", use_case: str = "",
                  seq: int = 0, ttfb_ms: int | None = None,
                  latency_ms: int | None = None, reasoning_effort: str = "",
-                 deduct: bool = True, charge_key: bool | None = None) -> int | None:
+                 deduct: bool = True, charge_key: bool | None = None,
+                 diagnostic: dict | None = None) -> int | None:
     """写一条带 `platform` 的用量日志，并扣 Key/账号额度。
 
     这是「用量日志里看不到 Qoder/Loomy」的直接修复点：两个网关以前根本没写。
@@ -1174,7 +1344,14 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
                        client_ip=client_ip or "", use_case=use_case or "",
                        reasoning_effort=reasoning_effort or "",
                        seq=seq, ttfb_ms=ttfb_ms, latency_ms=latency_ms,
-                       error_kind=error_kind or "")
+                       error_kind=error_kind or "",
+                       # 请求级诊断（finish_reason / 是否只有思考链 / 是否流式）。
+                       # 为什么必须留痕：上游偶发「思考完就 stop、没有正文」，
+                       # 客户端会自动重试 —— 日志里两次调用都成功、都扣了额度，
+                       # 看不出是「一次空回 + 一次重试」。有了这几项，
+                       # 「为什么这条 0 缓存命中」能一眼回答。
+                       diagnostic_json=(json.dumps(diagnostic, ensure_ascii=False)
+                                        if diagnostic else None))
         db.add(log)
         db.commit()
         # **平台链路也要把请求详情挂到这条账上**。

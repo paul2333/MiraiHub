@@ -300,6 +300,17 @@ class Lifecycle:
 
     # -- 准入与释放 ---------------------------------------------------------
 
+    def active_leases(self) -> list[dict[str, Any]]:
+        """当前未释放的租约明细（排障用）。
+
+        排空卡住时，`active_requests/active_jobs` 只告诉你"还有几个"，不告诉
+        你"是谁"。没有这份明细，只能靠翻日志猜是导出、批量还是某个平台的
+        后台线程没还租约 —— 一次关停要多等几十秒，还查不出原因。
+        """
+        with self._lock:
+            return [{"kind": lease.kind, "id": lease.lease_id[:8]}
+                    for lease in self._leases.values()]
+
     def try_admit(self, kind: str = "request") -> Lease | None:
         """阶段判定与加入在途集在同一把短锁内完成；只有 ready 且未封口才放行。"""
         if kind not in LEASE_KINDS:

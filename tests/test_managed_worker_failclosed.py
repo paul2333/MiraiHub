@@ -128,7 +128,10 @@ class ManagedDrainTests(unittest.IsolatedAsyncioTestCase):
         runner = runner or self.runner
         ctx = runner._drain_context
         await asyncio.wait_for(runner.server.exit_requested.wait(), 1)
-        await asyncio.wait_for(ctx.task, 1)
+        # 强制退出（第二次信号 / 排空兜底）会主动 retire 排空上下文，此时
+        # `ctx` 已经是 None —— 还要硬等 `ctx.task` 就是 AttributeError。
+        if ctx is not None and ctx.task is not None:
+            await asyncio.wait_for(ctx.task, 1)
         self.assertEqual(runner.server.writes, [True])
 
     def _zero_event(self, runner=None):
@@ -513,10 +516,15 @@ class ManagedDrainTests(unittest.IsolatedAsyncioTestCase):
         self.runner._stop_requested = True
         await self.runner._stop_intent(15)
         current = self.runner._drain_context
+        self.assertIsNotNone(current, '第二次信号应当被受理')
+        # 第二次信号不再是「幂等忽略」，而是立刻强退（uvicorn / systemd 的通用约定）：
+        # 第一次是"请你体面地停"，第二次是"我现在就要它停"。
         self.runner._request_stop(15)
-        self.assertEqual(len(calls), 2)
-        self.assertIs(self.runner._drain_context, current)
-        self.assertFalse(self.lifecycle.cancel_requested)
+        await asyncio.sleep(0)
+        self.assertTrue(self.runner.server.force_exit,
+                        '第二次信号应当要求不再等待连接')
+        self.assertTrue(self.runner.server.should_exit)
+        self.assertEqual(len(calls), 2, '信号本身不该再发起新的 begin')
         self.lifecycle.finish(lease)
         await self._exited()
 

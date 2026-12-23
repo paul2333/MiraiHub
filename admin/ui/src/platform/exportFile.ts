@@ -15,7 +15,8 @@
  * | 容器 | 通道 | 位置从哪来 |
  * |---|---|---|
  * | APK | `window.WBMobile.saveText` → 系统文件保存器 | `lastExportPath()` |
- * | EXE / 本机服务 | `POST /api/accounts/export-save` | 后端返回绝对路径 |
+ * | EXE | 原生另存为 + 分块下载 | 原生保存器返回绝对路径 |
+ * | 本机客户端后备通道 | `POST /api/accounts/export-save` | 后端返回下载目录内的绝对路径 |
  * | 远程浏览器 | `GET export-download` 浏览器下载 | 只有文件名 + 「下载目录」说明 |
  *
  * 三种结果统一成 `SavedExport`，页面只按 `kind` 决定文案和「打开位置」按钮。
@@ -27,10 +28,10 @@ import {
   type AccountExportFile,
   type ExportSaveResult,
 } from '@/api/accounts'
-import { isDesktop } from './desktop'
+import { callDesktop, isDesktop } from './desktop'
 
 /** 落地方式：决定「打开位置」走哪条路。 */
-export type ExportSaveKind = 'android' | 'local' | 'browser'
+export type ExportSaveKind = 'desktop' | 'android' | 'local' | 'browser'
 
 export interface SavedExport {
   kind: ExportSaveKind
@@ -87,21 +88,30 @@ function fromServer(payload: ExportSaveResult, file: AccountExportFile): SavedEx
     path: payload.path || '',
     directory: payload.directory || '',
     size: Number(payload.size) || 0,
-    count: Number(payload.count) || file.count,
-    skipped: Number(payload.skipped) || file.skipped,
+    count: payload.count == null ? file.count : Number(payload.count),
+    skipped: payload.skipped == null ? file.skipped : Number(payload.skipped),
   }
 }
 
 /**
  * 把导出文件落到用户能找得到的地方，并回传位置信息。
  *
- * 失败不抛给调用方去猜：`throwIfFailed=true`（默认）时抛原始错误，由页面用
- * `failureText()` 出「导出失败：…」；否则回传到浏览器下载这条兜底路径。
+ * 原生保存失败或取消时由页面显示结果；普通浏览器无法本机保存时使用
+ * 浏览器下载，由页面明确说明实际保存位置取决于浏览器设置。
  */
 export async function saveExportedFile(
   file: AccountExportFile,
   options: { directory?: string; throwIfFailed?: boolean } = {},
 ): Promise<SavedExport> {
+  if (isDesktop()) {
+    // Native code streams directly to the user-selected file. Do not bring
+    // large credentials through a JS string or a WebView blob download.
+    const payload = await callDesktop<ExportSaveResult & { cancelled?: boolean; error?: string }>(
+      'save_account_export', file.token, file.filename)
+    if (payload?.cancelled) throw new ExportCancelled()
+    if (!payload?.ok || !payload.path) throw new Error(payload?.error || '客户端保存接口不可用，请更新客户端后重试')
+    return { ...fromServer(payload, file), kind: 'desktop' }
+  }
   const bridge = mobileBridge()
 
   // APK：系统文件保存器（用户自己选位置，系统记住上次目录）。
@@ -121,9 +131,9 @@ export async function saveExportedFile(
         skipped: file.skipped,
       }
     } catch (error) {
-      // 保存器被取消 / 超过 32MB：退回服务端落盘（手机上的本机服务同样可写下载目录）。
-      if (options.throwIfFailed) throw error
-      console.warn('[export] APK 保存器不可用，改用服务端落盘', error)
+      // A cancelled picker must never silently save credentials elsewhere.
+      if (/取消|cancel/i.test(String(error))) throw new ExportCancelled()
+      throw error
     }
   }
 
@@ -136,7 +146,7 @@ export async function saveExportedFile(
       // 退回浏览器下载，至少把文件名说清楚。其它错误（磁盘满 / 目录不可写）
       // 照常抛给页面，那才是用户需要看到的。
       const status = (error as { status?: number }).status
-      if (options.throwIfFailed || (status !== 404 && status !== 405)) throw error
+      if (status !== 404 && status !== 405) throw error
       console.warn('[export] 后端不支持 export-save，退回浏览器下载', error)
     }
   }
@@ -157,6 +167,10 @@ export async function saveExportedFile(
 
 /** 打开导出文件所在位置；返回是否真的打开了（浏览器里永远 false）。 */
 export async function revealSavedExport(saved: SavedExport): Promise<boolean> {
+  if (saved.kind === 'desktop') {
+    const result = await callDesktop<{ opened?: boolean }>('reveal_export', saved.path)
+    return Boolean(result?.opened)
+  }
   if (saved.kind === 'android') {
     const bridge = mobileBridge()
     if (!bridge?.revealLastExport) return false
@@ -178,6 +192,10 @@ export async function revealSavedExport(saved: SavedExport): Promise<boolean> {
     }
   }
   return false
+}
+
+export class ExportCancelled extends Error {
+  constructor() { super('已取消保存'); this.name = 'ExportCancelled' }
 }
 
 /** 把路径渲染成「…\父目录\文件名」，长路径不撑破卡片。 */

@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 
 from admin.platform.registry import PlatformSpec
+from admin.platform.xingchi import switch as xswitch
 
 logger = logging.getLogger("admin.platform.xingchi")
 
@@ -34,6 +35,7 @@ def _task_runners() -> dict:
     from admin.platform.xingchi import platform_gateway as _pg
 
     from admin.platform.xingchi.routers import accounts as _routes
+    from admin.platform.xingchi.services import healthcheck as _health
 
     return {
         "xingchi_autofill": _routes._run_autofill,
@@ -42,6 +44,8 @@ def _task_runners() -> dict:
         # 兼容旧任务名：手动触发仍只做签到；自动排期已迁到 xingchi_rewards。
         "xingchi_rewards": _pg._run_rewards_all,
         "xingchi_refresh_balance": _pg._run_refresh_balance,
+        # 上游健康检查：分层探针 + 熔断，见 services/healthcheck.py
+        "xingchi_health": _health.task_health_probe,
     }
 
 
@@ -59,7 +63,7 @@ def _auto_register_disabled_reason() -> str:
 
 def _declared_actions() -> list:
     """控制台可见的加号入口。总闸关闭时不再声明注册类动作，前端入口随之消失。"""
-    actions = ["batch-register", "browser-login", "random-register",
+    actions = ["browser-login", "random-register", "batch-register",
                "checkin", "refresh-quota", "import", "export"]
     if not _auto_register_enabled():
         actions = [a for a in actions if a not in ("batch-register", "random-register")]
@@ -76,10 +80,14 @@ def install() -> None:
         id=PLATFORM,
         label="星驰公益站",
         realms=(),
-        enabled=True,
+        # 总闸（`XINGCHI_ENABLED=0` 或 `data/xingchi.disabled`）：关闭后平台从
+        # 控制台切换条消失，但账号数据、schedules 行一律保留。
+        enabled=xswitch.enabled(),
         # 站点没有可扫描的桌面客户端登录态：凭证来自「浏览器注册 + 站点 API」。
         supports_local_scan=False,
-        auth_mode="api-key",
+        # 用 device-auth 而不是 import-only：前端按 `auth_mode === 'import-only'`
+        # 判定 importOnly，会把「批量注册」入口整个隐藏掉。
+        auth_mode="device-auth",
         # 转发入口（dispatch 调用）：模块需提供 PATHS 与 async dispatch(request, path)
         gateway="admin.platform.xingchi.gateway",
         # 管理契约（账号池 / 任务 / 概览卡片）
@@ -100,8 +108,9 @@ def install() -> None:
         extra={
             "task_runners": list(_task_runners().keys()),
             # 自动注册总闸（services/registration_gate.py，默认关）：站点注册已要求
-            # 邮箱验证码，batch-register / random-register 不再声明，前端入口整体消失；
-            # 人工登录（browser-login）与导入凭据照旧。
+            # 邮箱验证码，random-register / batch-register 不再声明，前端入口整体消失；
+            # 人工登录（browser-login）与导入凭据照旧。登录类入口是否可用仍按
+            # 服务端能力覆盖，见 platform/router.py 的 login_capability 注入。
             "actions": _declared_actions(),
             "quota_unit": "round",
             "quota_unit_label": "轮次",

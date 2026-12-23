@@ -20,13 +20,19 @@ FROM ${BASE_IMAGE}
 
 WORKDIR /app
 
+# 星驰 / Marvis 的浏览器侧：自动化批量注册过 Turnstile 需要真实 Chromium +
+# 虚拟显示（Xvfb）。无人值守的 VPS / 容器里没有这两样，浏览器登录会直接失败。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium xvfb fonts-liberation ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 ARG PIP_INDEX_URL=https://pypi.org/simple
 ARG PIP_EXTRA_ARGS=""
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -i ${PIP_INDEX_URL} ${PIP_EXTRA_ARGS} -r requirements.txt
 
-COPY converter.py responses_adapter.py responses_projection.py anthropic_adapter.py desensitize.py upstream_compat.py repository_instructions.py model_metadata.py wb_install.py wb_asar.py wb_envcheck.py turing_helper.js ./
+COPY converter.py responses_adapter.py responses_projection.py anthropic_adapter.py desensitize.py upstream_compat.py repository_instructions.py model_metadata.py turing_helper.js ./
 COPY admin ./admin
 COPY --from=ui-build /ui/dist ./admin/ui/dist
 COPY desktop/__init__.py desktop/common.py desktop/runtime.py desktop/updates.py desktop/version.json ./desktop/

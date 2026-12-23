@@ -289,7 +289,7 @@ describe('UI-M01 current metadata gates', () => {
     expect(batchVisible()).toBe(true)
     for (const label of ['数量', '邮箱位数', '邮箱后缀', '密码', '建号后自动签到 + 建 key']) expect(document.body.textContent).toContain(label)
     clickButton('开始注册'); await settle()
-    expect(posted('/api/xingchi/batch-register')[0]?.[2]).toEqual({ body: { count: 1, email_digits: 10, email_suffix: '@qq.com', password: null, provision: true }, timeoutMs: 30000 })
+    expect(posted('/api/xingchi/batch-register')[0]?.[2]).toEqual({ body: { count: 1, email_digits: 0, email_suffix: '', password: null, provision: true }, timeoutMs: 30000 })
     expect(http).toHaveBeenCalledWith('GET', '/api/accounts/job/synthetic-batch', { signal: expect.any(AbortSignal) })
     expect(wrapper.find('.acc-jobbar').exists()).toBe(true)
   })
@@ -324,5 +324,44 @@ describe('UI-M01 open-site account_id, prefilled and ok contracts', () => {
     const { wrapper } = await mountPage(); await rowAction(wrapper, 'open-site')
     expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('Fixture'))
     expect(toast.success).not.toHaveBeenCalled()
+  })
+})
+
+describe('Issue #200: login entries follow server browser capabilities', () => {
+  it('disables browser-login and random-register with the server reason on a headless host', async () => {
+    const { wrapper, store } = await mountPage()
+    store.capabilities = {
+      xingchi_login: { available: false, browser: true, desktop: false, reason: '服务器没有可见桌面，请改用导入账号' },
+    }
+    await settle()
+    const options = addMenu(wrapper).props('options') as Array<{ key: string; disabled?: boolean }>
+    expect(options.find((item) => item.key === 'browser-login')?.disabled).toBe(true)
+    expect(options.find((item) => item.key === 'random-register')?.disabled).toBe(true)
+    expect(options.find((item) => item.key === 'import')?.disabled).toBe(false)
+    expect(options.find((item) => item.key === 'manual')?.disabled).toBe(false)
+    // 行内「重新登录」同属浏览器窗口链路，不可用时不再出现。
+    const keys = wrapper.findAllComponents(RowActions)[0]!.props('actions').map((item: { key: string }) => item.key)
+    expect(keys).not.toContain('relogin')
+    expect(keys).toContain('open-site')
+    expect(wrapper.text()).toContain('服务器没有可见桌面，请改用导入账号')
+    // 即使绕过下拉直接 triggers，也不会向服务端发 login-capture 请求。
+    await add(wrapper, 'browser-login')
+    await add(wrapper, 'random-register')
+    expect(posted('/api/xingchi/login-capture')).toHaveLength(0)
+    expect(toast.warning).toHaveBeenCalledWith(expect.stringContaining('没有可见桌面'))
+  })
+
+  it('keeps browser-login, random-register and relogin when the capability is available', async () => {
+    const { wrapper, store } = await mountPage()
+    store.capabilities = {
+      xingchi_login: { available: true, browser: true, desktop: true, reason: '' },
+    }
+    await settle()
+    const options = addMenu(wrapper).props('options') as Array<{ key: string; disabled?: boolean }>
+    expect(options.find((item) => item.key === 'browser-login')?.disabled).toBe(false)
+    expect(options.find((item) => item.key === 'random-register')?.disabled).toBe(false)
+    const keys = wrapper.findAllComponents(RowActions)[0]!.props('actions').map((item: { key: string }) => item.key)
+    expect(keys).toContain('relogin')
+    expect(wrapper.find('[data-test="xingchi-login-unavailable"]').exists()).toBe(false)
   })
 })

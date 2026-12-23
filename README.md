@@ -394,13 +394,13 @@ client = anthropic.Anthropic(base_url="http://127.0.0.1:8790", api_key="sk-你�
 | Trae | `trae-cn` / `trae-intl` | 国内版与国际版独立凭证 / 目录；设备码授权 |
 | Qoder | `qoder` / `qoder-intl` | 设备轮询授权，任意设备可授权 |
 | Loomy | `loomy` | 按 token 计量；手机号登录 + 邀请码 |
-| 小浣熊 | `raccoon` | 按 token 计量；扫码授权 |
+| 小浣熊 | `raccoon` | 按 token 计量；小程序扫码授权（服务端领码，不开浏览器） |
 | CodeArts | `codearts` | 华为云 CodeArts，每日签到领权益 |
 | MiniMax Code | `minimax` | Anthropic Messages 上游；设备授权 |
-| WPS 灵犀 | `wps-lingxi` | Cookie 登录 + 桌面 agent-runtime 通路 |
+| WPS 灵犀 | `wps-lingxi` | 服务端领码 + 手机 WPS 扫码（不开浏览器）；桌面 agent-runtime 通路 |
 | 腾讯 Marvis | `marvis` | 扫码授权 + 回调贴回；qimei 设备指纹 |
 | KroWork | `krowork` | 手机号验证码登录 |
-| AStudio | `astudio` | 讯飞 Astron Studio，OpenAI Responses 网关 |
+| AStudio | `astudio` | 讯飞 Astron Studio，OpenAI Responses 网关；手机号 + 短信验证码授权（极验滑块嵌在面板里，不开浏览器），浏览器授权作为兜底 |
 | 科搭 Codar | `codar` | SpeedAI 科搭，OpenAI + Claude 双协议 |
 
 接入新平台请读 [admin/platform/skill/SKILL.md](admin/platform/skill/SKILL.md)，
@@ -491,6 +491,16 @@ MiraiHub/
 
 那批能力在「设置 → Android 本机」卡片里，只在 APK 的 WebView 内渲染
 （需要在 `window.WBAndroid` 桥接存在时才会出现）。
+
+**Q：VPS / Docker 部署后，星驰的「浏览器登录抓取 / 随机注册」打不开，或一直停在等待？**
+
+这两条入口要在**服务端**拉起带界面的 Chromium 让人手动登录/点注册（登录态也
+落在那台机器的浏览器里）。纯 VPS / 容器没有可见桌面，窗口没法操作。请改用
+「添加账号 → 导入账号 / 手动添加」，把在本机浏览器登录星驰后拿到的凭据 JSON
+（`email`、`refresh_token`、`access_token`，可选 `key` / `key_id` / `group_id`）
+粘进 MiraiHub 入库。Docker 镜像自带 `chromium` 与 `xvfb`，所以「批量注册」和
+Marvis 的浏览器扫码授权可以在虚拟显示里自动跑完，不需要桌面；在无头服务端
+点「浏览器登录抓取」会立刻收到明确报错，不再空等 5 分钟。
 
 ---
 

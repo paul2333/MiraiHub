@@ -14,6 +14,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -66,6 +67,13 @@ def isolated_admin(monkeypatch, tmp_path):
             for name in tuple(os.environ):
                 if name.startswith('XINGCHI_') or name == 'WB_LIFECYCLE_INSTANCE_ID':
                     patch.delenv(name)
+            # 合成响应对象不能被首字节闸提前读走。
+            #
+            # `tests/conftest.py` 本来在会话级把 `XINGCHI_FIRST_BYTE_SECONDS`
+            # 设成 0，但上面这轮 `delenv` 会把它一起清掉 —— 于是闸门回到默认
+            # 75 秒并真的去预读首块，`_relay`/`_drain` 的读写次数断言全部错位
+            # （表现成 `AssertionError: read after terminal`）。这里显式补回。
+            patch.setenv('XINGCHI_FIRST_BYTE_SECONDS', '0')
             modules = Modules(patch)
             modules.package('admin', 'admin')
             modules.package('admin.platform', 'admin/platform')
@@ -136,7 +144,14 @@ def isolated_admin(monkeypatch, tmp_path):
             try:
                 yield modules
             finally:
-                assert set(threading.enumerate()) == threads_before, 'test thread remained alive'
+                deadline = time.monotonic() + 2.0
+                created = [thread for thread in threading.enumerate()
+                           if thread not in threads_before]
+                for thread in created:
+                    thread.join(max(0.0, deadline - time.monotonic()))
+                remaining = [thread.name for thread in threading.enumerate()
+                             if thread not in threads_before]
+                assert not remaining, 'live test threads remained: ' + ', '.join(remaining)
                 for name in tuple(sys.modules):
                     if name == 'admin' or name.startswith('admin.'):
                         sys.modules.pop(name, None)

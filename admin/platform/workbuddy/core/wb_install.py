@@ -71,7 +71,7 @@ unpacked 目录缺失，这几个来源就全断了。此时本模块会回退�
 
 用法::
 
-    from wb_install import WB
+    from admin.platform.workbuddy.core.wb_install import WB
     WB.desktop_version()   # '5.5.6'
     WB.cli_version()       # '2.137.1'
     WB.desktop_ua()        # 'WorkBuddy/5.5.6 WorkBuddy/5.5.6 CLI/2.137.1'
@@ -199,16 +199,135 @@ def _iso_to_ms(s: str) -> int:
         return 0
 
 
-def _looks_like_install(d: Path) -> bool:
-    """目录是否是 WorkBuddy 安装基目录（以存在 resources/app.asar 为准）。
+def layout_resources(d) -> Path | None:
+    """定位**实际放着 `app.asar` 的 `resources` 目录**（两种布局都认）。
 
-    只认 `resources/app.asar` 这一个特征：它是 Electron 打包的必然产物，
-    比「目录名像 WorkBuddy」可靠得多（用户可以把目录改名成任意名字）。
+        <install>\\resources\\app.asar                          扁平（≤ 5.12）
+        <install>\\versions\\<ver>\\resources\\app.asar          版本化（5.13+）
+
+    ## 为什么必须兼容版本化布局
+
+    5.13 起安装根目录**不再有** `resources/`，只剩启动器 `WorkBuddy.exe` 与
+    `versions/`；真正的 Electron 包在 `versions/<ver>/` 下。只探测
+    `<dir>/resources/app.asar` 的结果就是：客户端明明装在 `D:\\WorkBuddy`，
+    却一直报「未发现安装目录」，版本退化成兜底值、asar 读不到、
+    风控令牌也抓不到（2026-12-14 现场：`D:\\WorkBuddy\\versions\\5.12.3`）。
     """
+    if not d:
+        return None
     try:
-        return (d / _ASAR_REL[0] / _ASAR_REL[1]).is_file()
+        base = Path(d)
+    except TypeError:
+        return None
+    try:
+        if (base / _ASAR_REL[0] / _ASAR_REL[1]).is_file():
+            return base / _ASAR_REL[0]
     except OSError:
-        return False
+        return None
+    for folder in version_dirs(base):          # 新版本优先
+        try:
+            if (folder / _ASAR_REL[0] / _ASAR_REL[1]).is_file():
+                return folder / _ASAR_REL[0]
+        except OSError:
+            continue
+    return None
+
+
+def _looks_like_install(d: Path) -> bool:
+    """目录是否是 WorkBuddy 安装基目录（以真的存在 `app.asar` 为准）。
+
+    只认 `app.asar` 这一个特征：它是 Electron 打包的必然产物，
+    比「目录名像 WorkBuddy」可靠得多（用户可以把目录改名成任意名字）。
+    扁平布局与版本化布局都由 `layout_resources` 归一。
+    """
+    return layout_resources(d) is not None
+
+
+#: 5.13+ 真正的 Electron 主程序名。
+#:
+#: 版本化布局里它在 `<install>/versions/<ver>/`，根目录只留启动器。
+APP_EXE_NAME = "WorkBuddy-app.exe"
+
+#: 旧版主程序名（5.12 及以前；`WorkBuddyAI.exe` / `CodeBuddy.exe` 是更早的品牌名）。
+LEGACY_EXE_NAMES = ("WorkBuddy.exe", "WorkBuddyAI.exe", "CodeBuddy.exe")
+
+
+def _version_key(name: str) -> tuple:
+    """`5.13.1` → `(5, 13, 1)`；解析不出数字的给 `(0,)`（排最后）。
+
+    只用于排序，不做版本合法性校验 —— 目录名是被客户端写出来的，
+    形状不对时「排后面」比「抛异常」安全。
+    """
+    return tuple(int(x) for x in re.findall(r"\d+", str(name))) or (0,)
+
+
+def version_dirs(install_dir) -> list[Path]:
+    """`<install>/versions/<ver>` 目录，**新版本优先**，排除升级存根。
+
+    5.13 的布局：
+
+        <install>\\versions\\5.13.1\\WorkBuddy-app.exe
+        <install>\\versions\\.5.13.1.stub\\WorkBuddy.exe   ← 升级存根，跳过
+
+    存根要按**名字**排除（点前缀 / 含 `stub`）：它不是可用的主程序，把它
+    当安装目录会拿到一个假版本号，再去跑 `-e` 要么超时要么报错。
+    """
+    if not install_dir:
+        return []
+    try:
+        root = Path(install_dir) / "versions"
+        entries = list(root.iterdir())
+    except (OSError, TypeError):
+        return []
+    out = []
+    for entry in entries:
+        name = entry.name
+        if name.startswith(".") or "stub" in name.lower():
+            continue
+        try:
+            if not entry.is_dir():
+                continue
+        except OSError:
+            continue
+        out.append(entry)
+    out.sort(key=lambda p: (_version_key(p.name), p.name), reverse=True)
+    return out
+
+
+def find_app_exe(install_dir) -> Path | None:
+    """定位**真正能跑的主程序**（5.13+ 是 `WorkBuddy-app.exe`）。
+
+    候选顺序（#191）：
+
+      1. `<install>\\versions\\<ver>\\WorkBuddy-app.exe`，版本号降序、排除升级存根
+      2. `<install>\\WorkBuddy-app.exe`（配置直接指向版本目录时的形态）
+      3. `<install>\\WorkBuddy.exe` / `WorkBuddyAI.exe`（旧版安装）
+      4. `<install>\\versions\\<ver>\\WorkBuddy.exe` / `WorkBuddyAI.exe`（兜底）
+
+    为什么根目录的 `WorkBuddy.exe` 必须排在版本目录之后：5.13 的它是**原生
+    启动器**，用 `ELECTRON_RUN_AS_NODE=1 … -e` 拿不到
+    `electron_browser_workbuddy_storage` 绑定，凭证密钥那一步会直接超时。
+    旧版只有扁平布局，第 3 条覆盖；两条都不命中返回 `None`（调用方自己报错）。
+    """
+    if not install_dir:
+        return None
+    try:
+        base = Path(install_dir)
+    except TypeError:
+        return None
+    versions = version_dirs(base)
+    candidates = [folder / APP_EXE_NAME for folder in versions]
+    candidates.append(base / APP_EXE_NAME)
+    candidates.extend(base / name for name in LEGACY_EXE_NAMES)
+    candidates.extend(folder / name for name in LEGACY_EXE_NAMES
+                      for folder in versions)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
 
 
 def expand_path(raw) -> Path:
@@ -381,17 +500,19 @@ class _WorkBuddyInstall:
             "plugin_name": "",        # authentication.id -> 指纹 extName
             "sources": {},     # 每项值的来源，便于排障
         }
+        # resources 目录由布局决定：扁平布局在 <install>/resources，
+        # 版本化布局在 <install>/versions/<ver>/resources（见 layout_resources）
+        res = layout_resources(inst) if inst is not None else None
         if inst is not None:
-            asar = inst.joinpath(*_ASAR_REL)
-            info["asar"] = asar if asar.is_file() else None
-            unpacked = inst.joinpath(*_UNPACKED_REL)
-            info["unpacked"] = unpacked if unpacked.is_dir() else None
+            info["asar"] = (res / _ASAR_REL[1]) if res else None
+            unpacked = (res / _UNPACKED_REL[1]) if res else None
+            info["unpacked"] = unpacked if (unpacked is not None
+                                             and unpacked.is_dir()) else None
 
         # --- 桌面端版本 + 风控配置 ---
         # 优先 install-manifest.json（安装器写的，最贴近「用户装的是哪版」）
         manifest = self._read_json(
-            (info["install_dir"] / "resources" / "install-manifest.json")
-            if info["install_dir"] else None)
+            (res / "install-manifest.json") if res else None)
         cli_product = self._read_json(
             (info["unpacked"] / "cli" / "product.json")
             if info["unpacked"] else None)
@@ -579,6 +700,14 @@ class _WorkBuddyInstall:
                     require=(os.path.join(*_ASAR_REL),),
                     stop_after_first=False, max_depth=3):
                 out.append(Path(raw))
+            # 版本化布局（5.13+）的根目录里没有 resources/，特征是 `versions/`。
+            # 名字对得上、且带 versions/ 的目录才算候选；里面是否真有 asar
+            # 由 `_looks_like_install` 复核，所以这里放宽不会引入误命中。
+            for raw in ip.find_named(
+                    _base_names(),
+                    require=("versions",),
+                    stop_after_first=False, max_depth=3):
+                out.append(Path(raw))
         except Exception as exc:  # noqa: BLE001
             _logger.debug("动态定位安装目录失败：%s", exc)
 
@@ -633,11 +762,7 @@ class _WorkBuddyInstall:
         if asar is None or not asar.is_file():
             return ""
         try:
-            import sys
-            root = os.path.dirname(os.path.abspath(__file__))
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            from wb_asar import Asar
+            from admin.platform.workbuddy.core.wb_asar import Asar
             obj = Asar(asar).read_json("/package.json") or {}
             return _usable_version(obj.get("version"))
         except Exception:
@@ -645,7 +770,11 @@ class _WorkBuddyInstall:
 
     @staticmethod
     def _exe_version(install_dir: Path | None) -> str:
-        """从 WorkBuddy.exe 的版本资源读版本（仅 Windows，纯标准库读法）。
+        """从客户端主程序的版本资源读版本（仅 Windows，纯标准库读法）。
+
+        定位走 `find_app_exe()`（#191）：5.13 起根目录的 `WorkBuddy.exe` 只是
+        启动器，版本资源要读 `versions/<ver>/WorkBuddy-app.exe`，否则会拿到
+        启动器的版本号（或空串，退化成兜底值）。
 
         不引入 pywin32 依赖：直接解析 PE 资源太复杂，这里用最稳的
         `powershell` 调用会拖慢启动，所以优先用 `ctypes` 的
@@ -653,10 +782,8 @@ class _WorkBuddyInstall:
         """
         if install_dir is None or os.name != "nt":
             return ""
-        exe = install_dir / "WorkBuddy.exe"
-        if not exe.is_file():
-            exe = install_dir / "CodeBuddy.exe"
-        if not exe.is_file():
+        exe = find_app_exe(install_dir)
+        if exe is None:
             return ""
         try:
             import ctypes
@@ -811,12 +938,14 @@ class _WorkBuddyInstall:
                            "请选择安装根目录（例如 D:\\WorkBuddy）"),
             }
 
-        asar = base.joinpath(*_ASAR_REL)
-        unpacked = base.joinpath(*_UNPACKED_REL)
+        res = layout_resources(base)
+        asar = (res / _ASAR_REL[1]) if res else base.joinpath(*_ASAR_REL)
+        unpacked = (res / _UNPACKED_REL[1]) if res else base.joinpath(*_UNPACKED_REL)
         try:
             size = asar.stat().st_size
         except OSError:
             size = 0
+        marker = find_app_exe(base)
         return {
             "ok": True,
             "input": str(p),
@@ -824,8 +953,8 @@ class _WorkBuddyInstall:
             "asar": str(asar),
             "asar_size": size,
             "unpacked": str(unpacked) if unpacked.is_dir() else None,
-            "marker": str(base / "WorkBuddy.exe")
-                      if (base / "WorkBuddy.exe").is_file() else None,
+            # 5.13 的主程序在 versions/<ver>/ 里，别再只认根目录的 WorkBuddy.exe（#191）
+            "marker": str(marker) if marker else None,
         }
 
     def describe_paths(self) -> dict:
@@ -932,11 +1061,7 @@ class _WorkBuddyInstall:
                     "reason": "找不到 app.asar（" + self.describe() + "）"}
 
         try:
-            import sys
-            root = os.path.dirname(os.path.abspath(__file__))
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            from wb_asar import Asar
+            from admin.platform.workbuddy.core.wb_asar import Asar
             a = Asar(asar)
             stat = a.extract(dest, prefixes=prefixes, extensions=extensions,
                              overwrite=force, progress=progress)
@@ -1071,4 +1196,5 @@ __all__ = [
     "DEFAULT_DESKTOP_VERSION", "DEFAULT_CLI_VERSION", "DEFAULT_TURING_CHANNEL_ID",
     "DEFAULT_TURING_PRODUCT_NAME", "DEFAULT_COMMIT", "DEFAULT_RELEASE_DATE_MS",
     "expand_path", "normalize_install_dir",
+    "layout_resources", "version_dirs", "find_app_exe",
 ]

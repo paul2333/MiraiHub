@@ -7,7 +7,7 @@ zero. The required fold target defaults to 90; the upstream budget is 100. Diagn
 counts and the legacy calls/assistant/both modes remain separate explicit APIs.
 
 Old eligible users and agent messages become complete original-object JSONL.
-The first user plus the latest K users (default 8) remain native. Agent ciphertext
+The first user plus the latest K users (default 4) remain native. Agent ciphertext
 is explicitly authorized for archival without modifying its value; reasoning,
 other opaque/rich payloads, pinned controls and references remain native.
 Calls/results are selected as dependency components but rendered by original
@@ -15,9 +15,9 @@ index, so user corrections and intervening native events never move.
 
 A normal quantized tool pass is followed by older eligible weighted components
 until the target is met or none remain. If protected items prevent reaching the
-target, the original history is returned with an explicit blocked result. Native
-compaction_trigger controls are exempt from the fold target but still obey the
-complete conversation budget of 100. No text clipping or fabricated tool result
+target, the original history is returned with an explicit blocked result. The exact
+primary compaction_trigger control is exempt from ordinary turn budgets, but still
+passes native shape, dependency, and reference validation before send. No text clipping or fabricated tool result
 is used to claim success. MODE_FILE supports both legacy mode text and a small,
 strictly validated {mode, turns, tail_users} live policy.
 
@@ -42,8 +42,6 @@ logger = logging.getLogger("admin.platform.xingchi.compaction")
 #: 网关策略硬限：按用户口径 100（超过 100 折到 <=100，目标 90 soft）。
 #: 注意：2026-12-03 直连探测 101 个纯 user / assistant / user+assistant
 #: 仍返回 200，说明“100”不是简单的总条数上限；这里按用户指定策略执行。
-#: 上游实测上限 105（106 个 function_call 触发 400「已回复 105 轮」）。
-#: 这里取 100 留 5 的余量，避免刚好卡在边界上被拒。
 UPSTREAM_CALL_LIMIT = 100
 GATEWAY_CALL_LIMIT = UPSTREAM_CALL_LIMIT
 UPSTREAM_TURN_LIMIT = UPSTREAM_CALL_LIMIT
@@ -77,31 +75,6 @@ _REQUIRES_OUTPUT = frozenset({
     "apply_patch_call", "computer_call",
 })
 _TEXT_PART_TYPES = frozenset({"text", "input_text", "output_text", "refusal"})
-
-#: 是否允许把工具调用/结果折成文本（默认**关**）。
-#: 折掉工具链后模型读不到自己的 tool_use / tool_result，会回
-#: 「当前无法执行本轮编译 / 我无法访问本地执行环境」—— 请求是 200、
-#: 模型也在正常回话，但它以为这一轮什么都没执行过，比明确报错更难查。
-#: 宁可让请求明确 400，也不要让模型带着失忆的历史继续干活。
-FOLD_TOOLS_ENV = "XINGCHI_FOLD_TOOLS"
-
-#: 是否沿用旧的「工具调用 + user + agent_message」预算口径（默认关）。
-#: 上游实测只数工具调用，旧口径更严，会在不该折的时候折、不该拒的时候拒。
-STRICT_BUDGET_ENV = "XINGCHI_STRICT_BUDGET"
-
-
-def _strict_budget_enabled() -> bool:
-    """旧预算口径开关。默认关（对齐上游：只数工具调用）。"""
-    raw = (os.environ.get(STRICT_BUDGET_ENV) or "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
-
-
-def fold_tools_enabled() -> bool:
-    """工具折叠总开关。默认关；传 1/true/yes/on 才允许折工具链。"""
-    raw = (os.environ.get(FOLD_TOOLS_ENV) or "").strip().lower()
-    return raw in {"1", "true", "yes", "on"}
-
-
 
 #: 表头不含任何会变的计数（写「共 N 回合」会让每次折叠都作废整个前缀）。
 _TRANSCRIPT_OPEN = "[历史转录 JSONL · 每行一个对象 · 原始角色结构已折叠]"
@@ -201,7 +174,7 @@ def env_turns() -> int:
 def env_tail_users() -> int:
     """Keep first native user plus latest K users; K=0 keeps only the first."""
     live = _live_policy().get("tail_users")
-    return live if live is not None else max(0, _env_int("XINGCHI_COMPACT_TAIL_USERS", 8))
+    return live if live is not None else max(0, _env_int("XINGCHI_COMPACT_TAIL_USERS", 4))
 
 
 def env_block_calls() -> int:
@@ -381,7 +354,123 @@ def is_pinned(item: Any) -> bool:
 
 
 def is_compaction_request(items: Any) -> bool:
-    return isinstance(items, list) and any(_type_of(it) in _SKIP_TYPES for it in items)
+    """Only the verified primary control bypasses ordinary folding policy."""
+    return isinstance(items, list) and any(_type_of(it) == "compaction_trigger" for it in items)
+
+
+# 控制项：工具定义与系统/开发者指令。Codex Desktop 把工具定义放在 input 里的
+# additional_tools 条目（role=developer）而不是顶层 tools；历史归档/收窄
+# 绝不能把这些条目移走，否则模型收到 200 却看不到任何终端工具。
+_ARCHIVE_CONTROL_TYPES = frozenset({
+    "additional_tools", "mcp_list_tools", "configuration_update",
+    "compaction", "context_compaction", "compaction_summary",
+})
+_ARCHIVE_CONTROL_ROLES = frozenset({"system", "developer"})
+
+ARCHIVE_HEADER = (
+    "EARLIER CONVERSATION — ORIGINAL RECORDS, NOT A SUMMARY\n"
+    "The next text part is a JSON array containing the earlier part of this same "
+    "conversation. Only its transport representation has changed. No original text "
+    "was summarized or intentionally omitted. Read it together with the subsequent "
+    "native messages as one continuous conversation, in array order."
+)
+
+
+def is_archive_control(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    return (_type_of(item) in _ARCHIVE_CONTROL_TYPES
+            or _role_of(item) in _ARCHIVE_CONTROL_ROLES)
+
+
+def _archive_readable(item: Any) -> Any:
+    if isinstance(item, dict) and item.get("type") == "reasoning" and "encrypted_content" in item:
+        return {k: v for k, v in item.items() if k != "encrypted_content"}
+    return item
+
+
+def _unpack_archive(item: Any):
+    if (isinstance(item, dict) and item.get("role") == "user"
+            and isinstance(item.get("content"), list) and len(item["content"]) >= 2
+            and isinstance(item["content"][0], dict)
+            and isinstance(item["content"][0].get("text"), str)
+            and item["content"][0]["text"].startswith(ARCHIVE_HEADER)
+            and isinstance(item["content"][1], dict)):
+        try:
+            arr = json.loads(item["content"][1].get("text") or "")
+            if isinstance(arr, list):
+                return arr
+        except Exception:
+            return None
+    return None
+
+
+def conservative_turn_load(items: Iterable[Any]) -> int:
+    """保守轮次估计：默认预算口径与模型片段数取大者（两者都不超过上限才安全）。"""
+    values = list(items or [])
+    return max(count_model_turns(values), count_model_runs(values))
+
+
+def _split_user_segments(items: list):
+    segments: list[list] = []
+    for item in items:
+        is_user = (isinstance(item, dict) and _role_of(item) == "user"
+                   and _type_of(item) in ("", "message"))
+        if is_user or not segments:
+            segments.append([item])
+        else:
+            segments[-1].append(item)
+    return segments
+
+
+def archive_oldest_segments(items: list, keep_turns: int, *, metric=None) -> tuple[list, int]:
+    """把最老的历史轮次原样归档成一条 JSON 文本 user 消息，近期原生轮次保留。
+
+    参考 magpie-plugin-xingchi 的归档折叠：不丢上下文、不丢控制项
+    （additional_tools / system / developer 永远原生保留）；重复归档时展开旧
+    归档合并，避免 JSON 层层嵌套。返回 (新 items, 归档的轮数)。
+    """
+    metric = metric or conservative_turn_load
+    if not isinstance(items, list) or keep_turns < 0:
+        return items, 0
+    if metric(items) <= keep_turns:
+        return items, 0
+    controls = [it for it in items if is_archive_control(it)]
+    rest = [it for it in items if not is_archive_control(it)]
+    previous_archive = []
+    if rest:
+        unpacked = _unpack_archive(rest[0])
+        if unpacked is not None:
+            previous_archive = unpacked
+            rest = rest[1:]
+    segments = _split_user_segments(rest)
+    if len(segments) <= 1:
+        return items, 0
+    tail = segments[-1]
+    head = segments[:-1]
+    probe_archive = {"type": "message", "role": "user",
+                     "content": [{"type": "input_text", "text": "archive"}]}
+    keep_from = 0
+    while keep_from < len(head):
+        remaining = head[keep_from:] + [tail]
+        flat = controls + [probe_archive] + [it for seg in remaining for it in seg]
+        if metric(flat) <= keep_turns:
+            break
+        keep_from += 1
+    if keep_from == 0:
+        return items, 0
+    archived = previous_archive + [
+        _archive_readable(it) for seg in head[:keep_from] for it in seg]
+    archive_msg = {
+        "type": "message",
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": ARCHIVE_HEADER},
+            {"type": "input_text", "text": json.dumps(archived, ensure_ascii=False)},
+        ],
+    }
+    kept = [it for seg in head[keep_from:] + [tail] for it in seg]
+    return controls + [archive_msg] + kept, keep_from
 
 
 def _unknown_types(items: Iterable[Any]) -> dict[str, int]:
@@ -423,20 +512,8 @@ def count_model_turns(items: Iterable[Any], *, mode: str | None = None,
     values = list(items or [])
     calls = count_tool_calls(values)
     if mode not in ("calls", "assistant", "both"):
-        # 2026-12-12 实测对齐：上游只数工具调用（105 个 OK、106 个 400
-        # 「已回复 105 轮」），user / assistant / reasoning / agent_message
-        # 全部不计数。
-        #
-        # 旧口径是「工具调用 + user + agent_message」，比上游严得多：
-        # 线上 calls=79 远未超限，加上 20 条 user 就撞到 100 被判 blocked
-        # （422），而请求本来能正常发出去。同一口径还会让网关在不该折的
-        # 时候折历史，把工具链折成文本导致模型失忆。
-        #
-        # 与上游一致后：不该折的不折，模型看得到完整工具链；真超限才折。
-        if _strict_budget_enabled():
-            return calls + sum(_role_of(item) == "user" for item in values) + sum(
-                _type_of(item) == "agent_message" for item in values)
-        return calls
+        return calls + sum(_role_of(item) == "user" for item in values) + sum(
+            _type_of(item) == "agent_message" for item in values)
     assistant = sum(_role_of(item) in _MODEL_ROLES and _type_of(item) != "function_call"
                     and not is_gateway_transcript(item) for item in values)
     if aggressive:
@@ -449,148 +526,6 @@ def count_model_turns(items: Iterable[Any], *, mode: str | None = None,
     if mode == "both":
         return calls + assistant
     return calls
-
-
-def drop_oldest_call_pairs(items: list, keep_calls: int) -> tuple[list, int]:
-    """超限时按时间顺序丢弃最早的 call/output 对，直到工具调用数 <= keep_calls。
-
-    为什么用「丢弃」而不是「折叠成文本」：
-    折叠会把 function_call / function_call_output 变成 transcript 里的一行文本，
-    模型读不到原生 tool_use / tool_result，就会回「我无法执行本轮编译」——
-    请求是 200、模型也在正常回话，但它以为这一轮什么都没执行过。
-
-    丢弃最早的整对 call+output：工具链结构完整（配对不破），模型能继续用
-    工具，只是丢失了早期上下文。这比「失忆」和「直接 422」都可用。
-
-    成对丢弃：call 与它的 output 一起删，不会留下悬空引用。
-    返回 (新 items, 丢弃的对数)。
-    """
-    if not isinstance(items, list) or keep_calls < 0:
-        return items, 0
-    if count_tool_calls(items) <= keep_calls:
-        return items, 0
-    dropped = 0
-    out: list = []
-    pending_call_ids: set[str] = set()
-    # 剩余可保留的 call 配额：一次算好、递减计数。
-    # 原来每轮都 count_tool_calls(out) 遍历整个已构建列表，是 O(n^2) ——
-    # 线上 items=740 时单次折叠就要算 740*740 次，把 2 核机器的 uvicorn
-    # 打到 108% CPU，请求排队到 900 秒超时。
-    remaining = keep_calls
-    for item in items:
-        typ = _type_of(item) if isinstance(item, dict) else ""
-        if _is_call_type(typ):
-            if remaining > 0:
-                remaining -= 1
-                out.append(item)
-                cid = str(item.get("call_id") or item.get("id") or "")
-                if cid:
-                    pending_call_ids.add(cid)
-            else:
-                dropped += 1
-            continue
-        if _is_output_type(typ):
-            cid = str(item.get("call_id") or "") if isinstance(item, dict) else ""
-            # output 只在它对应的 call 还在时才保留，避免悬空引用
-            if cid and cid not in pending_call_ids:
-                dropped += 1
-                continue
-            out.append(item)
-            continue
-        out.append(item)
-    return out, dropped
-
-
-def _upstream_turn_load(items) -> int:
-    """上游计数的口径：reasoning + 各类 *_call（实测上限 105）。
-
-    2026-12-12 控制变量实测（真实账号直打上游）：
-        R=98  C=22  sum=120  -> 400「已回复 105 轮」
-        R=98  C=7   sum=105  -> 200 OK
-        R=90  C=15  sum=105  -> 200 OK
-        R=0   C=105 sum=105  -> 200 OK
-        R=0   C=106 sum=106  -> 400
-    user / function_call_output / assistant 全部不计数。
-    """
-    load = 0
-    for item in items or []:
-        typ = _type_of(item) if isinstance(item, dict) else ""
-        if typ == "reasoning" or _is_call_type(typ):
-            load += 1
-    return load
-
-
-def drop_oldest_segments(items: list, keep_turns: int) -> tuple[list, int]:
-    """超限时按「轮」成段丢弃最早的历史，直到上游计数 <= keep_turns。
-
-    为什么必须成段丢，而不是只删 call 对：
-    只删 call 会造成比例失衡 —— 线上实测把 1445 个 call 砍到 100、却保留
-    全部 582 条 user 消息，模型看到几百条「用户要求了什么」却几乎没有对应
-    的工具执行，直接失忆，回「我无法操作代码 / goal」。
-
-    成段丢（一轮 = 一条 user 消息 + 它之后到下一条 user 之前的全部条目）
-    保持剩余部分的上下文连贯：user 与 tool 数量匹配，模型能理解自己做过什么。
-
-    最后一轮（当前请求所在的那一轮）永远保留 —— 丢了模型就不知道现在要干嘛。
-
-    返回 (新 items, 丢弃的轮数)。
-    """
-    if not isinstance(items, list) or keep_turns < 0:
-        return items, 0
-    if _upstream_turn_load(items) <= keep_turns:
-        return items, 0
-
-    # 分轮：role=user（或 type=message 且 role=user）开启新一轮
-    segments: list[list] = []
-    for item in items:
-        is_user = (isinstance(item, dict)
-                   and _role_of(item) == "user"
-                   and _type_of(item) in ("", "message"))
-        if is_user or not segments:
-            segments.append([item])
-        else:
-            segments[-1].append(item)
-
-    if len(segments) <= 1:
-        # 只有一轮：不能丢，否则模型看不到当前请求
-        return items, 0
-
-    # 最后一轮必须保留
-    tail = segments[-1]
-    head = segments[:-1]
-
-    # 从最早开始丢，直到总量达标
-    keep_from = 0
-    while keep_from < len(head):
-        remaining = head[keep_from:] + [tail]
-        flat = [it for seg in remaining for it in seg]
-        if _upstream_turn_load(flat) <= keep_turns:
-            break
-        keep_from += 1
-
-    kept = head[keep_from:] + [tail]
-    out = [it for seg in kept for it in seg]
-    return out, keep_from
-
-
-def count_upstream_turns(items) -> int:
-    """上游真正在数的那个口径：只数工具调用。
-
-    2026-12-11 控制变量实测（真实账号直打上游 /v1/responses）：
-      - 120 条 assistant 文本  -> 200 OK（不计数）
-      - 200 条 reasoning       -> 200 OK（不计数）
-      - 120 条 user 消息       -> 200 OK（不计数）
-      - 105 个 function_call   -> 200 OK
-      - 106 个 function_call   -> 400「当前会话模型已回复 105 轮」
-
-    上游只数工具调用，上限 105。count_model_turns 是网关自己的预算口径
-    （工具调用 + user + agent_message），拿它去对齐上游会误判：一条工具密集
-    的任务里 assistant 正文上百条，网关切到 79「轮」而工具调用一个没减，
-    上游照样 400，模型却因为历史被折掉而失忆。
-
-    发上游前的最终校验与折叠目标都应使用本函数。
-    """
-    return count_tool_calls(list(items or []))
 
 
 # ---------------------------------------------------------------------------
@@ -799,24 +734,6 @@ _ARCHIVE_RECOVERY_EXPANSIONS = 50_000
 _ARCHIVE_RECOVERY_BEAM = 8
 
 
-SHRINK_TAIL_ENV = "XINGCHI_SHRINK_TAIL"
-
-
-def _shrink_tail_enabled() -> bool:
-    """超限时是否允许收缩「原生尾巴」的保护范围再折一次（默认开）。
-
-    背景：tail_calls 默认保留最近 65 个工具调用的原生形状。但一条工具密集的
-    会话里，tail 保护 + 受保护条目本身就可能把轮次顶过 100，此时 compaction
-    只能报 protected_turns_exceed_limit —— 请求带着超限轮次发给上游，用户看到
-    400「当前会话模型已回复 100 轮」，任务直接卡死。
-
-    收缩只改「保留多少条原生尾巴」，折叠仍走原生配对校验（validate），
-    内容进 transcript 不丢。传 0/false/off/no 可回到旧行为（宁可 blocked）。
-    """
-    raw = (os.environ.get(SHRINK_TAIL_ENV) or "").strip().lower()
-    return raw not in {"0", "false", "off", "no"}
-
-
 def _bounded_archive_selection(items: list, units: list[dict], *,
                                minimum: int, maximum: int,
                                initial: set[int], states: dict[int, str],
@@ -830,32 +747,21 @@ def _bounded_archive_selection(items: list, units: list[dict], *,
     """
     if minimum < 0 or maximum < minimum:
         return None
-    # 成本表必须覆盖「initial ∪ 所有 unit 的索引」，且要容忍越界/缺失：
-    # initial（已折叠集合）与 states（由 units 构建）来源不同，历史上出现过
-    # initial 里有索引不在 states 里、或索引超出 items 长度的情况 ——
-    # 那会让 cost() 在 row_cost[i] 上 KeyError，把整条折叠链打断，
-    # 请求带着超限轮次发给上游，用户看到的就是 400「已回复 100 轮」。
-    # 这里宁可把这些索引当作 0 成本，也不能让折叠整体崩掉。
-    def _row_of(idx) -> int:
-        if not isinstance(idx, int) or idx < 0 or idx >= len(items):
-            return 0
-        row = _j({"event": "history_item", "index": idx,
-                  "state": states.get(idx, ""), "item": items[idx]})
-        return len(row) + 1  # the LF preceding every JSON record
-
     row_cost = {}
     for idx in initial | {i for unit in units for i in unit["items"]}:
-        row_cost[idx] = _row_of(idx)
-    if line_chars > 0 and any(row_cost.get(i, 0) - 1 > line_chars for i in initial):
+        row = _j({"event": "history_item", "index": idx,
+                  "state": states[idx], "item": items[idx]})
+        row_cost[idx] = len(row) + 1  # the LF preceding every JSON record
+    if line_chars > 0 and any(row_cost[i] - 1 > line_chars for i in initial):
         return None
     eligible = [unit for unit in units if line_chars <= 0 or all(
-        row_cost.get(i, 0) - 1 <= line_chars for i in unit["items"])]
+        row_cost[i] - 1 <= line_chars for i in unit["items"])]
 
     def cost(indices):
         ordered = sorted(indices)
         runs = sum(pos == 0 or idx != ordered[pos - 1] + 1
                    for pos, idx in enumerate(ordered))
-        return sum(row_cost.get(i, 0) for i in ordered) + runs * len(_TRANSCRIPT_OPEN)
+        return sum(row_cost[i] for i in ordered) + runs * len(_TRANSCRIPT_OPEN)
 
     # Common long histories need no combinatorial search. Seed with both
     # earliest safe units and low-character units, validating actual run cost.
@@ -894,7 +800,7 @@ def _bounded_archive_selection(items: list, units: list[dict], *,
                 combined = indices | frozenset(unit["items"])
                 # Even one envelope cannot fit this lower bound; adding
                 # further complete rows cannot repair it.
-                lower = sum(row_cost.get(i, 0) for i in combined) + (len(_TRANSCRIPT_OPEN) if combined else 0)
+                lower = sum(row_cost[i] for i in combined) + (len(_TRANSCRIPT_OPEN) if combined else 0)
                 if digest_chars > 0 and lower > digest_chars:
                     continue
                 additions.setdefault(new_amount, []).append((cost(combined), (*chosen, pos), combined))
@@ -1020,21 +926,12 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
     if is_compaction_request(items):
         stats["skipped"] = "compaction_trigger"
         stats["control_exempt"] = True
-        if count_model_turns(items, mode="turns") > hard_limit:
-            stats["blocked_reason"] = "compaction_trigger_exceeds_limit"
         return items, stats
     if max_calls <= 0:
         if turns_mode and before > hard_limit:
             stats["blocked_reason"] = "protected_turns_exceed_limit"
         return items, stats
     target_budget = min(max_calls, hard_limit) if turns_mode else max_calls
-    # 2026-12-12：软目标（默认 90）比上游硬限（实测 105）严，导致 calls=98
-    # 这种**上游能过**的请求被要求折到 90；而工具折叠默认关闭后折不动，
-    # 直接 422 step_quota_unavailable。已经在硬限内就原样放行 —— 上游只数
-    # 工具调用，98 < 105 完全合法。
-    if turns_mode and not _strict_budget_enabled() and before <= hard_limit:
-        stats.update(target=target_budget, hard_limit=hard_limit, target_unmet=False)
-        return items, stats
     try:
         step_turns = int(step_turns)
     except (TypeError, ValueError):
@@ -1086,37 +983,15 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
                                   "protected_turns_exceed_target"}
                 or any(unit["malformed"] for unit in all_units)):
             return None
-        plans = [(max_calls, block_calls, step_turns, tail_calls)]
+        # Retain the configured native user tail across every recovery plan.
+        # The bounded fallback may relax the tool-call tail, but it must not
+        # silently discard recent user turns.
+        plans = [(max_calls, block_calls, step_turns)]
         if before > hard_limit:
-            plans.append((hard_limit, 1, 0, tail_calls))
-            # 最近 tail 是「原生保留」的，但它本身就可能把轮次顶过上限：
-            # tail_calls 默认 65，再叠加受保护条目，一条工具密集的会话很容易
-            # 一折就还是 > hard_limit。这时**逐步收缩 tail** 再折一次 ——
-            # 收缩只影响「保留多少条原生尾巴」，折叠仍然走原生配对校验，
-            # 不会把工具链拆断，也不牺牲内容（进 transcript，不是丢弃）。
-            #
-            # 为什么不是回退 services.history.pack：那是 lossy 路径，项目
-            # 明确禁止（test_all_modes_guard_actual_asgi_send 里直接
-            # pytest.fail("lossy legacy pack") 钉死）。
-            # tail_calls >= len(items) 表示用户要求「全部原生保留」
-            # （test_switch_on_raises_before_sending_when_blocked 用 tail=1000
-            # 钉这条）：此时没有可收缩的余地，收缩就等于违背配置，直接不试。
-            # tail 的语义是「保留多少个**工具调用**的原生尾巴」，不是条目数。
-            # 当 tail_calls >= 实际工具调用数时，最近的回执全在保护范围内 ——
-            # 这时收缩就等于违背「不牺牲最近回执」的契约，直接不试
-            # （test_blocked_instead_of_sacrificing_recent_receipts 钉这条）。
-            if _shrink_tail_enabled() and count_tool_calls(items) > tail_calls:
-                # 下限是 16，**绝不降到 0**：最近的工具调用/结果一旦被折成
-                # 文本，模型就看不到原生 tool_use / tool_result，会认为这些
-                # 工具根本没执行过 —— 实测表现是「我无法在这一轮直接操作
-                # 工作区，因此没有修改或验证代码」，比报错更难查。
-                # 折不到就 blocked（明确失败），不要让模型带着失忆的历史干活。
-                for reduced in (tail_calls // 2, tail_calls // 4, 16):
-                    if 0 < reduced < tail_calls:
-                        plans.append((hard_limit, 1, 0, reduced))
-        for retry_target, retry_block, retry_step, retry_tail in plans:
+            plans.append((hard_limit, 1, 0))
+        for retry_target, retry_block, retry_step in plans:
             recovered, recovered_stats = fold_items(
-                items, max_calls=retry_target, tail_calls=retry_tail,
+                items, max_calls=retry_target, tail_calls=tail_calls,
                 block_calls=retry_block, digest_chars=digest_chars,
                 line_chars=line_chars, count_mode=mode, aggressive=aggressive,
                 tail_users=keep_users, step_turns=retry_step, hard_limit=hard_limit,
@@ -1286,14 +1161,6 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
         if (not flatten_all and not unit["malformed"]
                 and in_recent_tail(unit)):
             return False
-        # 工具链硬保护（默认开）：折掉 function_call / function_call_output
-        # 后模型读不到自己的 tool_use / tool_result，会回「当前无法执行本轮
-        # 编译」—— 请求是 200、模型也在正常回话，但它以为这一轮什么都没执行。
-        # 这里统一兜住**所有** take 路径（含 turns_mode 兜底与 step 之外的
-        # staircase），只在显式打开 XINGCHI_FOLD_TOOLS 时放行。
-        if (not fold_tools_enabled() and not unit["malformed"]
-                and carries_tool(unit)):
-            return False
         if id(unit) not in taken:
             taken.add(id(unit))
             folded.update(unit["items"])
@@ -1304,36 +1171,6 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
     # This explicit, zero-budget context is not a native tool receipt. Its
     # complete original object stays at the same position in the transcript,
     # even beyond the raw-turn frontier; it never consumes the step quota.
-    # 当前这一轮的边界：**最后一个 user 消息之后的所有条目都不许折**。
-    #
-    # 为什么必须这样：模型判断「我这一轮有没有工具可用」看的是原生
-    # tool_use / tool_result。一旦把当前轮的工具链折成文本，模型就读不到
-    # 自己的工具结果，表现为「我无法在这一轮直接操作工作区，因此没有修改或
-    # 验证代码」——请求还是 200，模型也在正常回话，只是它以为自己是白手起家。
-    # 这也符合 history.py 的安全边界：只能在 user 消息处切。
-    last_user_idx = -1
-    for _idx, _item in enumerate(items):
-        if _role_of(_item) == "user" and _type_of(_item) in ("", "message"):
-            last_user_idx = _idx
-
-    def after_last_user(unit) -> bool:
-        return any(idx > last_user_idx for idx in unit["items"])
-
-    def carries_tool(unit) -> bool:
-        """该 unit 是否含工具调用/工具结果。
-
-        **工具链永远不折**：模型判断「我这一轮有没有工具可用」看的是原生
-        tool_use / tool_result。一旦折成文本，模型就读不到自己的工具结果，
-        表现成「当前无法执行本轮编译 / 我无法访问本地执行环境」——请求还是
-        200，模型也在正常回话，只是它以为自己是白手起家。
-        宁可折不动时明确 blocked，也不要让模型带着失忆的历史干活。
-        """
-        for idx in unit["items"]:
-            typ = _type_of(items[idx]) if 0 <= idx < len(items) else ""
-            if _is_call_type(typ) or _is_output_type(typ):
-                return True
-        return False
-
     for unit in units:
         if unit["state"] == "standalone_agent_context":
             take(unit)
@@ -1345,30 +1182,16 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
             if unit["malformed"] or (flatten_all and (unit["weight"] if turns_mode else unit["calls"])):
                 take(unit)
     if _budget_aware:
-        base = [unit for unit in units if unit["weight"] > 0
-                and id(unit) not in taken and not unit["malformed"]
-                and not in_recent_tail(unit)
-                and (step_mode or last_user_idx <= 0 or not after_last_user(unit))]
+        candidates = [unit for unit in units if unit["weight"] > 0
+                      and id(unit) not in taken and not unit["malformed"]
+                      and not in_recent_tail(unit)]
         required = step_quota if step_mode else max(0, before - removed_budget - target_budget)
+        maximum = required if step_mode else required + max(
+            (unit["weight"] for unit in candidates), default=1) - 1
         selection_states = {idx: unit["state"] for unit in units for idx in unit["items"]}
-
-        def _select(pool):
-            if not pool:
-                return None
-            mx = required if step_mode else required + max(
-                (unit["weight"] for unit in pool), default=1) - 1
-            return _bounded_archive_selection(
-                items, pool, minimum=required, maximum=mx, initial=folded,
-                states=selection_states, line_chars=line_chars, digest_chars=digest_chars)
-
-        # 两级候选：先只折「不含工具」的 unit —— 模型判断自己有没有工具可用看的是
-        # 原生 tool_use / tool_result，折掉就会说「当前无法执行本轮编译」。
-        # 折不下来再退回含工具的 unit：宁可让模型历史变文本，也别把请求直接拒掉。
-        selected = _select([u for u in base if not carries_tool(u)])
-        if selected is None and fold_tools_enabled():
-            # 默认不走这一级：折工具 = 模型失忆。只有显式打开
-            # XINGCHI_FOLD_TOOLS 才允许拿「历史变文本」换「请求不被拒」。
-            selected = _select(base)
+        selected = _bounded_archive_selection(
+            items, candidates, minimum=required, maximum=maximum, initial=folded,
+            states=selection_states, line_chars=line_chars, digest_chars=digest_chars)
         if selected is None:
             return (step_unavailable("step_quota_unavailable") if step_mode else blocked(
                 "protected_turns_exceed_limit" if before > hard_limit else "protected_turns_exceed_target"))
@@ -1380,9 +1203,7 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
         candidates = [unit for unit in units if unit["weight"] > 0
                       and all(idx < step_prefix_end for idx in unit["items"])
                       and not unit["malformed"]
-                      and not in_recent_tail(unit)
-                      and (step_mode or last_user_idx <= 0 or not after_last_user(unit))
-                      and (fold_tools_enabled() or not carries_tool(unit))]
+                      and not in_recent_tail(unit)]
         reachable = {0: []}
         for unit in candidates:
             weight = unit["weight"]
@@ -1449,9 +1270,6 @@ def fold_items(items: Any, *, max_calls: int, tail_calls: int = 70,
         return (step_unavailable("digest_budget_exceeded") if step_mode
                 else blocked("digest_budget_exceeded"))
     after = count_model_turns(out, mode=mode, aggressive=aggressive)
-    if folded:
-        logger.info("星驰折叠：轮次 %d→%d（硬限 %d / 目标 %d），折 %d 条 / %d 个工具调用",
-                    before, after, hard_limit, target_budget, len(taken), folded_calls)
     hard_fallback = turns_mode and before > hard_limit and target_budget < after <= hard_limit
     if turns_mode and after > hard_limit:
         return blocked("protected_turns_exceed_limit", after)

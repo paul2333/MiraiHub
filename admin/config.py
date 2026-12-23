@@ -29,7 +29,8 @@ _IS_PROD = _APP_ENV == "prod"
 
 
 class Settings:
-    LOG_REQUEST_PAYLOAD = os.getenv("ADMIN_LOG_REQUEST_PAYLOAD", "0") == "1"
+    # Diagnostic capture is opt-in for this process lifetime only.
+    LOG_REQUEST_PAYLOAD = False
     PAYLOAD_MAX_MB = max(1, min(8, int(os.getenv("ADMIN_LOG_PAYLOAD_MAX_MB", "8"))))
     # Admission waits are short; inference also has an absolute end-to-end deadline.
     GATEWAY_WAIT_TIMEOUT = max(0.0, min(30.0, float(os.getenv("ADMIN_GATEWAY_WAIT_TIMEOUT", "15"))))
@@ -108,11 +109,14 @@ class Settings:
     # 后端（CodeBuddy / WorkBuddy）
     BACKEND = os.getenv("ADMIN_BACKEND", "https://copilot.tencent.com")
 
-    # 本机 WorkBuddy/CodeBuddy 桌面端登录态目录（用于「扫描本机 / 注入切换」）
-    CLIENT_AUTH_DIR = os.getenv(
-        "ADMIN_CLIENT_AUTH_DIR",
-        r"%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth",
-    )
+    # 本机 WorkBuddy/CodeBuddy 桌面端登录态目录（用于「扫描本机 / 注入切换」）。
+    #
+    # **留空 = 自动探测**，别在这里写死默认路径：5.13 起当前登录态搬到了
+    # `%USERPROFILE%\.workbuddy\auth`，旧版的
+    # `%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth` 只作为回退（#191）。
+    # 探测逻辑只有一份，见 `admin/client_paths.py`；消费方一律调
+    # `admin.client_paths.auth_dir()`，不要再各自兜底。
+    CLIENT_AUTH_DIR = os.getenv("ADMIN_CLIENT_AUTH_DIR", "").strip()
 
     # 管理后台登录
     #
@@ -323,13 +327,81 @@ class Settings:
     #: 该后端无此模型（code 11102）的负缓存 TTL（秒）。重试无意义，只能换模型/换号。
     MODEL_BLOCK_SECONDS = int(os.getenv("ADMIN_POOL_MODEL_BLOCK", "21600"))
     #: token 保活定时任务的整点（本地时区）。留空则用默认 [22]。
+    #:
+    #: 只在「每天整点」的旧节奏下生效（见 KEEPALIVE_INTERVAL_MINUTES）。
     _raw_keepalive = os.getenv("ADMIN_KEEPALIVE_HOURS", "22")
     KEEPALIVE_HOURS = [int(x) for x in _raw_keepalive.replace("，", ",").split(",")
                        if x.strip().isdigit()] or [22]
+    #: token 保活的默认实际执行间隔（分钟）。0 = 回到「每天在 KEEPALIVE_HOURS 整点」。
+    #:
+    #: ## 为什么默认是 4 小时（#190）
+    #:
+    #: `preset` 模式下 `next_run_at()` 对保活只认 `_next_keepalive_at()` 的整点
+    #: 预设，`interval_minutes` 根本不参与计算 —— 界面上把 1440 改成 120，实际
+    #: 仍然一天只跑一次（#190 报的就是这个）。
+    #:
+    #: 而部署观测里，低流量账号从最后一次成功上游活动到
+    #: `refresh token revoked`（code 12153）只有 5.2~6.0 小时；
+    #: 「每天一次」的空档（23~24 小时）远长于这个窗口，凭证被吊销只是时间问题。
+    #: 240 分钟把空档压到 4 小时（含 ±7 分钟抖动），短于观测到的失效窗口。
+    #:
+    #: 想保留「夜里一个整点」的老节奏：设 0。
+    _raw_keepalive_interval = os.getenv("ADMIN_KEEPALIVE_INTERVAL_MINUTES", "240").strip()
+    try:
+        KEEPALIVE_INTERVAL_MINUTES = int(_raw_keepalive_interval)
+    except ValueError:
+        KEEPALIVE_INTERVAL_MINUTES = 240
     #: token 保活是否启用。
     KEEPALIVE_ENABLED = os.getenv("ADMIN_KEEPALIVE_ENABLED", "1") != "0"
     #: 保活/批量任务里账号之间的最小间隔（秒），避免批量请求被识别为机器行为。
     KEEPALIVE_ACCOUNT_GAP = float(os.getenv("ADMIN_KEEPALIVE_ACCOUNT_GAP", "0.8"))
+
+    # ---------- 保活节奏：轮换 vs 探活（issue #296） ----------
+    #
+    # 为什么要把「轮换」和「探活」拆开：
+    #
+    #   原实现每轮无条件 `_refresh()`。默认 240 分钟一轮 → **每号每天 6 次**
+    #   refreshToken 轮换；而官方客户端是按 ~24 小时固定节奏刷的。多出来的
+    #   那几次既不延长任何有效期，又给「同一出口 IP 上一批号整齐轮换」这个
+    #   时间形状添了 6 倍样本。issue #296 里 12 个号同一分钟登录、同一天被
+    #   一起清退，时间相关性正是最容易被聚类的信号。
+    #
+    #   参考实现（workbuddy2api-panel）用 `KeepaliveRefreshWindow` 做同一件事：
+    #   排程到点只刷「剩余寿命 ≤ 7 天」的号。这里换成时间维度，语义等价：
+    #   **至少隔 N 小时才轮换一次，中间的轮次只做可信探针**
+    #   （`fetch_balance` / 账号信息）—— 同样打上游、同样让会话保持活跃，
+    #   但不动 refreshToken。手动「立即保活」永远轮换，不受节流影响。
+    #: 两次真正轮换之间的最小间隔（小时）。0 = 每轮都轮换（旧行为）。
+    KEEPALIVE_ROTATE_MIN_HOURS = float(os.getenv("ADMIN_KEEPALIVE_ROTATE_MIN_HOURS", "12"))
+
+    #: 保活账号级摊开窗口（分钟）。0 = 关闭（按 id 顺序连续跑）。
+    #:
+    #: 为什么默认 20 而不是 0：全池按 id 秒级排过去，在上游看是一条单调递增
+    #: 的突发（1000 号 × 0.8s ≈ 13 分钟、每天 6 轮，每个号都在同一相对位置）。
+    #: 摊开之后各号落在窗口内自己的哈希偏移上，跨天换位。算法与参考实现的
+    #: `scheduler/spread.go` 同构，见 `admin/keepalive_spread.py`。
+    #:
+    #: 注意窗口是**真的在调度线程里等**（本仓库的任务派发是单线程顺序执行），
+    #: 所以别设成几小时：那会把同轮其它定时任务一起拖住。20 分钟是
+    #: 「散得开」与「不堵住签到/余额」之间的折中；池子几千号就调到 60。
+    KEEPALIVE_SPREAD_MINUTES = int(os.getenv("ADMIN_KEEPALIVE_SPREAD_MINUTES", "20"))
+
+    #: 摊开时同批账号的最小间距（秒）。0 = 只做随机，不保证间距。
+    KEEPALIVE_SPREAD_MIN_GAP_SECONDS = int(
+        os.getenv("ADMIN_KEEPALIVE_SPREAD_MIN_GAP_SECONDS", "30"))
+
+    #: jar（登录 cookie）探活的最小间隔（小时）。0 = 每轮都探。
+    #:
+    #: jar 只有被用到才知道死没死。定期让授权链跑一遍，既验证「还能不能自动
+    #: 重登」，也把服务端滚动过的会话 cookie 回存 —— 这才是「jar 保活」的实际
+    #: 内容。不做这件事的后果是：jar 只在救火时被翻出来一次，而那时它已经死了。
+    JAR_PROBE_MIN_HOURS = float(os.getenv("ADMIN_JAR_PROBE_MIN_HOURS", "12"))
+
+    #: jar 重登任务的摊开窗口（分钟）。0 = 关闭。
+    #:
+    #: 同样是在调度线程里等，别设太大：jar 任务本身一轮可能要好几分钟
+    #: （每个号一次授权链），再叠几十分钟摊开会把同轮其它任务推后。
+    JAR_PROBE_SPREAD_MINUTES = int(os.getenv("ADMIN_JAR_PROBE_SPREAD_MINUTES", "15"))
     #: 续期窗口兜底刷新（秒）。0 表示关闭这个兜底。
     #:
     #: 存在理由：保活是「每天一个整点」的预设节奏，只要那一刻服务不在线
@@ -370,6 +442,31 @@ class Settings:
     #: 连接池等待超时（秒）：池子饱和就快速失败，交给上层退避，而不是无限排队。
     STREAM_POOL_TIMEOUT = float(os.getenv("ADMIN_STREAM_POOL_TIMEOUT", "20"))
 
+    # ---------- 定时任务进程与关停节奏 ----------
+    #
+    # 这几项原来是散落的 `os.getenv`，只能在 `.env` 里调；打包成 EXE/APK 之后
+    # 用户根本没有可编辑的 .env。收进 Settings 之后，后台「设置 → 运行配置」
+    # 就能直接改（见 admin/runtime_settings.py 的 CATALOG）。
+    #
+    # 读取顺序统一为「运行时覆盖 → 环境变量 → 代码默认值」：
+    # `apply_overrides()` 把面板保存的值 setattr 到本单例；没覆盖时就是下面
+    # 解析 .env 得到的值。所以老部署继续在 .env 里调也完全不受影响。
+    #
+    #: 进程内定时调度：auto=有独立调度进程就让位 / 0=对话专用 / 1=强制跑。
+    SCHEDULER_INPROC = (os.getenv("WB_SCHEDULER_INPROC", "auto") or "auto").strip().lower()
+
+    #: 关闭时等待在途工作归零的上限（秒），0 = 不限时。
+    SHUTDOWN_DRAIN_TIMEOUT = float(os.getenv("ADMIN_SHUTDOWN_DRAIN_TIMEOUT", "15"))
+
+    #: uvicorn 关停时等「连接都关完」的上限（秒），0 = 不等。
+    SHUTDOWN_GRACE = int(float(os.getenv("WB_SHUTDOWN_GRACE", "10") or 10))
+
+    #: 停止受理后，排空多久还不归零就强制收尾（秒），0 = 永远等。
+    STOP_WATCHDOG = float(os.getenv("WB_STOP_WATCHDOG", "30"))
+
+    #: 排空进度日志间隔（秒），0 = 不打印。
+    DRAIN_PROGRESS = float(os.getenv("WB_DRAIN_PROGRESS", "5"))
+
     # 登录防爆破：三个维度各自计数，任一到阈值即锁该维度（见 admin/ratelimit.py）
     #   * (IP, 用户名) 对 —— 主维度：攻击者只锁「他的 IP × 他猜的用户名」；
     #   * 同 IP 全局 —— 上限更高，兜住「换用户名撒网」的爆破总量；
@@ -390,6 +487,20 @@ class Settings:
     BAN_RECHECK_MIN_INTERVAL = int(os.getenv("ADMIN_BAN_RECHECK_MIN_INTERVAL", "1800"))
     #: 复核退避封顶（秒）。持续 11140 的号最长 6 小时探一次，不再更密。
     BAN_RECHECK_MAX_INTERVAL = int(os.getenv("ADMIN_BAN_RECHECK_MAX_INTERVAL", "21600"))
+
+    #: 是否把「jar 重登」排进默认定时任务（issue #196）。
+    #:
+    #: 这个 runner 一直都在 `TASK_RUNNERS` 里，但从来没有人给它播种一条
+    #: `schedules` 行 —— 于是全新安装和升级上来的库里
+    #: `SELECT count(*) FROM schedules WHERE task='jar_relogin'` 恒为 0，
+    #: 功能写好等于没接线。默认开启；关掉后只保留后台手动触发能力。
+    JAR_RELOGIN_ENABLED = os.getenv("ADMIN_JAR_RELOGIN_ENABLED", "1") != "0"
+    #: jar 重登任务的默认周期（分钟）。与 `_JAR_RELOGIN_MIN_INTERVAL`（6h）对齐：
+    #: 跑得比单号退避更密只是空转，并不会让号恢复得更快。
+    JAR_RELOGIN_INTERVAL_MINUTES = int(os.getenv("ADMIN_JAR_RELOGIN_INTERVAL_MINUTES", "360"))
+    #: 保活逐号历史保留多少轮。只用来看「连续几轮到底发生了什么」，
+    #: 不承担审计职责，所以按轮数而不是按天数控制体积（issue #196 D）。
+    KEEPALIVE_HISTORY_ROUNDS = int(os.getenv("ADMIN_KEEPALIVE_HISTORY_ROUNDS", "20"))
 
     #: 11140（临时风控）的账号冷却时长（分钟）。
     #:

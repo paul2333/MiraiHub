@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
 
 from admin import agent as agent_meta
-from admin import media_service
+from admin import media_service, sse_frames
 from admin.db import SessionLocal, get_db
 from admin.models import Account, AgentAsset, AgentConversation, ApiKey, ModelConfig, UsageLog
 from admin.request_scheduling import release_connection
@@ -482,19 +482,21 @@ async def _stream_chat(db, key: ApiKey, body: dict, on_delta=None) -> dict:
                         proxy._apply_account_policy(db, acc, kind, response.status_code, detail,
                                                     model=model)
                         continue
-                    buffer = ''
+                    # 分帧走 `admin.sse_frames.FrameBuffer`：整块只扫一遍，
+                    # 每帧复制的是帧本身，不是剩余的整段缓冲区
+                    # （旧写法在「一块里几千帧」时是平方级的字符串拷贝）。
+                    frames = sse_frames.FrameBuffer()
                     async for piece in response.aiter_text():
-                        buffer += piece
                         total += len(piece)
                         if total > 4_000_000:
                             raise RuntimeError('模型响应超过 4 MB 上限')
-                        while '\n\n' in buffer:
-                            event, buffer = buffer.split('\n\n', 1)
-                            chunks.append(event + '\n\n')
+                        for event in frames.feed(piece):
+                            chunks.append(event)
                             _emit_delta(event, deliver)
-            if buffer.strip():
-                chunks.append(buffer + '\n\n')
-                _emit_delta(buffer, deliver)
+                    tail = frames.flush()
+                    if tail:
+                        chunks.append(tail)
+                        _emit_delta(tail, deliver)
             text = ''.join(chunks)
             if proxy._looks_like_inband_error(text):
                 last = text[:200]

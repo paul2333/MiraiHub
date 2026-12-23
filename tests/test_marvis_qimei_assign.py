@@ -284,17 +284,33 @@ class QimeiAssignTest(unittest.TestCase):
                 self.assertEqual(self._snapshot(directory), before)
 
 
-    def test_inprocess_generator_requires_switch_and_config(self):
+    def test_inprocess_generator_enabled_by_default_and_requires_config(self):
         mac = "02:11:22:33:44:55"
-        with patch.dict(os.environ, {qa.INPROCESS_ENV: "1"}):
+        with patch.dict(os.environ, {qa.INPROCESS_ENV: "1",
+                                     "QIMEI_PYTHON_GENERATOR_ENABLED": "0"}):
             with self.assertRaises(qa.QimeiGenError) as ctx:
                 qa.generate_real_qimei(mac=mac)
-        self.assertIn("QIMEI_PYTHON_GENERATOR_ENABLED", str(ctx.exception))
+        self.assertIn("显式禁用", str(ctx.exception))
         with patch.dict(os.environ, {qa.INPROCESS_ENV: "1",
                                      "QIMEI_PYTHON_GENERATOR_ENABLED": "1"}):
             with self.assertRaises(qa.QimeiGenError) as ctx2:
                 qa.generate_real_qimei(mac=mac)
         self.assertIn("QIMEI_PYTHON_GENERATOR_CONFIG", str(ctx2.exception))
+
+    def test_default_route_and_existing_python_command_use_inprocess(self):
+        mac = "02:11:22:33:44:55"
+        for command in ("", str(Path(qa.__file__).with_name("qimei_generate.py"))):
+            with self.subTest(command=command), patch.dict(os.environ, {
+                qa.INPROCESS_ENV: "", "QIMEI_GEN_URL": "", "QIMEI_GEN_CMD": command
+            }), patch.object(qa, "_inprocess_generate", return_value=NEW_Q) as generate:
+                self.assertEqual(qa.generate_real_qimei(mac=mac), NEW_Q)
+                generate.assert_called_once_with(mac)
+
+    def test_explicit_http_route_still_overrides_default(self):
+        with patch.dict(os.environ, {"QIMEI_GEN_URL": "http://generator.invalid/qimei"}), \
+                patch.object(qa, "_http_generate", return_value=NEW_Q) as generate:
+            self.assertEqual(qa.generate_real_qimei(mac="02:11:22:33:44:55"), NEW_Q)
+            generate.assert_called_once()
 
     def test_inprocess_generator_fails_before_the_command_path(self):
         """开关打开时必须在「找不到命令」之前就报配置问题，不能回落到子进程。"""

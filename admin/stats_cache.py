@@ -33,7 +33,7 @@ _DEFAULT_TTL = 5.0
 #: L2（Redis）TTL 上限：观测数据宁可短，防「重启后读到 2 分钟前的旧数」
 _REDIS_TTL_CAP = 120.0
 #: 单飞等待上限（leader 的 SQL 本身受请求超时约束，这是兜底）
-_INFLIGHT_WAIT = 30.0
+_INFLIGHT_WAIT = 5.0
 
 _l1: "OrderedDict[tuple, tuple[float, object]]" = OrderedDict()
 _l1_lock = threading.Lock()
@@ -165,8 +165,8 @@ def cache_put(key, value, ttl=None):
 def cached(key, compute, ttl=None):
     """单飞 + 两级缓存地跑一次聚合。
 
-    ``compute`` 在调用方会话上执行纯 SQL 工作；leader 失败时后来者
-    自行重算（等待超时或拿到空结果都会落到这条路径）。
+    ``compute`` 在调用方会话上执行纯 SQL 工作；leader 失败时重新选出一个
+    计算者。等待超时返回繁忙，避免慢查询被所有等待者重复执行。
     """
     hit = _l1_get(key)
     if hit is not None:
@@ -180,11 +180,15 @@ def cached(key, compute, ttl=None):
         if leader:
             pending = _inflight[key] = threading.Event()
     if not leader:
-        pending.wait(timeout=_INFLIGHT_WAIT)
+        if not pending.wait(timeout=_INFLIGHT_WAIT):
+            from fastapi import HTTPException
+            raise HTTPException(503, "统计查询繁忙，请稍后重试",
+                                headers={"Retry-After": "2"})
         hit = _l1_get(key)
         if hit is not None:
             return hit
-        # leader 失败/超时：自己算，不再排队
+        # Failed leader: elect one replacement, never let every waiter rescan.
+        return cached(key, compute, ttl)
     try:
         value = _normalize(compute())
         ttl = _DEFAULT_TTL if ttl is None else float(ttl)

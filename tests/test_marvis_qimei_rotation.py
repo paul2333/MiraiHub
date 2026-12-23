@@ -5,6 +5,7 @@ import contextlib
 import datetime as dt
 import importlib.util
 import io
+import importlib
 import json
 import logging
 import os
@@ -13,6 +14,8 @@ import sys
 import tempfile
 import threading
 import types
+import urllib.error
+from unittest import mock
 
 import pytest
 
@@ -74,6 +77,105 @@ def _api(qa, name):
     function = getattr(qa, name, None)
     assert callable(function), "snapshot-only QIMEI rotation API is not implemented"
     return function
+
+
+@pytest.mark.parametrize("backend", ["", "local"])
+def test_default_signer_uses_python_and_bound_qimei(rotation, monkeypatch, backend):
+    prefix = rotation.qa.__package__
+    signer = importlib.import_module(prefix + ".uskey_signer")
+    local = importlib.import_module(prefix + ".uskey_local")
+    remote = importlib.import_module(prefix + ".uskey_remote")
+    monkeypatch.setenv("MARVIS_USKEY_BACKEND", backend)
+    monkeypatch.setattr(remote, "sign", lambda *_: pytest.fail("unexpected remote signer"))
+    monkeypatch.setattr(type(signer._beacon), "sign", lambda *_: pytest.fail("unexpected DLL signer"))
+    value = signer.sign_for("test", "synthetic-bus-info", A, device_qimei=Q2, dev18=b"x" * 18)
+    tlv = local.decode_uskey(value)["tlv"]
+    for offset in (local.OFF_QIMEI1, local.OFF_QIMEI2):
+        assert tlv[offset:offset + 18].hex() == Q2
+
+
+@pytest.mark.parametrize("snapshot", [True, False])
+def test_503_recovery_reuses_concurrent_replacement(rotation, monkeypatch, snapshot):
+    if snapshot:
+        rotation.write()
+    else:
+        monkeypatch.setenv("QIMEI_SNAPSHOT_PATH", "")
+        root = rotation.root / "legacy"
+        root.mkdir()
+        monkeypatch.setenv("QIMEI_STATE_DIR", str(root))
+        (root / "qimei_table.json").write_text(json.dumps({A: Q1, B: Q1}))
+        (root / "qimei_pool.json").write_text(json.dumps({Q1: _entry(A, B)}))
+    generate = mock.Mock(return_value=Q2)
+    for expected_rotated in (1, 0):
+        report = rotation.qa.refresh_after_503(A, expected_qimei=Q1, generator=generate)
+        assert report == {"qimei36": Q2, "rotated": expected_rotated}
+    generate.assert_called_once()
+    assert rotation.uskey.qimei_for(A) == Q2
+    assert rotation.uskey.qimei_for(B) == Q1
+
+
+@pytest.mark.parametrize("repeat_503,fail_generation,network_fallback",
+                         [(False, False, False), (True, False, False),
+                          (False, True, False), (True, False, True)])
+def test_chat_503_replaces_qimei_and_resigns_once(rotation, monkeypatch, repeat_503, fail_generation, network_fallback):
+    rotation.write()
+    prefix = rotation.qa.__package__
+    client = importlib.import_module(prefix + ".client")
+    local = importlib.import_module(prefix + ".uskey_local")
+    proxy = "http://egress.invalid:8080"
+    monkeypatch.setattr(client, "_egress_proxy", lambda *_: proxy)
+    monkeypatch.setattr(client, "conversation_id_for", lambda *_: "stable-conversation")
+    monkeypatch.setattr(client, "note_sentinel", lambda *_, **__: None)
+    generate = mock.Mock(side_effect=RuntimeError("synthetic failure")) if fail_generation else mock.Mock(return_value=Q2)
+    monkeypatch.setattr(rotation.qa, "generate_real_qimei", generate)
+    response = mock.Mock()
+    response.headers = {"content-type": "text/event-stream"}
+    sent = []
+    errors = []
+
+    def send(request, **kwargs):
+        sent.append((request, client._EGRESS_VAR.get()))
+        if network_fallback and len(sent) == 2:
+            raise urllib.error.URLError("synthetic egress failure")
+        if len(sent) == 1 or repeat_503:
+            error = urllib.error.HTTPError(request.full_url, 503, "Unavailable", {},
+                                           io.BytesIO(b"synthetic unavailable"))
+            errors.append(error)
+            raise error
+        return response
+
+    opener = mock.Mock()
+    opener.open.side_effect = send
+    monkeypatch.setattr(client, "_opener", lambda: opener)
+    credential = {"openid": A, "guid": "synthetic-guid", "access_token": "synthetic"}
+    body = {"model": "main-auto", "stream": True, "messages": []}
+    if repeat_503 or fail_generation:
+        with pytest.raises(client.UpstreamError) as caught:
+            client.open_chat_stream(credential, "cn", body, account_id=17)
+        assert caught.value.status == 503
+    else:
+        assert client.open_chat_stream(credential, "cn", body, account_id=17) is response
+    assert len(sent) == (1 if fail_generation else 3 if network_fallback else 2)
+    assert all(error.closed for error in errors)
+    generate.assert_called_once()
+    exts, headers = [], []
+    for index, (request, bound_proxy) in enumerate(sent):
+        assert bound_proxy == ("" if network_fallback and index == 2 else proxy)
+        assert json.loads(request.data) == body
+        header = {key.lower(): value for key, value in request.header_items()}
+        ext = json.loads(header["ual-access-marvisext"])
+        expected = Q1 if index == 0 else Q2
+        assert ext["qimei36"] == expected
+        tlv = local.decode_uskey(ext["uskey"])["tlv"]
+        for offset in (local.OFF_QIMEI1, local.OFF_QIMEI2):
+            assert tlv[offset:offset + 18].hex() == expected
+        headers.append(header)
+        exts.append(ext)
+    if len(sent) == 2:
+        assert exts[0]["nonce"] != exts[1]["nonce"]
+        assert headers[0]["marvis-response-id"] != headers[1]["marvis-response-id"]
+        assert headers[0]["marvis-conversation-id"] == headers[1]["marvis-conversation-id"]
+    assert rotation.uskey.qimei_for(A) == (Q1 if fail_generation else Q2)
 
 
 def test_single_rotation_preserves_shared_owner_and_old_metadata_and_reloads_lookup(rotation, monkeypatch):

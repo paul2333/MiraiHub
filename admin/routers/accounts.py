@@ -207,6 +207,10 @@ class ExportAsyncIn(BaseModel):
     #: limit=片大小）—— 号池几十万条时一片一片导，不把导出队列堵死。
     offset: int = 0
 
+    @validator('format', pre=True)
+    def _legacy_raw_format(cls, value):
+        return 'backup' if value == 'raw' else value
+
 
 class ImportAsyncIn(BaseModel):
     """异步导入请求（替代同步 /batch 与平台 import-batch，带进度条）。"""
@@ -498,19 +502,22 @@ def export_accounts_async(body: ExportAsyncIn, request: Request = None,
                 # 分窗口读，避免一次把全量 Account 行（含 auth_json 大字段）加载进内存
                 for start in range(0, total, 500):
                     chunk = ids[start:start + 500]
-                    rows = db2.query(Account).filter(Account.id.in_(chunk)).all()
+                    rows = db2.query(Account).filter(Account.id.in_(chunk)).order_by(Account.id).all()
+                    skipped += len(chunk) - len(rows)
                     for a in rows:
                         raw = (a.auth_json or "").strip()
                         if not raw:
                             skipped += 1
                             continue
                         try:
-                            json.loads(raw)
+                            parsed = json.loads(raw)
                         except Exception:
                             skipped += 1
                             continue
-                        line = raw
-                        if body.format == "client":
+                        # JSONL requires one physical line per record; Python
+                        # keeps large integer UIDs exact during serialization.
+                        line = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+                        if body.format == "client" and _uses_client_format(a.platform):
                             try:
                                 line = encrypt_credential(raw)
                             except CredentialDecodeError:
@@ -522,7 +529,7 @@ def export_accounts_async(body: ExportAsyncIn, request: Request = None,
                     job.set_done(min(start + 500, total),
                                  f"已导出 {written} 条（跳过 {skipped}）")
             token = _export_register(path, filename)
-            return {"file_token": token, "count": written,
+            return {"file_token": token, "filename": filename, "count": written,
                     "skipped": skipped, "total": total, "format": body.format}
         except Exception:
             try:
@@ -552,7 +559,61 @@ def export_download(token: str, _: bool = Depends(require_admin)):
         raise HTTPException(status_code=404, detail="导出文件已不存在")
     return FileResponse(
         p, filename=entry["filename"], media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store"},
     )
+
+
+class ExportSaveIn(BaseModel):
+    token: str
+    directory: Optional[str] = None
+
+
+def _local_export_entry(body: ExportSaveIn, request: Request):
+    from admin import env_guard
+    # Server paths have meaning only in a local client runtime. Do not write
+    # to a remote server's home directory on behalf of a browser download.
+    if (not env_guard.local_runtime() or not request.client
+            or request.client.host not in ('127.0.0.1', '::1')):
+        raise HTTPException(404, '此运行环境不支持本机文件保存')
+    entry = _export_lookup(body.token)
+    if not entry or not os.path.isfile(entry['path']):
+        raise HTTPException(404, '导出文件不存在或已过期')
+    return entry
+
+
+@router.post('/export-save')
+def export_save(body: ExportSaveIn, request: Request, _: bool = Depends(require_admin)):
+    from pathlib import Path
+    from admin.export_files import atomic_stream_save
+    entry = _local_export_entry(body, request)
+    directory = Path.home() / 'Downloads' / 'MiraiHub'
+    if body.directory and Path(body.directory).resolve() != directory.resolve():
+        raise HTTPException(400, '请使用客户端的另存为窗口选择其他目录')
+    # The token differentiates exports generated in the same minute.
+    filename = Path(entry['filename']).name
+    target = directory / (Path(filename).stem + '-' + body.token[:8] + Path(filename).suffix)
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        with open(entry['path'], 'rb') as source:
+            result = atomic_stream_save(target.resolve(), source)
+        entry['saved_path'] = str(target.resolve())
+        return {**result, 'source': 'server'}
+    except OSError:
+        raise HTTPException(400, '文件保存失败，请检查下载目录权限及磁盘空间') from None
+
+
+@router.post('/export-reveal')
+def export_reveal(body: ExportSaveIn, request: Request, _: bool = Depends(require_admin)):
+    from pathlib import Path
+    from admin.export_files import file_result, reveal_file
+    entry = _local_export_entry(body, request)
+    path = entry.get('saved_path')
+    if not path or not Path(path).is_file():
+        raise HTTPException(404, '文件尚未保存或已被移动')
+    try:
+        return {**file_result(Path(path)), 'opened': reveal_file(Path(path))}
+    except OSError:
+        raise HTTPException(400, '无法打开文件夹，请复制保存路径后手动打开') from None
 
 
 @router.get("/job/{job_id}")
@@ -782,10 +843,14 @@ def import_accounts_async(body: ImportAsyncIn, request: Request = None,
 
 
 def _client_auth_dir() -> str:
-    d = settings.CLIENT_AUTH_DIR or os.path.expandvars(
-        r"%LOCALAPPDATA%\CodeBuddyExtension\Data\Public\auth"
-    )
-    return os.path.expandvars(d)
+    """客户端登录态目录（口径见 `admin/client_paths.auth_dir`）。
+
+    别再在这里写默认路径：5.13 起当前登录态在 `%USERPROFILE%\\.workbuddy\\auth`，
+    旧目录只作回退，且要认 `%VAR%` 形式的显式配置（#191）。
+    """
+    from admin.client_paths import auth_dir
+
+    return str(auth_dir())
 
 
 def _apply_meta(acc: Account, auth_json: str, profile: dict | None = None,

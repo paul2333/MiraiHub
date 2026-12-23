@@ -433,7 +433,8 @@ export function buildLogQuery(
   if (window.end) query.end = window.end
   if (options.beforeId) query.before_id = options.beforeId
   const fast = state.fast === '1'
-  if (!fast && page === 1 && !options.beforeId) query.with_total = true
+  // The backend defaults to true: omission does not disable COUNT/SUM.
+  query.with_total = !fast && page === 1 && !options.beforeId
   return { query, window }
 }
 

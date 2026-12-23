@@ -15,17 +15,18 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from sqlalchemy import and_, func, case, or_
+from sqlalchemy import and_, func, case, or_, literal, select, union_all
 from sqlalchemy.orm import Session, defer
 
-from admin.db import get_db
+from admin.db import get_stats_db as get_db
+from admin.observation import ObservationRoute
 from admin.models import Account, ApiKey, UsageLog
 from admin.platform import scope as platform_scope
 from admin.security import require_admin
 
 logger = logging.getLogger("admin.stats")
 
-router = APIRouter(prefix="/api/stats", tags=["stats"])
+router = APIRouter(route_class=ObservationRoute, prefix="/api/stats", tags=["stats"])
 
 #: 视为「成功」的 error_kind 取值（空串 = 历史数据未分类，同样按成功计）
 _OK_KINDS = ("", "success")
@@ -78,27 +79,24 @@ def _model_pool_stats_agg(db: Session, model: str):
     now = datetime.utcnow()
     today_start = next_cn_midnight(now) - timedelta(days=1)
 
-    enabled = [m.model_id for m in db.query(ModelConfig).filter(
+    enabled = [m.model_id for m in db.query(ModelConfig.model_id).filter(
         ModelConfig.level == "system", ModelConfig.enabled == 1).order_by(ModelConfig.model_id).all()]
-    usage_models = [m for (m,) in db.query(UsageLog.model).filter(
-        UsageLog.created_at >= today_start, UsageLog.model != "").distinct().all()]
-    known = sorted(set(enabled) | set(usage_models))
     if not model:
         # 不带 model：返回模型清单 + 各模型当日概要（供选择器与卡片）。
-        counts = dict(db.query(UsageLog.model, func.count(UsageLog.id)).filter(
-            UsageLog.created_at >= today_start, UsageLog.error_kind.in_(_OK_KINDS),
-            UsageLog.model != "").group_by(UsageLog.model).all())
-        tokens = dict(db.query(UsageLog.model, func.coalesce(func.sum(UsageLog.total_tokens), 0)).filter(
-            UsageLog.created_at >= today_start, UsageLog.error_kind.in_(_OK_KINDS),
-            UsageLog.model != "").group_by(UsageLog.model).all())
-        cooled = db.query(AccountModelCooldown).filter(
-            AccountModelCooldown.until > now, AccountModelCooldown.kind == "model_daily").all()
-        exhausted = {}
-        for row in cooled:
-            exhausted[row.model] = exhausted.get(row.model, 0) + 1
+        ok = UsageLog.error_kind.in_(_OK_KINDS)
+        usage = {mid: (int(count or 0), int(tokens or 0))
+                 for mid, count, tokens in db.query(
+                     UsageLog.model, func.sum(case((ok, 1), else_=0)),
+                     func.sum(case((ok, UsageLog.total_tokens), else_=0))).filter(
+                         UsageLog.created_at >= today_start, UsageLog.model != ""
+                     ).group_by(UsageLog.model).all()}
+        known = sorted(set(enabled) | set(usage))
+        exhausted = dict(db.query(AccountModelCooldown.model, func.count()).filter(
+            AccountModelCooldown.until > now, AccountModelCooldown.kind == "model_daily"
+        ).group_by(AccountModelCooldown.model).all())
         return {"models": [{"model": m, "enabled": m in enabled,
-                            "requests_today": int(counts.get(m, 0)),
-                            "tokens_today": int(tokens.get(m, 0)),
+                            "requests_today": usage.get(m, (0, 0))[0],
+                            "tokens_today": usage.get(m, (0, 0))[1],
                             "exhausted_accounts": exhausted.get(m, 0)} for m in known],
                 "today_start": today_start.isoformat() + "Z"}
 
@@ -107,12 +105,6 @@ def _model_pool_stats_agg(db: Session, model: str):
     accounts = db.query(Account).options(defer(Account.auth_json)).order_by(Account.id.asc()).all()
     cooldowns = {row.account_id: row for row in db.query(AccountModelCooldown).filter(
         AccountModelCooldown.model == model, AccountModelCooldown.until > now).all()}
-    usage = {int(acc_id): (int(tokens or 0), int(count or 0))
-             for acc_id, tokens, count in db.query(UsageLog.account_id,
-                                                   func.coalesce(func.sum(UsageLog.total_tokens), 0),
-                                                   func.count(UsageLog.id)).filter(
-        UsageLog.model == model, UsageLog.created_at >= today_start,
-        UsageLog.error_kind.in_(_OK_KINDS)).group_by(UsageLog.account_id).all()}
 
     # 对照口径：滚动 24 小时（「使用记录」里「近 1 天」的算法）。
     # 自然日 vs 滚动窗的差值会让两个面板看起来「对不上」，把同模型的
@@ -121,12 +113,22 @@ def _model_pool_stats_agg(db: Session, model: str):
     # 账号在打满时刻回看 24h 的用量聚在 199.3M~202.1M），额度估算与剩余
     # 额度必须用同一口径，按自然日取样会严重低估。
     roll_start = now - timedelta(days=1)
-    usage_24h = {int(acc_id): (int(tokens or 0), int(count or 0))
-                 for acc_id, tokens, count in db.query(UsageLog.account_id,
-                                                       func.coalesce(func.sum(UsageLog.total_tokens), 0),
-                                                       func.count(UsageLog.id)).filter(
-        UsageLog.model == model, UsageLog.created_at >= roll_start,
-        UsageLog.error_kind.in_(_OK_KINDS)).group_by(UsageLog.account_id).all()}
+    # 同一次扫描返回自然日与滚动窗口，保持两个窗口各自的边界。
+    today = UsageLog.created_at >= today_start
+    rolling = UsageLog.created_at >= roll_start
+    usage, usage_24h = {}, {}
+    for acc_id, tokens, count, roll_tok, roll_count in db.query(
+            UsageLog.account_id,
+            func.sum(case((today, UsageLog.total_tokens), else_=0)),
+            func.sum(case((today, 1), else_=0)),
+            func.sum(case((rolling, UsageLog.total_tokens), else_=0)),
+            func.sum(case((rolling, 1), else_=0))).filter(
+                UsageLog.model == model,
+                UsageLog.created_at >= min(today_start, roll_start),
+                UsageLog.error_kind.in_(_OK_KINDS)
+            ).group_by(UsageLog.account_id).all():
+        usage[int(acc_id)] = (int(tokens or 0), int(count or 0))
+        usage_24h[int(acc_id)] = (int(roll_tok or 0), int(roll_count or 0))
     roll_tokens = sum(t for t, _ in usage_24h.values())
     roll_reqs = sum(c for _, c in usage_24h.values())
 
@@ -135,6 +137,9 @@ def _model_pool_stats_agg(db: Session, model: str):
     config = db.query(ModelConfig).filter(
         ModelConfig.model_id == model, ModelConfig.level == "system").first()
     free = config is not None and config.credit_multiplier == 0
+    quota_samples = _daily_quota_samples(
+        db, model, [cooldowns[a.id] for a in accounts
+                    if a.id in cooldowns and cooldowns[a.id].kind == "model_daily"], now)
     for a in accounts:
         row = cooldowns.get(a.id)
         daily = row is not None and row.kind == "model_daily"
@@ -165,13 +170,7 @@ def _model_pool_stats_agg(db: Session, model: str):
             # 额度样本：打满时刻回看 24h 的成功用量（与上游 6004 同口径）。
             # updated_at 之后账号已被冷却挡住，几乎没有新增成功量；
             # 取 min(now, updated_at) 截断，避免误吞解除冷却后的新一轮用量。
-            w_start = row.until - timedelta(hours=24)
-            w_end = min(now, row.updated_at or now)
-            sample = db.query(func.coalesce(func.sum(UsageLog.total_tokens), 0)).filter(
-                UsageLog.account_id == a.id, UsageLog.model == model,
-                UsageLog.created_at >= w_start, UsageLog.created_at <= w_end,
-                UsageLog.error_kind.in_(_OK_KINDS)).scalar() or 0
-            exhausted_used.append(int(sample))
+            exhausted_used.append(quota_samples.get(a.id, 0))
         rows.append(entry)
 
     quota = None
@@ -206,6 +205,30 @@ def _model_pool_stats_agg(db: Session, model: str):
                     "恢复时间 = 最早越界用量滑出窗口的时刻）；剩余额度 = 估算额度 − 近 24h 已用。"
                     "「今日已用」= 北京时间 00:00 起的自然日，与「使用记录→今日（自然日）」同口径。"
                     "额度与剩余为按已打满账号样本的本地推断值，非上游承诺"}
+
+
+def _daily_quota_samples(db, model, cooldowns, now):
+    """批量读取每个账号自己的额度窗口，避免耗尽 N 个账号发 N 条 SQL。
+
+    小批量派生表保留逐账号时间范围，连接可利用 (account_id, created_at)
+    索引；限制 100 个窗口，避免 SQL/绑定参数随账号池无限增长。
+    """
+    samples = {}
+    for offset in range(0, len(cooldowns), 100):
+        windows = union_all(*[select(
+            literal(row.account_id).label("account_id"),
+            literal(row.until - timedelta(hours=24)).label("start_at"),
+            literal(min(now, row.updated_at or now)).label("end_at"),
+        ) for row in cooldowns[offset:offset + 100]]).subquery()
+        rows = db.query(UsageLog.account_id, func.sum(UsageLog.total_tokens)).select_from(
+            windows.join(UsageLog, and_(
+                UsageLog.account_id == windows.c.account_id,
+                UsageLog.created_at >= windows.c.start_at,
+                UsageLog.created_at <= windows.c.end_at,
+            ))).filter(UsageLog.model == model, UsageLog.error_kind.in_(_OK_KINDS)
+                       ).group_by(UsageLog.account_id).all()
+        samples.update((aid, int(tokens or 0)) for aid, tokens in rows)
+    return samples
 
 
 def _window(days: int) -> datetime:
@@ -548,14 +571,12 @@ def _usage_aggregates(db, filters, *, days, granularity, key_id, model,
             func.coalesce(func.sum(UsageLog.total_tokens), 0),
             func.coalesce(func.sum(UsageLog.cached_tokens), 0),
             func.avg(UsageLog.latency_ms),
+            func.count(func.distinct(UsageLog.account_id)),
         ))
     ).one()
 
-    total_req, credits, ptok, ctok, ttok, cached, avg_latency = ov
-    # 总请求数按全部调用计（含失败），与图表口径区分
-    all_req = _f(db.query(func.count(UsageLog.id))).scalar() or 0
+    total_req, credits, ptok, ctok, ttok, cached, avg_latency, account_count = ov
     ok_req = int(total_req or 0)
-    fail_req = max(0, int(all_req or 0) - ok_req)
 
     # ── 模型分布（按 模型 × 平台 分组）────────────────────────────────────
     # 为什么要带上平台：同一个模型名在各平台是**不同权益**（同名模型在不同
@@ -578,19 +599,16 @@ def _usage_aggregates(db, filters, *, days, granularity, key_id, model,
     )
 
     # ── 平台分布（每个平台这一窗口的请求 / Token / 积分）─────────────────
-    by_platform_rows = (
-        _ok_filter(
-            _f(db.query(
-                UsageLog.platform,
-                func.count(UsageLog.id),
-                func.coalesce(func.sum(UsageLog.total_tokens), 0),
-                func.coalesce(func.sum(UsageLog.credits), 0.0),
-            ))
-        )
-        .group_by(UsageLog.platform)
-        .order_by(func.coalesce(func.sum(UsageLog.credits), 0.0).desc())
-        .all()
-    )
+    # 模型 × 平台的聚合已经包含所需数据，不再扫描原始日志。
+    platform_totals = {}
+    for mid, pid, count, tokens, used in by_model:
+        totals = platform_totals.setdefault(pid, [0, 0, 0])
+        totals[0] += count
+        totals[1] += tokens
+        totals[2] += used
+    by_platform_rows = sorted(
+        [(pid, *totals) for pid, totals in platform_totals.items()],
+        key=lambda row: row[3], reverse=True)
 
     # ── 端点分布 ────────────────────────────────────────────────────────
     # use_case 由网关写入（如 responses / chat / messages），作为"端点"维度
@@ -623,9 +641,8 @@ def _usage_aggregates(db, filters, *, days, granularity, key_id, model,
         .all()
     )
     # 只取三列：整行会把 `auth_json` 这类大字段一起读出来（几百个账号就是几 MB）。
-    key_names = {kid: name for kid, name in db.query(ApiKey.id, ApiKey.name).all()}
-    account_names = {aid: name or uid or f"账号 #{aid}"
-                     for aid, name, uid in db.query(Account.id, Account.name, Account.uid).all()}
+    key_names = {kid: name for kid, name in db.query(ApiKey.id, ApiKey.name)
+                 .filter(ApiKey.id.in_([row[0] for row in by_key])).all()}
     # ── 账号分布：SQL 侧只取 Top 8，其余合并成「其他」────────────────────
     # 池子上千时把几百行明细全量吐给前端，环形图会挤成一坨（图例每行 2.8%
     # 的占比毫无信息量），payload 也跟着膨胀。这里在 SQL 里 LIMIT 取大头，
@@ -638,25 +655,23 @@ def _usage_aggregates(db, filters, *, days, granularity, key_id, model,
         .group_by(UsageLog.account_id)
         .order_by(func.count(UsageLog.id).desc())
         .limit(_BY_ACCOUNT_TOP).all())
+    account_names = {aid: name or uid or f"账号 #{aid}"
+                     for aid, name, uid in db.query(Account.id, Account.name, Account.uid)
+                     .filter(Account.id.in_([row[0] for row in by_account])).all()}
     by_account_other_row = None
     if len(by_account) >= _BY_ACCOUNT_TOP:
-        top_ids = [row[0] for row in by_account if row[0] is not None]
-        null_in_top = any(row[0] is None for row in by_account)
-        # NULL（未分配账号）不在 Top 里时要并进「其他」；IN 会把 NULL 行
-        # 过滤掉，所以必须显式补 is_(None) 分支。
-        others_cond = (~UsageLog.account_id.in_(top_ids) if null_in_top
-                       else or_(UsageLog.account_id.is_(None),
-                                ~UsageLog.account_id.in_(top_ids)))
-        others_row = (_ok_filter(_f(db.query(
-            func.count(UsageLog.id),
-            func.coalesce(func.sum(UsageLog.total_tokens), 0),
-            func.coalesce(func.sum(UsageLog.credits), 0.0),
-            func.count(func.distinct(UsageLog.account_id)))))
-            .filter(others_cond).one())
-        if others_row and others_row[0]:
+        # 概览总量减 Top 8 就是其他，无需再次扫描日志；distinct 与 SQL
+        # COUNT(DISTINCT account_id) 一致，不把 NULL 算作一个账号。
+        others_row = (ok_req - sum(row[1] for row in by_account),
+                      (ttok or 0) - sum(row[2] for row in by_account),
+                      (credits or 0) - sum(row[3] for row in by_account),
+                      account_count - sum(row[0] is not None for row in by_account))
+        if others_row[0]:
             by_account_other_row = others_row
     by_result = (_f(db.query(UsageLog.error_kind, func.count(UsageLog.id)))
                  .group_by(UsageLog.error_kind).order_by(func.count(UsageLog.id).desc()).all())
+    all_req = sum(count for kind, count in by_result)
+    fail_req = max(0, all_req - ok_req)
     account_models = []
     if account_id is not None:
         from admin.routers.accounts import _active_model_limits

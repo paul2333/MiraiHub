@@ -10,9 +10,11 @@ import RowActions from '@/components/data/RowActions.vue'
 import * as accountsApi from '@/api/accounts'
 import * as addApi from '@/api/account-add'
 import * as httpApi from '@/api/http'
+import * as exportFiles from '@/platform/exportFile'
 import { usePlatformStore } from '@/stores/platform'
 import type { AccountItem } from '@/api/accounts'
 import type { PlatformSpec } from '@/api/platforms'
+import { AUTH_FIXTURES } from './fixtures/auth-flows'
 
 vi.mock('@/api/accounts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/api/accounts')>()
@@ -117,12 +119,25 @@ function account(id: number, overrides: Partial<AccountItem> = {}): AccountItem 
 }
 
 function platform(overrides: Partial<PlatformSpec> = {}): PlatformSpec {
+  const storage = String(overrides.storage_platform || overrides.id || 'workbuddy')
+  const auth = (overrides.auth ?? AUTH_FIXTURES[storage]) as Record<string, unknown> | undefined
+  const methods = overrides.auth_methods ?? (auth
+    ? [
+        ...(auth.send && auth.verify ? ['phone'] : []),
+        ...(auth.begin && auth.poll ? ['authorize'] : []),
+        'manual',
+        'import',
+      ]
+    : [])
   return {
     id: 'workbuddy',
     label: 'WorkBuddy',
     enabled: true,
     supports_local_scan: true,
     auth_mode: 'local-scan',
+    // 授权声明来自后端（/api/platforms 的 auth 字段），这里照同一份形状喂样本
+    auth,
+    auth_methods: methods,
     default_realm: '',
     notes: '',
     icon: 'workbuddy',
@@ -504,6 +519,29 @@ describe('AccountsPage · 批量选择与工具条', () => {
     expect(exportAccountsAsync).toHaveBeenCalledWith({ ids: [2] }, true)
     await waitFor(() => Boolean(wrapper.find('.acc-jobbar').exists()), '导出任务条')
   })
+
+  it('任务完成后保存文件，页面保留真实路径并可打开所在文件夹', async () => {
+    const save = vi.spyOn(exportFiles, 'saveExportedFile').mockResolvedValue({
+      kind: 'desktop', token: 'file-token', filename: 'backup.jsonl',
+      path: 'C:/Users/Test/Downloads/backup.jsonl', directory: 'C:/Users/Test/Downloads',
+      size: 100, count: 1, skipped: 0,
+    })
+    const reveal = vi.spyOn(exportFiles, 'revealSavedExport').mockResolvedValue(true)
+    try {
+      http.mockResolvedValue(jobSnapshot({ status: 'finished', result: { file_token: 'file-token', filename: 'backup.jsonl', count: 1, skipped: 0 } }))
+      const { wrapper } = await mountPage()
+      await checkCard(wrapper, 0)
+      await clickBulk(wrapper, '导出选中')
+      await waitFor(() => Boolean(dialogEl()), '导出确认框')
+      await clickDialogButton('确认导出')
+      await waitFor(() => wrapper.text().includes('C:/Users/Test/Downloads/backup.jsonl'), '导出保存位置')
+      expect(save).toHaveBeenCalledWith({ token: 'file-token', filename: 'backup.jsonl', count: 1, skipped: 0 }, { throwIfFailed: true })
+      const panel = wrapper.get('[data-testid="export-file-status"]')
+      await panel.findAll('button').find(button => button.text().includes('打开所在'))!.trigger('click')
+      await settle()
+      expect(reveal).toHaveBeenCalled()
+    } finally { save.mockRestore(); reveal.mockRestore() }
+  })
 })
 
 /* -------------------------------------------------------------------------- */
@@ -646,12 +684,15 @@ describe('AccountsPage · 平台授权方式', () => {
     expect(steps).toHaveLength(3)
     expect(steps[0]).toContain('打开授权地址')
     expect(steps[2]).toContain('账号入池')
-    expect(drawerText()).toContain('当前状态：尚未发起')
+    // 抽屉打开「授权登录」时会自动发起一次（不必再让人找「开始授权」按钮），
+    // 所以这里只断言状态条在，不做「尚未发起」的前置假设。
+    expect(drawerText()).toContain('当前状态：')
     beginBrowserAuth.mockResolvedValue({ state: 'pending', url: 'https://example.com/auth', account_id: 0 } as never)
     const footer = drawerEl()!.querySelector('.n-drawer-footer')
     expect(footer).not.toBeNull()
     const start = Array.from(footer!.querySelectorAll('button')).find((el) => (el.textContent || '').includes('发起授权'))
     expect(start, '发起授权按钮').toBeTruthy()
+    beginBrowserAuth.mockClear()
     start!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     await flushPromises()
     expect(beginBrowserAuth).toHaveBeenCalledTimes(1)

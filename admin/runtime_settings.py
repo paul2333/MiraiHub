@@ -7,11 +7,13 @@
 全部即时生效：中间件与文档开关都在请求路径上实时读取（2026-10-24 起），
 保存当下即套用，无需重启。
 
-环境变量永远是默认值来源；面板保存的是覆盖值，清掉覆盖即回落 .env。
+环境变量是默认值来源；面板保存覆盖值，清掉覆盖即回落 .env。
+请求正文采集例外：仅本次运行生效，每次启动关闭，不持久化。
 """
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 
 from sqlalchemy.orm import Session
@@ -47,8 +49,28 @@ G_AUTH = "登录与安全"
 G_ANTH = "Anthropic /v1/messages"
 G_KEEP = "保活与封号复核"
 G_LOG = "记录与上游标识"
+G_LIFE = "定时任务与关停"
+G_MARVIS = "Marvis QIMEI 与本地纯签"
+ENV_FIELDS = {
+    "QIMEI_PYTHON_GENERATOR_CONFIG": "",
+    "QIMEI_PYTHON_GENERATOR_ENABLED": "1",
+    "QIMEI_GEN_INPROCESS": "1",
+    "QIMEI_GEN_URL": "",
+    "QIMEI_GEN_TIMEOUT": "30",
+    "MARVIS_QIMEI_APP_KEY": "0WIN06Y06DKV1IUQ",
+    "MARVIS_USKEY_BACKEND": "local",
+}
 
 CATALOG: list[Field] = [
+    Field("MARVIS_QIMEI_APP_KEY", "QIMEI 应用标识 app_key", G_MARVIS, "str",
+          "默认使用已验证的 Marvis 应用标识，保存后下一次生成立即使用"),
+    Field("QIMEI_PYTHON_GENERATOR_CONFIG", "生成器 JSON 配置文件", G_MARVIS, "str",
+          "可填写本机绝对路径；桌面版自动提供可编辑的默认文件，保存后立即读取"),
+    Field("QIMEI_PYTHON_GENERATOR_ENABLED", "启用 Python 生成器", G_MARVIS, "bool"),
+    Field("QIMEI_GEN_INPROCESS", "进程内 Python 生成", G_MARVIS, "bool"),
+    Field("QIMEI_GEN_URL", "外部 QIMEI 服务（可选）", G_MARVIS, "str", "留空使用本地 Python"),
+    Field("QIMEI_GEN_TIMEOUT", "QIMEI 生成超时（秒）", G_MARVIS, "float", "", 5, 125),
+    Field("MARVIS_USKEY_BACKEND", "签名后端", G_MARVIS, "str", "local = 本地纯签；remote / dll / mint 为显式兼容选项"),
     # ---- 网关与超时 ----
     Field("GATEWAY_REQUEST_TIMEOUT", "网关总时限（秒）", G_GATE, "float", "单个请求的端到端硬上限", 1, None, 1),
     Field("GATEWAY_WAIT_TIMEOUT", "排队等待上限（秒）", G_GATE, "float", "进池前的最长排队等待", 0, None, 1),
@@ -111,18 +133,67 @@ CATALOG: list[Field] = [
     # ---- 保活与复核 ----
     Field("KEEPALIVE_ENABLED", "token 保活", G_KEEP, "bool"),
     Field("KEEPALIVE_ACCOUNT_GAP", "保活账号间隔（秒）", G_KEEP, "float", "批量保活拟人化间隔", 0, None, 0.1),
+    Field("KEEPALIVE_ROTATE_MIN_HOURS", "轮换最小间隔（小时）", G_KEEP, "float",
+          "两次真正轮换 refreshToken 之间的最小间隔；中间的轮次只探活。"
+          "0 = 每轮都轮换（旧行为，每号每天 6 次）", 0, None, 1),
+    Field("KEEPALIVE_SPREAD_MINUTES", "保活摊开窗口（分钟）", G_KEEP, "int",
+          "各号落在窗口内自己的偏移上，不再按 id 顺序连成一条突发。0 = 关闭。"
+          "窗口是在调度线程里真等的，别设成几小时（会拖住同轮其它任务）", 0, 240, 5),
+    Field("KEEPALIVE_SPREAD_MIN_GAP_SECONDS", "摊开最小间距（秒）", G_KEEP, "int",
+          "同批两个号之间的最小间隔，0 = 只做随机", 0, 3600, 5),
+    Field("JAR_PROBE_MIN_HOURS", "jar 探活最小间隔（小时）", G_KEEP, "float",
+          "多久让登录 cookie 自动跑一遍授权链：既验证还能不能自动重登，"
+          "也把滚动后的会话 cookie 回存。0 = 每轮都探", 0, None, 1),
+    Field("JAR_PROBE_SPREAD_MINUTES", "jar 探活摊开窗口（分钟）", G_KEEP, "int",
+          "jar 重登任务同样按账号摊开。0 = 关闭", 0, 240, 5),
     Field("BAN_RECHECK_ENABLED", "封号自动复核", G_KEEP, "bool", "定时真调模型探测，通过即自动解封"),
     Field("BAN_RECHECK_MIN_INTERVAL", "复核最小间隔（秒）", G_KEEP, "int", "退避基数", 300, None, 60),
     Field("BAN_RECHECK_MAX_INTERVAL", "复核退避封顶（秒）", G_KEEP, "int", "", 1800, None, 60),
     # ---- 记录与上游 ----
-    Field("LOG_REQUEST_PAYLOAD", "记录请求载荷", G_LOG, "bool", "排障用；含敏感内容，平时建议关"),
+    Field("LOG_REQUEST_PAYLOAD", "记录请求载荷", G_LOG, "bool", "仅本次运行生效，重启自动关闭"),
     Field("PAYLOAD_MAX_MB", "载荷截断上限（MB）", G_LOG, "int", "", 1, None),
     Field("COST_PER_TOKEN", "无回传时的积分系数", G_LOG, "float", "每千 token 积分", 0, None, 0.001),
     Field("UPSTREAM_CLIENT_NAME", "上游 client 列产品名", G_LOG, "str", "通过 X-IDE-Name 识别客户端"),
     Field("UPSTREAM_CLIENT_HEADER", "自定义客户端 IP 头", G_LOG, "str", "留空不发送（官方客户端不带 IP 头；填写会暴露代理特征，仅排障用）"),
+    # ---- 定时任务与关停 ----
+    #
+    # 这五项原来只能改 .env；打包后没有 .env 的部署（EXE/APK）根本调不了。
+    # 全部标 restart=True：它们决定"进程怎么起、怎么退"，改动只在新一代进程里
+    # 生效 —— 前端会显示「需重启」，不会让人误以为保存了就已经变了。
+    Field("SCHEDULER_INPROC", "定时任务进程内开关", G_LIFE, "str",
+          "auto = 有独立调度进程就让位，没有就自己跑；0 = 对话专用（永远不跑定时任务）；"
+          "1 = 强制进程内跑。独立调度：python -m admin.scheduler_service",
+          restart=True),
+    Field("SHUTDOWN_DRAIN_TIMEOUT", "关停等在途归零上限（秒）", G_LIFE, "float",
+          "关闭时等请求/后台任务收尾的上限，0 = 不限时。卡住的多半是没还租约的线程，"
+          "等太久只会让「关闭」变「等半天」；超时会打印未释放的租约明细",
+          0, 600, 1, restart=True),
+    Field("SHUTDOWN_GRACE", "关停等连接关闭上限（秒）", G_LIFE, "int",
+          "uvicorn 等旧连接自己断开的上限，0 = 不等。占着 keep-alive 不撒手的客户端"
+          "会让进程停在「pid 还在、端口不听」的中间态",
+          0, 300, 1, restart=True),
+    Field("STOP_WATCHDOG", "停止排空兜底（秒）", G_LIFE, "float",
+          "受理停止后这么久还不归零就强制收尾，0 = 永远等。没有它，一条卡死的长连接"
+          "能让人只能在控制台干等",
+          0, 3600, 1, restart=True),
+    Field("DRAIN_PROGRESS", "排空进度日志间隔（秒）", G_LIFE, "float",
+          "排空期间每隔多久打一行「还剩几个请求」；0 = 不打印",
+          0, 300, 1),
 ]
 
 BY_ATTR = {f.attr: f for f in CATALOG}
+
+for _attr, _fallback in ENV_FIELDS.items():
+    _raw = os.environ.get(_attr) or _fallback
+    _kind = BY_ATTR[_attr].kind
+    setattr(settings, _attr, _raw in ("1", "true", "True") if _kind == "bool"
+            else float(_raw) if _kind == "float" else _raw)
+
+
+def _set_value(attr, value):
+    setattr(settings, attr, value)
+    if attr in ENV_FIELDS:
+        os.environ[attr] = ("1" if value else "0") if isinstance(value, bool) else str(value or "")
 
 # 模块导入即快照 .env 默认值（此时还没套任何覆盖）。
 _ENV_DEFAULTS: dict[str, object] = {f.attr: getattr(settings, f.attr, None) for f in CATALOG}
@@ -142,6 +213,10 @@ def _coerce(field: Field, raw: str):
     elif field.kind == "float":
         value = float(text) if text else 0.0
     else:
+        if field.attr == "MARVIS_USKEY_BACKEND" and text not in ("local", "mint", "remote", "dll"):
+            raise ValueError("请选择 local / mint / remote / dll")
+        if field.attr == "MARVIS_QIMEI_APP_KEY" and (not text.isascii() or not 1 <= len(text) <= 32):
+            raise ValueError("app_key 应为 1 到 32 位 ASCII 字符")
         return text
     if field.minimum is not None and value < field.minimum:
         raise ValueError(f"不能小于 {field.minimum:g}")
@@ -150,17 +225,53 @@ def _coerce(field: Field, raw: str):
     return value
 
 
+def tuning(attr: str, default=None):
+    """读一项「可运行时调整」的参数：面板覆盖 → .env → 代码默认值。
+
+    这几项（关停节奏、调度开关）原来散在各处的 `os.getenv`，改一次要重启 +
+    手改 `.env`；打包成 EXE/APK 的部署更是连 `.env` 都没有。统一走这里之后，
+    后台「设置 → 运行配置」保存的值能被真正的执行方读到。
+
+    **不缓存**：`apply_overrides()` 保存后立即 setattr，下一次读就是新值。
+    读不到（模块没装 / 单例被替换）时安静回退 `default` —— 调参读不到不能
+    反过来把停服流程搞崩。
+    """
+    try:
+        value = getattr(settings, attr, None)
+    except Exception:  # noqa: BLE001
+        return default
+    return default if value is None else value
+
+
+def override_of(attr: str):
+    """面板是否**显式覆盖**了这一项：返回 (是否覆盖, 当前值)。
+
+    有些参数（比如 `SHUTDOWN_GRACE`）在进程构造阶段就被写进别的对象里了，
+    之后只能靠"面板到底有没有人改过"来决定要不要把它重新塞进去 ——
+    没改过就不该盖掉命令行传进来的值。
+    """
+    if attr not in BY_ATTR:
+        return False, None
+    try:
+        value = getattr(settings, attr, None)
+    except Exception:  # noqa: BLE001
+        return False, None
+    return value != _ENV_DEFAULTS.get(attr), value
+
+
 def apply_overrides(db: Session) -> int:
     """把 DB 里的覆盖值套到 settings 单例上；坏值跳过并记日志。返回套用数。"""
     rows = db.query(SystemSetting).filter(SystemSetting.key.like(PREFIX + "%")).all()
     applied = 0
     for row in rows:
         attr = row.key[len(PREFIX):]
+        if attr == "LOG_REQUEST_PAYLOAD":
+            continue  # Never restore a previous process's diagnostic capture.
         field = BY_ATTR.get(attr)
         if field is None:
             continue
         try:
-            setattr(settings, attr, _coerce(field, row.value))
+            _set_value(attr, _coerce(field, row.value))
             applied += 1
         except (ValueError, TypeError) as exc:
             _logger.warning("运行配置 %s=%r 非法已忽略：%s", attr, row.value, exc)
@@ -191,7 +302,10 @@ def save(db: Session, updates: dict) -> dict:
         if raw is None or (isinstance(raw, str) and not raw.strip()):
             if db.query(SystemSetting).filter(SystemSetting.key == key).first():
                 db.query(SystemSetting).filter(SystemSetting.key == key).delete()
-            setattr(settings, attr, _ENV_DEFAULTS[attr])
+            _set_value(attr, _ENV_DEFAULTS[attr])
+            if attr == "LOG_REQUEST_PAYLOAD":
+                from admin.request_payload import configure
+                configure(None)
             reverted.append(attr)
             continue
         try:
@@ -199,12 +313,19 @@ def save(db: Session, updates: dict) -> dict:
         except (ValueError, TypeError) as exc:
             errors[attr] = str(exc)
             continue
+        if attr == "LOG_REQUEST_PAYLOAD":
+            db.query(SystemSetting).filter(SystemSetting.key == key).delete()
+            setattr(settings, attr, value)
+            from admin.request_payload import configure
+            configure(None)
+            changed.append(attr)
+            continue
         row = db.query(SystemSetting).filter(SystemSetting.key == key).first()
         if row is None:
             db.add(SystemSetting(key=key, value=str(value)))
         else:
             row.value = str(value)
-        setattr(settings, attr, value)
+        _set_value(attr, value)
         changed.append(attr)
     db.commit()
     apply_overrides(db)

@@ -286,6 +286,60 @@ def save_port(base: Path, config: dict, port: int) -> None:
     atomic_json(base / "config.json", config)
 
 
+def _env_template_path() -> Path | None:
+    """找 `.env.example`：源码运行时在仓库根，打包后在 `sys._MEIPASS`。"""
+    candidates = []
+    mei = getattr(sys, "_MEIPASS", "")
+    if mei:
+        candidates.append(Path(mei) / ".env.example")
+    candidates.append(Path(__file__).resolve().parent.parent / ".env.example")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def configure_env_file(base: Path) -> list:
+    """客户端版的配置通道：数据目录下的 `.env`。
+
+    为什么客户端要单独做这件事：桌面壳原来只把一小撮常量塞进环境变量
+    （数据库地址、端口、后台口令…），其余全部走代码默认值。结果就是
+    "服务端能在 .env 里调的开关，客户端用户既看不到也调不了" ——
+    升级包换了代码，`%LOCALAPPDATA%\\WorkBuddy2API` 里的数据一动不动，
+    用户永远不知道自己多了哪些选项。
+
+    这里的顺序是刻意的：
+      1. **先加载**已有的 `.env`（不覆盖壳已经算好的数据库/端口/口令）；
+      2. **再补齐**模板里带 `# @new` 的新分节（注释形式，下次启动才可能生效）。
+
+    补进来的全是注释，所以这一步不会改变任何运行时行为；它的价值是让用户
+    在数据目录里就能看见"这版新增了什么开关"。
+    """
+    env_file = base / ".env"
+    if env_file.is_file():
+        from dotenv import dotenv_values
+        for key, value in dotenv_values(env_file).items():
+            if value is not None and key.startswith(("QIMEI_", "MARVIS_")):
+                os.environ[key] = value
+    template = _env_template_path()
+    try:
+        from admin import env_sync
+    except Exception:  # noqa: BLE001 - 配置便利不该挡住启动
+        return []
+    applied: list[str] = []
+    try:
+        applied = env_sync.load_into_environ(env_file, override=False)
+    except Exception:  # noqa: BLE001
+        applied = []
+    if template is not None:
+        try:
+            env_sync.sync_best_effort(env_file, template, logger=logging.getLogger("desktop.env"),
+                                      label="客户端 .env")
+        except Exception:  # noqa: BLE001
+            pass
+    return applied
+
+
 def configure_environment(base: Path) -> dict:
     file = base / "config.json"
     if file.is_file():
@@ -297,14 +351,30 @@ def configure_environment(base: Path) -> dict:
     if "converter_api_key" not in config:
         config["converter_api_key"] = "wb-" + secrets.token_urlsafe(32)
         atomic_json(file, config)
+    database = Path(config.get("database_path") or base / "workbuddy.db").expanduser().resolve()
+    database.parent.mkdir(parents=True, exist_ok=True)
+    original = Path(config.get("database_migrate_from") or base / "workbuddy.db")
+    if config.get("database_migrate_from") and database.exists():
+        raise RuntimeError("目标数据库已存在，已停止切换以保留两个文件，请检查数据目录 config.json")
+    if database != original.resolve() and not database.exists() and original.is_file():
+        import sqlite3
+        with sqlite3.connect(original) as source, sqlite3.connect(database) as destination:
+            source.backup(destination)
+        config.pop("database_migrate_from", None)
+        atomic_json(file, config)
     os.environ.update({"WORKBUDDY_DESKTOP": "1", "WORKBUDDY_CLIENT_RUNTIME": "1",
                        "WORKBUDDY_DESKTOP_DATA": str(base),
-                       "ADMIN_DATABASE_URL": "sqlite:///" + (base / "workbuddy.db").as_posix(),
+                       "ADMIN_DATABASE_URL": "sqlite:///" + database.as_posix(),
                        "ADMIN_GATEWAY_LIMIT_BACKEND": "memory", "ADMIN_HOST": "0.0.0.0",
                        "ADMIN_USERNAME": config["username"], "ADMIN_PASSWORD": config["password"],
                        "ADMIN_JWT_SECRET": config["jwt_secret"], "PYTHONUTF8": "1",
                        "CONVERTER_API_KEY": config["converter_api_key"],
                        "CONVERTER_LOG": str(base / "logs/converter.log")})
+    # 先把壳算好的值钉住，再读用户的 .env：override=False 保证数据库/端口/口令
+    # 不会被一份老 `.env` 覆盖（那是"升级后连不上自己库"的经典死法）。
+    configure_env_file(base)
+    from desktop.marvis_config import configure_marvis
+    configure_marvis(base)
     configure_node(base)
     os.chdir(base)
     return config
@@ -534,27 +604,8 @@ def _clamp_window_to_work_area(window) -> None:
         logger.debug("窗口工作区钳制失败", exc_info=True)
 
 
-SPLASH = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
-*{box-sizing:border-box}body{margin:0;background:linear-gradient(150deg,#dfe9ff,#f5f7fa 55%,#e4ebfb);color:#1b2430;font:15px 'Segoe UI','Microsoft YaHei',sans-serif;display:grid;place-items:center;min-height:100vh}
-main{width:min(480px,90vw);padding:40px;background:#fffffff0;border:1px solid white;border-radius:28px;box-shadow:0 20px 70px #1a243320}.tag{color:#3B66E8;font-size:12px;letter-spacing:2px}h1{font-size:28px;margin:10px 0 26px}p{color:#5c6673;line-height:1.8}.bar{height:5px;background:#e6ecf6;border-radius:6px;overflow:hidden}.bar:after{content:'';display:block;width:40%;height:100%;background:#3B66E8;animation:load 1.3s infinite}@keyframes load{to{transform:translateX(260%)}}
-button{padding:11px 16px;border:0;border-radius:10px;cursor:pointer;background:#e8eef7;color:#33587F;margin:4px 6px 4px 0}button:disabled{opacity:.5;cursor:default}.hint{font-size:12px;color:#7d8794}textarea{width:100%;height:190px;border:1px solid #d8e0ea;border-radius:10px;padding:12px;resize:vertical}
-#forceDialog{position:fixed;inset:0;background:#1b243066;display:grid;place-items:center}#forceDialog[hidden]{display:none}#forceDialog>div{width:min(420px,90vw);background:#fff;border-radius:18px;padding:24px;box-shadow:0 20px 60px #1a243344}
-</style><div class="pywebview-drag-region" style="position:fixed;top:0;left:0;right:136px;height:36px"></div><div style="position:fixed;top:0;right:0"><button aria-label="最小化" onclick="pywebview.api.window_action('minimize')">−</button><button aria-label="最大化" onclick="pywebview.api.window_action('maximize')">□</button><button aria-label="关闭窗口" onclick="pywebview.api.window_action('close')">×</button></div><main><div class="tag">你的本地 AI 网关</div><h1>MiraiHub</h1><p class="hint">v__VERSION__</p><p id="status" role="status" aria-live="polite">正在启动本地服务…</p><p class="hint" id="detail"></p><div class="bar" id="bar"></div><p class="hint">就绪后自动进入工作台，无需登录管理台。<br>首次运行可能稍慢，请保留账号数据。</p>
-<button id="retryButton" onclick="retryStart()">重试启动</button><button id="forceButton" hidden onclick="openForce()">强制结束…</button><button id="diagnosticButton" hidden onclick="showDiagnostic()">查看诊断</button><section id="diagnostic" hidden><p>服务尚未启动也可复制或导出诊断。</p><textarea id="report" readonly aria-label="启动诊断"></textarea><button onclick="copyReport()">复制诊断</button><button onclick="downloadReport()">导出诊断</button></section></main>
-<div id="forceDialog" hidden role="dialog" aria-modal="true" aria-labelledby="forceTitle"><div><p><strong id="forceTitle">确定强制结束本地服务？</strong></p><p class="hint" id="forceCount">最近已知：状态未知。</p><p class="hint">强制结束会中断正在进行的请求与落库。默认继续等待。</p><button id="keepWaiting" onclick="keepWaiting()">继续等待</button><button id="confirmForce" onclick="confirmForce()">强制结束</button></div></div>
-<script>
-const began=Date.now();let reading=false;let last={};
-function $(id){return document.getElementById(id)}
-async function showDiagnostic(){try{const r=await pywebview.api.startup_diagnostic();$('report').value=r.report;$('diagnostic').hidden=false}catch(e){$('status').textContent='诊断暂不可用，请重试'}}
-function copyReport(){const r=$('report');r.select();document.execCommand('copy')}
-function downloadReport(){const u=URL.createObjectURL(new Blob([$('report').value],{type:'text/plain;charset=utf-8'}));const a=document.createElement('a');a.href=u;a.download='miraihub-startup-diagnostic.txt';a.click();setTimeout(function(){URL.revokeObjectURL(u)},1000)}
-async function retryStart(){try{await pywebview.api.retry_start()}catch(e){}}
-function openForce(){if(!last.can_force){return}$('forceCount').textContent='最近已知：'+(last.message||'状态未知');$('forceDialog').hidden=false;try{$('keepWaiting').focus()}catch(e){}}
-function keepWaiting(){$('forceDialog').hidden=true}
-async function confirmForce(){const b=$('confirmForce');b.disabled=true;try{await pywebview.api.force_stop(true)}catch(e){}$('forceDialog').hidden=true;b.disabled=false}
-async function poll(){if(reading||!window.pywebview||!window.pywebview.api){return}reading=true;try{const s=await pywebview.api.startup_status();last=s||{};$('status').textContent=s.message||'';$('detail').textContent=s.detail||'';$('bar').hidden=!!s.failed;$('forceButton').hidden=!s.can_force;$('retryButton').disabled=!(s.phase==='stopped'||s.phase==='failed');$('diagnosticButton').hidden=!(s.failed||Date.now()-began>30000)}catch(e){}finally{reading=false}}
-setInterval(poll,1000);poll();
-</script></html>""".replace("__VERSION__", VERSION)
+# Standalone local page: available before the backend or frontend server starts.
+SPLASH = Path(__file__).with_name("splash.html").read_text(encoding="utf-8").replace("__VERSION__", VERSION)
 
 
 class Generation:
@@ -598,6 +649,14 @@ class Bridge:
 
     def save_text(self, filename, text, mime="application/json"):
         return self._controller.save_text(filename, text, mime)
+
+    def save_account_export(self, token, filename):
+        from desktop.export_files import save_account_export
+        return save_account_export(self._controller, token, filename)
+
+    def reveal_export(self, path):
+        from desktop.export_files import reveal_export
+        return reveal_export(self._controller, path)
 
     def startup_diagnostic(self):
         return self._controller.startup_diagnostic()
@@ -1809,8 +1868,12 @@ class DesktopAPI:
             if not selected:
                 return {"ok": False, "cancelled": True}
             target = selected[0] if isinstance(selected, (list, tuple)) else selected
-            Path(target).write_bytes(text.encode("utf-8"))
-            return {"ok": True}
+            from desktop.export_files import atomic_stream_save, remember_export
+            import io
+            target = Path(target).resolve()
+            result = atomic_stream_save(target, io.BytesIO(text.encode("utf-8")))
+            remember_export(self, target)
+            return result
         except Exception:
             return {"ok": False, "error": "文件保存失败，请更换保存位置后重试"}
 

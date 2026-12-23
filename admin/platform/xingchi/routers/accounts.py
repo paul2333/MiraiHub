@@ -43,7 +43,14 @@ import time
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
+
+try:  # Android still pins Pydantic 1.x; the dashboard server uses 2.x.
+    from pydantic import model_validator
+    _PYDANTIC_V2 = True
+except ImportError:  # pragma: no cover - exercised by the Android runtime check
+    from pydantic import root_validator
+    _PYDANTIC_V2 = False
 
 from admin import jobrunner
 from admin.db import SessionLocal
@@ -57,12 +64,15 @@ from admin.platform.xingchi.services import register_jobs
 from admin.platform.xingchi.services import registration_gate as reg_gate
 from admin.platform.xingchi.services import rewards as xrewards
 from admin.platform.xingchi.routers.inflight import router as inflight_router
+from admin.platform.xingchi.routers.health import router as health_router
 from admin.security import require_admin
 
 logger = logging.getLogger("admin.platform.xingchi.routers")
 
 router = APIRouter(prefix="/api/xingchi", tags=["xingchi"])
 router.include_router(inflight_router)
+# 上游健康检查：/api/xingchi/health、/health/probe、/health/history
+router.include_router(health_router)
 
 #: 同一时刻只允许一个批量建号任务（共享一个浏览器实例）
 _REGISTER_LOCK = threading.Lock()
@@ -102,24 +112,31 @@ class AutofillBody(BaseModel):
 class ConcurrencyBody(BaseModel):
     account_inflight: int | None = Field(default=None, ge=1, le=50)
     base_inflight: int | None = Field(default=None, ge=1, le=50)
-    concentrate: bool | None = Field(default=None)
-    primary_account_id: int | None = Field(default=None, ge=1)
     apply_to_all: bool = Field(
         default=False,
         description="仅同时明确提交 account_inflight 和 true 时清除全部单号覆盖",
     )
 
-    @model_validator(mode="after")
-    def validate_change(self):
-        inflight_changes = self.model_fields_set & {"base_inflight", "account_inflight"}
-        other_changes = self.model_fields_set & {"concentrate", "primary_account_id"}
-        if not inflight_changes and not other_changes:
+    @staticmethod
+    def _validate_payload(values):
+        if not isinstance(values, dict):
+            return values
+        changes = set(values) & {"base_inflight", "account_inflight"}
+        if not changes:
             raise ValueError("至少提供 base_inflight 或 account_inflight")
-        if any(getattr(self, name) is None for name in inflight_changes):
+        if any(values[name] is None for name in changes):
             raise ValueError("明确提供的并发配置不能为 null")
-        if "concentrate" in self.model_fields_set and self.concentrate is None:
-            raise ValueError("concentrate 不能为 null")
-        return self
+        return values
+
+    if _PYDANTIC_V2:
+        @model_validator(mode="before")
+        @classmethod
+        def validate_change(cls, values):
+            return cls._validate_payload(values)
+    else:
+        @root_validator(pre=True)
+        def validate_change(cls, values):
+            return cls._validate_payload(values)
 
 
 class AccountConcurrencyBody(BaseModel):
@@ -164,6 +181,7 @@ def status(_=Depends(require_admin)):
             "usable": len(xaccounts.usable(db)),
             "sticky_sessions": xaccounts.sticky_count(),
             "browser": xbrowser.BrowserHost().status(),
+            "login_capability": xopen.capability(),
         }
     finally:
         db.close()
@@ -188,18 +206,14 @@ def concurrency_get(_=Depends(require_admin)):
 @router.put("/concurrency")
 def concurrency_put(body: ConcurrencyBody, _=Depends(require_admin)):
     """独立保存软/硬字段；只有明确的硬值与全量应用指令才清除覆盖。"""
-    clear_primary = ("primary_account_id" in body.model_fields_set
-                     and body.primary_account_id is None)
     settings = xaccounts.set_configured_concurrency(
-        base_inflight=body.base_inflight,
-        account_inflight=body.account_inflight,
-        concentrate=body.concentrate,
-        primary_account_id=body.primary_account_id,
-        clear_primary=clear_primary,
-    )
+        base_inflight=body.base_inflight, account_inflight=body.account_inflight)
     cleared = 0
-    apply_to_all = ("account_inflight" in body.model_fields_set
-                    and "apply_to_all" in body.model_fields_set and body.apply_to_all)
+    fields_set = getattr(body, "model_fields_set", None)
+    if fields_set is None:  # Pydantic 1.x (Android)
+        fields_set = body.__fields_set__
+    apply_to_all = ("account_inflight" in fields_set
+                    and "apply_to_all" in fields_set and body.apply_to_all)
     if apply_to_all:
         db = SessionLocal()
         try:
@@ -317,6 +331,10 @@ def browser_start(_=Depends(require_admin)):
     """预热浏览器（第一次批量建号前点一下，省掉首号 30 秒冷启动）。"""
     try:
         return {"ok": True, **xbrowser.BrowserHost().ensure()}
+    except RuntimeError as exc:
+        # 缺 Chromium / Xvfb / 图形库是部署环境问题，不是 500 内部错误；
+        # 把可执行的原因回给前端，而不是只留 traceback。
+        raise HTTPException(503, f"浏览器启动失败：{exc}") from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(500, f"浏览器启动失败：{exc}") from exc
 
@@ -850,6 +868,15 @@ def login_capture(body: LoginCaptureBody | None = None, _=Depends(require_admin)
                               email_hint=body.email or "",
                               mode=body.mode, password_hint=body.password or "")
 
+    # 无头服务端预检：人工登录/单号随机注册要在可见窗口里操作，缺浏览器或没有
+    # 可见桌面时当场拒收，不建一个必失败、要等 5 分钟超时的后台任务。
+    cap = xopen.capability()
+    # 两条都是单号流程：登录抓取让人在窗口里登录；随机注册只预填，要人点「注册」
+    # 并手动过 CF。都离不开可见窗口，不能拿 batch_register 的 Xvfb 能力放行。
+    if not cap["login_in_browser"]:
+        return {"ok": False, "error": cap["reason"],
+                "code": "desktop_required" if cap["desktop"] is False else "browser_unavailable"}
+
     title = "浏览器随机注册（星驰）" if body.mode == "register" else "浏览器登录抓取（星驰）"
     job = jobrunner.RUNNER.start(key, 1, worker, title=title)
     return {"ok": True, "job_id": job.id, "total": 1,
@@ -1023,6 +1050,19 @@ def reward_events(account_id: int | None = None, limit: int = 50,
 
 @router.post("/refresh-all")
 def refresh_all(_=Depends(require_admin)):
+    # 站点在限流退避 / 控制面熔断时，整批号会一次上游都打不到，逐号刷只会
+    # 刷出 N 条「刷新暂未完成」。入口处直接跳过，和 `xingchi_rewards` 同一口径。
+    try:
+        from admin.platform.xingchi.services import site_gate
+
+        paused = site_gate.paused()
+    except Exception:  # noqa: BLE001 - 闸门本身不能挡住刷新
+        paused = None
+    if paused is not None:
+        return {"ok": True, "skipped": paused.get("reason"),
+                "retry_after": paused.get("retry_after"),
+                "summary": "站点限流/不可达，本轮刷新跳过"}
+
     def one(db, aid, item):
         try:
             r = pg.XingchiGateway().account_ops().refresh(db, aid)
@@ -1034,6 +1074,13 @@ def refresh_all(_=Depends(require_admin)):
                 pass
             raise
         if not r.get("ok"):
+            if r.get("retryable"):
+                # 站点限流 / 熔断：号没坏，只是现在打不通。记 skipped，
+                # 别把它算成失败，也别提示「请重新登录」。
+                item.update({"state": "skipped",
+                             "degraded": r.get("error", ""),
+                             "retry_after": r.get("retry_after")})
+                return
             item["need_login"] = r.get("need_login") is True
             raise RuntimeError("登录凭据缺失或已失效，请重新登录" if item["need_login"]
                                else "刷新暂未完成，请稍后重试")

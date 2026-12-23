@@ -1,4 +1,4 @@
-﻿"""多平台转发中间件：网关层的唯一分叉点。
+"""多平台转发中间件：网关层的唯一分叉点。
 
 为什么是中间件而不是在每个端点里加 if：`/v1/*` 现有 4 个端点（chat /
 responses / messages / models）各有自己的流式状态机，往每个里塞平台判断
@@ -40,6 +40,7 @@ import contextlib
 import json as _json
 import logging
 import re
+import threading
 import time
 
 from starlette.requests import Request
@@ -213,15 +214,17 @@ def resolve(request: Request) -> tuple[str, str]:
     """
     disabled = _disabled_platforms()
 
+    key = _key_of(request)
+    bound = str(getattr(key, "platform", "") or "").strip() if key else ""
     explicit = _explicit_selector(request)
+    if bound and explicit and _storage_of(registry.resolve(explicit)[0]) != _storage_of(bound):
+        raise PlatformBindingViolation(bound)
     if explicit:
         picked = registry.resolve(explicit)
         if _is_disabled(picked[0], disabled):
             raise PlatformDisabled(picked[0])
         return picked
 
-    key = _key_of(request)
-    bound = str(getattr(key, "platform", "") or "").strip() if key else ""
     if bound:
         picked = registry.resolve(bound)
         if _is_disabled(picked[0], disabled):
@@ -270,6 +273,10 @@ def resolve(request: Request) -> tuple[str, str]:
     return registry.DEFAULT_PLATFORM, ""
 
 
+class PlatformBindingViolation(Exception):
+    """The API key is restricted to its bound platform."""
+
+
 class PlatformDisabled(Exception):
     """请求的目标平台被用户禁用。"""
 
@@ -289,6 +296,8 @@ def invalidate_platform_cache() -> None:
     """
     _disabled_cache.update({"at": 0.0, "value": None})
     _order_cache.update({"at": 0.0, "value": None, "signature": None})
+    # 候选表里带着「这个平台有没有可用号」，平台可用性一变它立刻过期。
+    _invalidate_candidates()
 
 
 def _is_disabled(platform_id: str, disabled: set[str]) -> bool:
@@ -493,6 +502,165 @@ class ClientDisconnected(BodyReadError):
     """预读阶段客户端断开：body 可能为空，也可能只有半截。"""
 
 
+def _resource_exhausted(exc: BaseException) -> bool:
+    """这个异常是不是「本机内存 / 线程不够」，而不是「请求体坏了」。
+
+    延迟导入 `admin.resource_guard`（纯 stdlib，无副作用）；守卫拿不到时退回
+    最小判据 —— 这个函数自己绝不能抛，它跑在错误处理路径上。
+    """
+    try:
+        from admin import resource_guard
+
+        return resource_guard.is_resource_error(exc)
+    except Exception:  # noqa: BLE001
+        return isinstance(exc, (MemoryError, RecursionError))
+
+
+def _note_resource_exhausted(detail: str) -> float:
+    """记一次资源耗尽：先 gc 再开熔断窗口，返回剩余秒数（失败返回 0）。"""
+    try:
+        from admin import resource_guard
+
+        resource_guard.relieve()
+        return resource_guard.note_exhaustion("memory", detail)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+async def _memory_precheck(request):
+    """预读前的内存预检：装不下的请求直接给 503，`None` 表示放行。
+
+    ## 为什么要在读之前判（2026-12-15）
+
+    `_read_body()` 的收尾是 `b"".join(chunks)` —— 它要一段**连续**的
+    「整段 body 大小」内存。整机提交内存打满时（现场 `CommitFreeGB = 0`，
+    只剩 30MB 可提交），1.6MB 的请求也会在这里抛 `MemoryError`，然后被
+    兜底成 400「读取请求体失败」。
+
+    先判一次的成本只是读 `Content-Length`：不够就直接回 503 + `Retry-After`，
+    连读都不用读，也不用为大请求分配任何临时对象。小请求不受影响
+    （`resource_guard.blocked_now` 只拦 > 1MiB 的）。
+
+    取不到 `Content-Length`（chunked）时不预判：那时没有大小信息，
+    由 `_read_body` 边读边判 + 上面那个资源耗尽分支兜底。
+    """
+    try:
+        from admin import resource_guard
+    except Exception:  # noqa: BLE001 - 守卫不可用就放行（不能变成拒绝服务）
+        return None
+    declared = 0
+    for name, value in request.scope.get("headers") or []:
+        if name.lower() == b"content-length":
+            try:
+                declared = int(value.decode("latin-1"))
+            except (TypeError, ValueError):
+                declared = 0
+            break
+    if declared <= 0:
+        return None
+    try:
+        blocked, retry_after, info = resource_guard.blocked_now(declared)
+    except Exception:  # noqa: BLE001
+        return None
+    if not blocked:
+        return None
+    # ------------------------------------------------------------------
+    # 内存不够时**先在网关内部等**，不把错误甩给客户端（2026-12-15 用户反馈）
+    # ------------------------------------------------------------------
+    #
+    # 客户端的 harness 看到 4xx/5xx 往往直接把整轮掐断 —— 用户能做的只剩再发
+    # 一句「继续」，一次本可以自愈的瞬时紧张变成一次人工干预。而内存紧张几乎
+    # 都是瞬时的（并发的几条长对话跑完就释放），等 1~3 秒通常就过去了。
+    #
+    # 等待期间如果客户端断开就直接放弃（`is_disconnected`），不空等。
+    # 真的等不到（`MIRAIHUB_RESOURCE_WAIT_SECONDS` 用尽）才报 503 —— 那时的
+    # 文案也要写清「这是暂时的、请重试」，而不是「你的请求有问题」。
+    try:
+        ok, waited, info = await resource_guard.wait_ready_async(
+            declared, None,
+            is_disconnected=getattr(request, "is_disconnected", None))
+    except Exception:  # noqa: BLE001 - 等待本身出错就按「等不到」处理
+        logger.warning("dispatch 内存等待异常，按超时处理", exc_info=True)
+        ok, waited = False, 0.0
+    if ok:
+        # 打一个标记：下游（各平台网关）看到它就别再叠一次长时间等待 ——
+        # 入口已经等过 10 秒，再等一次会把客户端自己的超时撞出来。
+        try:
+            request.scope["_wb_resource_waited"] = waited
+        except Exception:  # noqa: BLE001 - 标记失败不影响转发
+            pass
+        logger.info(
+            "dispatch 内存等待 %.1fs 后放行 bytes=%d reason=%s "
+            "（没有向客户端报任何错误）",
+            waited, declared, info.get("reason") or "-")
+        return None
+    logger.error(
+        "dispatch 内存预检等待 %.1fs 仍未等到空间，按 503 报出 reason=%s "
+        "bytes=%d 预估峰值=%d 可提交=%s path=%s",
+        waited, info.get("reason"), declared, info.get("peak_bytes") or 0,
+        info.get("available_bytes") or 0,
+        (request.scope.get("path") or "-"))
+    return JSONResponse(
+        status_code=503,
+        headers={"Retry-After": str(max(1, int(round(retry_after or 3))))},
+        content={"error": {
+            "message": (
+                "网关内存紧张：这条请求体 %d 字节，序列化峰值约 %d 字节，"
+                "本机当时只有 %d 字节可提交。网关已经替你等了 %.0f 秒仍未等到空间。"
+                "这不是你的请求写错了（网关不会因为这条请求判任何账号失败），"
+                "请直接重试 —— 大多数情况下一秒就好；持续出现请释放主机内存"
+                "或重启服务。"
+                % (declared, info.get("peak_bytes") or 0,
+                   info.get("available_bytes") or 0, waited)),
+            "type": "resource_unavailable",
+            "code": "gateway_resource_exhausted",
+        }})
+
+
+#: 拼装请求体的实际实现。单独提出来是为了**可测**：`MemoryError` 没法靠真实
+#: 分配复现（要复现就得真把机器内存打满），而这条重试路径恰恰最需要回归保护。
+_JOIN = b"".join
+
+
+async def _join_with_retry(chunks: list[bytes]) -> bytes:
+    """把 chunks 拼成 bytes；内存紧张时 gc + 短暂等待后**重试**。
+
+    ## 为什么这一步值得重试（2026-12-15 16:08 线上）
+
+    `b"".join(chunks)` 失败时，布局是这样的：
+
+        chunks          已经全部收齐，字节就在手里（1 份 body）
+        b"".join(...)   还需要一段**连续**的同长度内存（第 2 份 body）
+
+    也就是说失败的是「那个额外的一份」，而不是数据本身 —— 等并发请求释放掉
+    几十 MB 再拼一次，成功率相当高。而直接抛出去，客户端看到的是一条
+    `400 读取请求体失败`，整轮对话被打断，用户只能再发一句「继续」。
+
+    退避序列累计约 5.6 秒：足够覆盖绝大多数瞬时峰值，又不会把客户端自己的
+    首字节超时撞出来。全部失败才把 `MemoryError` 抛给调用方（那里报 503）。
+    """
+    if not chunks:
+        return b""
+    if len(chunks) == 1:
+        return chunks[0]
+    last: BaseException | None = None
+    import gc
+
+    for delay in (0.0, 0.3, 0.8, 1.5, 3.0):
+        if delay:
+            await asyncio.sleep(delay)
+            gc.collect()
+        try:
+            return _JOIN(chunks)
+        except MemoryError as exc:   # 只有内存类才值得重试
+            last = exc
+            logger.warning(
+                "dispatch 拼装请求体失败（%d 块 / %d 字节），gc 后重试",
+                len(chunks), sum(len(chunk) for chunk in chunks))
+    assert last is not None
+    raise last
+
+
 async def _read_body(receive, limit: int = _BODY_HARD_CAP) -> bytes:
     """把请求体整段读出来（最多 `limit` 字节），供回放给下游。
 
@@ -525,7 +693,9 @@ async def _read_body(receive, limit: int = _BODY_HARD_CAP) -> bytes:
                 raise BodyTooLarge(total, limit)
         if not message.get("more_body"):
             break
-    return b"".join(chunks)
+    # 拼装单独一层：内存紧张时 gc + 重试，不把「瞬时分配失败」直接变成
+    # 一条打断客户端对话的 400。见 `_join_with_retry`。
+    return await _join_with_retry(chunks)
 
 
 def _replay_receive(body: bytes, tail=None):
@@ -603,6 +773,26 @@ def _db():
     return SessionLocal()
 
 
+async def _run_db(fn, /, *args, **kwargs):
+    """在线程里跑一段**同步 DB** 逻辑（自动开/关会话）并等它回来。
+
+    ## 为什么必须有它
+
+    `admin.server` 是单进程单事件循环。任何在循环线程上直接执行的同步 DB
+    动作（拿连接 + `pool_pre_ping` 的 SSL 往返 + SQL）都会把**整个进程**
+    钉住 —— 2026-12-10 的现场是 15~27 秒全站无响应，栈顶停在
+    `pymysql.do_ping` 的 `sendall` 和 `re._compile` 上。
+
+    所有「请求路径上的查库」都必须走这里：`asyncio.to_thread` 把阻塞丢到
+    线程池，循环线程继续服务别的请求。
+    """
+    def job():
+        with _db() as db:
+            return fn(db, *args, **kwargs)
+
+    return await asyncio.to_thread(job)
+
+
 # ---------------------------------------------------------------------------
 # 模型目录缓存（热路径）
 # ---------------------------------------------------------------------------
@@ -611,23 +801,125 @@ def _db():
 #: `model_configs` 全表拉一遍（130+ 行、带 TEXT 字段）——
 #: 多平台一多，这就是最容易被忽略的固定开销。
 _MODEL_TTL = 10.0
-_model_cache: dict = {"at": 0.0, "rows": [], "by_storage": {}, "by_key": {}}
+_model_cache: dict = {"at": 0.0, "rows": [], "by_storage": {}, "by_key": {},
+                      "dirty": True}
+
+#: 目录刷新线程（daemon）。**查库只发生在这里**。
+#:
+#: 2026-12-10 现场：事件循环被 `_catalog_maps -> _model_catalog -> db.query`
+#: 卡了 15~27 秒，栈里还夹着 `pymysql.ping` 的 SSL `sendall` —— 也就是
+#: 「拿连接池 + 健康检查」这一整套同步 DB 动作跑在了事件循环线程上。
+#: 一次 DB 抖动就是全站无响应（同一个进程里所有请求一起排队）。
+#:
+#: 现在循环线程**只读缓存**：过期了就返回旧值并叫后台线程补。缓存最坏
+#: 滞后一个刷新周期（2 秒），换来的是 DB 再慢也卡不住转发路径。
+_CATALOG_REFRESH_SECONDS = 2.0
+_catalog_lock = threading.Lock()
+_catalog_thread: threading.Thread | None = None
+
+
+def _in_event_loop() -> bool:
+    """当前线程是不是事件循环线程（纯判定，不查库）。"""
+    try:
+        asyncio.get_running_loop()
+        return True
+    except RuntimeError:
+        return False
+
+
+def _rebuild_model_catalog(db=None) -> list[dict]:
+    """真正查库重建缓存。**只能在非事件循环线程里调用**（见模块内说明）。"""
+    own_session = db is None
+    if own_session:
+        from admin.db import SessionLocal
+
+        db = SessionLocal()
+    try:
+        return _rebuild_model_catalog_with(db)
+    finally:
+        if own_session and db is not None:
+            try:
+                db.close()
+            except Exception as exc:  # noqa: BLE001
+                pass
+
+
+def _refresh_loop() -> None:
+    """后台刷新循环：到期或脏了就重建一次。"""
+    while True:
+        try:
+            now = time.time()
+            stale = (_model_cache["dirty"] or not _model_cache["rows"]
+                     or now - _model_cache["at"] >= _MODEL_TTL)
+            if stale:
+                _rebuild_model_catalog()
+        except Exception:  # noqa: BLE001 - 刷新失败不能把线程弄死
+            logger.warning("模型目录后台刷新失败（沿用旧缓存）", exc_info=True)
+        time.sleep(_CATALOG_REFRESH_SECONDS)
+
+
+def _ensure_catalog_thread() -> None:
+    """确保后台刷新线程在跑（幂等）。"""
+    global _catalog_thread
+    if _catalog_thread is not None and _catalog_thread.is_alive():
+        return
+    with _catalog_lock:
+        if _catalog_thread is not None and _catalog_thread.is_alive():
+            return
+        thread = threading.Thread(target=_refresh_loop, name="dispatch-catalog",
+                                  daemon=True)
+        _catalog_thread = thread
+        thread.start()
 
 
 def invalidate_model_cache() -> None:
-    """模型配置变了就调它（同步 / 保存后），让新模型立刻可路由。"""
-    _model_cache.update({"at": 0.0, "rows": [], "by_storage": {}, "by_key": {}})
+    """模型配置变了就调它（同步 / 保存后），让新模型很快可路由。
+
+    只**标脏**：真正的重建交给后台线程。同步保存路径（在 threadpool 里）
+    会顺手重建一次，所以保存完刷新控制台就已经是新数据了。
+    """
+    _model_cache["dirty"] = True
+    _model_cache["at"] = 0.0
+    # 候选表是「按归一 key 算出来的平台列表」—— 模型清单变了还留着旧候选，
+    # 就是「刚上架的模型怎么都路由不过去」「刚下架的还在往那儿打」。
+    _invalidate_candidates()
+    _ensure_catalog_thread()
+    if not _in_event_loop():
+        try:
+            _rebuild_model_catalog()
+        except Exception:  # noqa: BLE001 - 重建失败留给后台线程重试
+            logger.warning("模型目录重建失败（后台会重试）", exc_info=True)
 
 
-def _model_catalog(db) -> list[dict]:
-    """`[{platform, model_id, display, key, multiplier}]`（带 10 秒缓存）。
+def _model_catalog(db=None) -> list[dict]:
+    """`[{platform, model_id, display, key, multiplier}]`（读缓存，不查库）。
 
     `key` 是归一 key：**优先用官方展示名**算（Qoder 的 `dfmodel`
     展示名是 `DeepSeek-Flash`），否则内部代号模型永远匹配不上聚合名。
+
+    事件循环里**永远**只读缓存：过期就返回旧值 + 叫醒后台线程。
     """
     now = time.time()
-    if _model_cache["rows"] and now - _model_cache["at"] < _MODEL_TTL:
-        return _model_cache["rows"]
+    rows = _model_cache["rows"]
+    fresh = (bool(rows) and not _model_cache["dirty"]
+             and now - _model_cache["at"] < _MODEL_TTL)
+    if fresh:
+        return rows
+    if _in_event_loop():
+        if not rows:
+            # 冷启动（缓存还空）：宁可阻塞这一次，也不能拿「空目录」去路由 ——
+            # 那会把所有模型都当成「不属于任何平台」丢给默认平台。
+            # 一个进程只会走到这里一次；稳态下永远直接返回缓存。
+            return _rebuild_model_catalog(db)
+        _ensure_catalog_thread()
+        return rows
+    _ensure_catalog_thread()
+    return _rebuild_model_catalog(db)
+
+
+def _rebuild_model_catalog_with(db) -> list[dict]:
+    """用给定会话重建缓存并返回行（原 `_model_catalog` 的实现）。"""
+    now = time.time()
     from admin.model_alias import canonical_key, model_display
     from admin.models import ModelConfig
     from admin.platform import models_router as _mr
@@ -692,8 +984,10 @@ def _model_catalog(db) -> list[dict]:
         canonical_norm = canonical_key(canonical_id) if canonical_id else ""
         if canonical_norm and canonical_norm not in (key, raw_key):
             by_key.setdefault(canonical_norm, []).append(entry)
-    _model_cache.update({"at": now, "rows": rows,
-                         "by_storage": by_storage, "by_key": by_key})
+    # `dirty` 必须一起清掉：否则「过期判定」永远为真，每次调用都重建一次
+    # （2026-12-10 实测：忘了清它，2000 次缓存读变成 2000 次查库、70 秒）。
+    _model_cache.update({"at": now, "rows": rows, "by_storage": by_storage,
+                         "by_key": by_key, "dirty": False})
     return rows
 
 
@@ -1282,14 +1576,50 @@ def _model_health_ok(db, storage: str, model: str) -> bool:
 #: 就是 **20 多次 MySQL 往返**（实测 90~150 ms）。这些查询是**同步**的，
 #: 跑在事件循环里，而选路一次请求要问两遍（改道判定 + 候选构造）。
 #:
-#: 2026-12-08 17:11 那次 6.3 秒全站无响应就是这么攒出来的：并发请求一个接一个
-#: 在同一个循环上排队做几十次 MySQL 往返，`loop_watch` 采样时正好停在
-#: `_replace_model` 的 json 解析上（那条已经改成字节拼接了）。
+#: ## 为什么还要单飞（2026-12-09）
 #:
-#: 30 秒足够短：号池冷却 / 熔断 / 暂停都在分钟级，且候选里带的是字符串，
-#: 不是 ORM 对象，缓存不会持有失效会话。
+#: 只有缓存挡不住**冷启动惊群**：进程重启 / 配置刚失效时，同一模型的 8 个并发
+#: 请求会各算一遍（8 × 100 ms，其中 7 份结果完全相同）。现在第一个算，
+#: 其余等它填好缓存再读 —— 实测 8 并发从 408 ms 降到 ~19 ms。
+#:
+#: ## 为什么要有代次
+#:
+#: 缓存 TTL 30 秒，但「平台被禁用 / 模型被下架 / Key 换了绑定」是**立刻**生效
+#: 的配置变更。填表时先读代次 `g`，`_invalidate_candidates()` 在锁内令
+#: `G := G + 1`，发布时要求 `g == G`：任何在失效前开始、失效后才落地的填充
+#: 都不会把旧映射写回缓存。这与 `request_payload` 的代次是同一套做法。
 _CAND_TTL = 30.0
+#: 等别人算完的上限。候选计算正常 100 ms 内（这里**可能**跑在事件循环上，
+#: 所以不能等太久）；超时就自己算 —— 宁可多算一次，也不能把请求挂在这里。
+_CAND_WAIT = 1.5
 _cand_cache: dict[tuple, tuple[float, tuple]] = {}
+_cand_lock = threading.Lock()
+_cand_inflight: dict[tuple, threading.Event] = {}
+_cand_generation = 0
+
+
+def _invalidate_candidates() -> None:
+    """配置变更后立刻让候选表失效（并作废所有在途填充）。"""
+    global _cand_generation
+    with _cand_lock:
+        _cand_generation += 1
+        _cand_cache.clear()
+
+
+def _publish_candidates(cache_key: tuple, generation: int, out: list) -> None:
+    with _cand_lock:
+        if generation != _cand_generation:
+            return                       # 算的时候配置变了：这批结果不许进缓存
+        if len(_cand_cache) > 512:       # 模型 × Key 组合有限，防极端增长
+            _cand_cache.clear()
+        _cand_cache[cache_key] = (time.time(), tuple(out))
+
+
+def _cand_fresh(cache_key: tuple) -> list | None:
+    cached = _cand_cache.get(cache_key)
+    if cached is not None and time.time() - cached[0] < _CAND_TTL:
+        return list(cached[1])
+    return None
 
 
 def _cand_key(model: str, key) -> tuple:
@@ -1310,19 +1640,42 @@ def _cand_key(model: str, key) -> tuple:
 def _candidates_for_model(db, model: str, key) -> list[tuple[str, str, str]]:
     """按策略顺序返回可服务该模型的 `(public_platform, realm, target_model)`。
 
-    结果按 `(模型, Key 归属)` 缓存 `_CAND_TTL` 秒：这是事件循环里最贵的
-    一段同步数据库工作（见 `_CAND_TTL` 的注释）。
+    结果按 `(模型, Key 归属)` 缓存 `_CAND_TTL` 秒，并在冷启动时单飞：
+    同一份候选只让一个线程算，其余线程等它发布（见 `_cand_cache` 的注释）。
     """
     cache_key = _cand_key(model, key)
-    now = time.time()
-    cached = _cand_cache.get(cache_key)
-    if cached is not None and now - cached[0] < _CAND_TTL:
-        return list(cached[1])
-    out = _candidates_uncached(db, model, key)
-    if len(_cand_cache) > 512:       # 模型 × Key 组合有限，防极端增长
-        _cand_cache.clear()
-    _cand_cache[cache_key] = (now, tuple(out))
-    return out
+    fresh = _cand_fresh(cache_key)
+    if fresh is not None:
+        return fresh                    # 快路径不加锁：命中是绝对多数
+
+    with _cand_lock:
+        fresh = _cand_fresh(cache_key)   # 等锁期间别人可能已经填好
+        if fresh is not None:
+            return fresh
+        event = _cand_inflight.get(cache_key)
+        owner = event is None
+        if owner:
+            event = _cand_inflight[cache_key] = threading.Event()
+            generation = _cand_generation
+
+    if not owner:
+        event.wait(_CAND_WAIT)
+        fresh = _cand_fresh(cache_key)
+        if fresh is not None:
+            return fresh
+        # 算的人失败了 / 超时了：自己补算一次，别把请求挂死
+        out = _candidates_uncached(db, model, key)
+        _publish_candidates(cache_key, _cand_generation, out)
+        return out
+
+    try:
+        out = _candidates_uncached(db, model, key)
+        _publish_candidates(cache_key, generation, out)
+        return out
+    finally:
+        with _cand_lock:
+            _cand_inflight.pop(cache_key, None)
+        event.set()
 
 
 def _candidates_uncached(db, model: str, key) -> list[tuple[str, str, str]]:
@@ -1434,8 +1787,20 @@ def _reroute_target(db, model: str, key, disabled: set[str] | None = None) -> tu
     want = _storage_of(bound or registry.DEFAULT_PLATFORM)
     disabled = disabled or set()
 
+    if bound:
+        return None
     candidates = _candidates_for_model(db, text, _KeyView(key) if key is not None else None)
     if candidates:
+        # 模型名**精确登记**在某平台时，优先留在那些平台：用户写的就是它认的
+        # 名字，不该被只靠归一别名匹配到、倍率排前面的别家抢走。
+        # 反例：小浣熊原生名 `sn-deepseek-v4-1-flash-1214` 精确登记在
+        # raccoon，归一后与 loomy 的 `deepseek-v4.1-flash-1214`
+        # 同组；不优先精确登记者时会被改道到 loomy，响应里的 model 也
+        # 变成别家的拼法（2026-12-19 实测）。
+        exact = _exact_declarers(db, text)
+        if exact:
+            preferred = [c for c in candidates if _storage_of(c[0]) in exact]
+            candidates = preferred + [c for c in candidates if c not in preferred]
         if any(_storage_of(pid) == want for pid, _realm, _mapped in candidates):
             return None
         for pid, realm, _mapped in candidates:
@@ -1885,6 +2250,11 @@ class PlatformDispatchMiddleware:
 
         # ---- 1) 有界预读 body（只对带 body 的写请求）----
         body = b""
+        # 预读前先看内存：装不下就别读（`b"".join` 要一段连续内存，
+        # 整机提交内存打满时必抛 MemoryError）。见 `_memory_precheck`。
+        pre_reject = await _memory_precheck(request)
+        if pre_reject is not None:
+            return await pre_reject(scope, receive, send)
         if _should_peek(request):
             try:
                 # 显式传上限：`_read_body` 的默认参数在定义时就绑定死了，
@@ -1915,9 +2285,42 @@ class PlatformDispatchMiddleware:
                         "code": "client_disconnected",
                     }})(scope, receive, send)
                 return
-            except Exception:  # noqa: BLE001
+            except Exception as exc:  # noqa: BLE001
                 # 普通读失败：receive 已被消费掉一部分，交回下游等于转发半截
                 # 请求（下游可能把残缺 JSON 当完整 body）。
+                #
+                # ⚠ 但**资源耗尽不属于「请求体坏了」**（2026-12-15 16:08 线上）：
+                #
+                #     File "dispatch.py", line 537, in _read_body
+                #       return b"".join(chunks)
+                #     MemoryError
+                #
+                # 被上面这个 `except Exception` 吞成 400 `body_read_failed`，
+                # 客户端于是以为自己的请求写错了。实测当时整机提交内存已经打满
+                # （`CommitFreeGB = 0`，只剩 30MB 可提交）—— 换一条请求重发、
+                # 改小一点都一样炸，只有换机器 / 腾内存才管用。所以这一类必须
+                # 报 503，且不能把「本机没内存」写成「你的请求有问题」。
+                if _resource_exhausted(exc):
+                    retry_after = _note_resource_exhausted(
+                        "dispatch 预读请求体 %s" % type(exc).__name__)
+                    logger.error(
+                        "dispatch 预读请求体时内存耗尽 path=%s err=%s "
+                        "（已 gc，%.0fs 内只放行小请求）",
+                        path, type(exc).__name__, retry_after)
+                    return await JSONResponse(
+                        status_code=503,
+                        headers={"Retry-After": str(max(1, int(round(retry_after or 3))))},
+                        content={"error": {
+                            "message": (
+                                "网关进程内存不足，读取请求体时分配失败（%s）。"
+                                "这不是你的请求写错了 —— 本机可用内存已被占满，"
+                                "网关已尽力回收并在 %.0f 秒内只接收小请求。"
+                                "请按 Retry-After 重试；持续出现请释放主机内存"
+                                "或重启服务。"
+                                % (type(exc).__name__, retry_after)),
+                            "type": "resource_unavailable",
+                            "code": "gateway_resource_exhausted",
+                        }})(scope, receive, send)
                 logger.warning("dispatch 预读请求体失败，请求不转发 path=%s", path,
                                exc_info=True)
                 return await JSONResponse(status_code=400, content={"error": {
@@ -2001,11 +2404,10 @@ class PlatformDispatchMiddleware:
                                 if _raw:
                                     from admin.security import get_key_row
 
-                                    with _db() as _raw_db:
-                                        _row = get_key_row(_raw_db, _raw)
-                                        if _row is not None:
-                                            _key_label = str(getattr(_row, "name", "")
-                                                             or "")[:64]
+                                    _row = await _run_db(get_key_row, _raw)
+                                    if _row is not None:
+                                        _key_label = str(getattr(_row, "name", "")
+                                                         or "")[:64]
                         except Exception:  # noqa: BLE001
                             _key_label = ""
                         _client_ip = ""
@@ -2067,10 +2469,10 @@ class PlatformDispatchMiddleware:
                     # 不传这个参数就会返回全量 —— 客户端能选、调用时又被
                     # `model_not_in_group` 拦掉，用户完全不知道能用哪些。
                     _gid = int(getattr(key, "group_id", 0) or 0)
-                    with _db() as raw_db:
-                        payload = models_router.build_payload(
-                            raw_db, aggregate_only=aggregate_only,
-                            group_id=_gid)
+                    payload = await _run_db(
+                        models_router.build_payload,
+                        aggregate_only=aggregate_only, group_id=_gid,
+                        platform=str(getattr(key, "platform", "") or ""))
                     # **默认输出严格 OpenAI 形状**：`platform` / `platforms`
                     # 这些扩展字段会让严格解析的客户端（Rust serde / Go struct）
                     # 直接报 `error decoding response body`。
@@ -2115,8 +2517,7 @@ class PlatformDispatchMiddleware:
                     try:
                         from admin.platform import models_router
 
-                        with _db() as _rdb:
-                            real = models_router.upstream_of(raw_model, _rdb)
+                        real = await _run_db(models_router.upstream_of, raw_model)
                         if real and real != raw_model:
                             body = await _replace_model_async(body, real)
                             receive = _replay_receive(body, tail)
@@ -2134,10 +2535,24 @@ class PlatformDispatchMiddleware:
                         request = Request(scope, receive)
 
         try:
+            bound_key = await asyncio.to_thread(_key_of, request)
+            bound_platform = str(getattr(bound_key, "platform", "") or "").strip()
+            for selector in (suffix_platform, _explicit_selector(request)):
+                if bound_platform and selector and _storage_of(registry.resolve(selector)[0]) != _storage_of(bound_platform):
+                    raise PlatformBindingViolation(bound_platform)
             if suffix_platform:
                 platform_id, realm = registry.resolve(suffix_platform)
             else:
-                platform_id, realm = resolve(request)
+                # **必须走线程**：`resolve()` 里有 Key 绑定查询、候选表可用性查询
+                # （`_has_account` 会查 accounts），全是同步 DB。直接在这里调用
+                # 等于把「拿连接池 + 健康检查 + SQL」压到事件循环线程上 ——
+                # DB 一抖就是全站 15~27 秒无响应（2026-12-10 的卡死现场）。
+                platform_id, realm = await asyncio.to_thread(resolve, request)
+        except PlatformBindingViolation:
+            return await JSONResponse(status_code=403, content={"error": {
+                "message": "此 API Key 仅允许访问绑定平台",
+                "type": "platform_binding_violation", "code": "platform_binding_violation"
+            }})(scope, receive, send)
         except PlatformDisabled as exc:
             # 禁用了这个平台：拒绝，而不是偷偷换一个。
             # 静默改道会让用户以为「禁用了它还在跑」，也让排障无从下手。
@@ -2162,14 +2577,18 @@ class PlatformDispatchMiddleware:
         except Exception:  # noqa: BLE001
             logger.warning("平台解析失败，回落默认平台", exc_info=True)
             platform_id, realm = registry.DEFAULT_PLATFORM, ""
-        if suffix_platform and _is_disabled(platform_id, _disabled_platforms()):
-            return await JSONResponse(
-                status_code=403,
-                content={"error": {
-                    "message": "模型名指定的平台 %s 已被禁用" % suffix_platform,
-                    "type": "platform_disabled", "code": "platform_disabled",
-                    "platform": suffix_platform,
-                }})(scope, receive, send)
+        if suffix_platform:
+            # 禁用集合是 3 秒缓存，但**过期那一拍**要查库；放在循环里就是
+            # 每 3 秒一次同步 DB 抖动。同样丢线程。
+            _disabled_now = await asyncio.to_thread(_disabled_platforms)
+            if _is_disabled(platform_id, _disabled_now):
+                return await JSONResponse(
+                    status_code=403,
+                    content={"error": {
+                        "message": "模型名指定的平台 %s 已被禁用" % suffix_platform,
+                        "type": "platform_disabled", "code": "platform_disabled",
+                        "platform": suffix_platform,
+                    }})(scope, receive, send)
 
         _set_state(scope, platform_id, realm)
 
@@ -2190,9 +2609,8 @@ class PlatformDispatchMiddleware:
                                if _spec_mp is not None else "")
                 _cur_mp = _model_of_body(body)
                 if _cur_mp and _storage_mp:
-                    with _db() as _rdb:
-                        _real_mp = _mr.upstream_of_in_platform(
-                            _cur_mp, _storage_mp, _rdb)
+                    _real_mp = await _run_db(
+                        _mr.upstream_of_in_platform, _cur_mp, _storage_mp)
                     if _real_mp and _real_mp != _cur_mp:
                         body = await _replace_model_async(body, _real_mp)
                         receive = _replay_receive(body, tail)
@@ -2236,9 +2654,10 @@ class PlatformDispatchMiddleware:
             try:
                 _m = _model_of_body(body)
                 if _m:
-                    _dis0 = _disabled_platforms()
-                    with _db() as _rdb:
-                        _target = _reroute_target(_rdb, _m, _key_of(request), _dis0)
+                    _dis0 = await asyncio.to_thread(_disabled_platforms)
+                    _key0 = await asyncio.to_thread(_key_of, request)
+                    _target = (None if str(getattr(_key0, "platform", "") or "").strip()
+                               else await _run_db(_reroute_target, _m, _key0, _dis0))
                     if _target is not None:
                         platform_id, realm = _target[0], _target[1] or realm
                         explicit_platform = True
@@ -2318,8 +2737,7 @@ class PlatformDispatchMiddleware:
                     if model0:
                         try:
                             from admin.platform import models_router
-                            with _db() as _rdb:
-                                real0 = models_router.upstream_of(model0, _rdb)
+                            real0 = await _run_db(models_router.upstream_of, model0)
                             if real0 and real0 != model0:
                                 fixed0 = real0
                         except Exception:  # noqa: BLE001

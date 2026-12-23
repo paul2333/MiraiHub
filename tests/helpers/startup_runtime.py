@@ -95,6 +95,11 @@ class Runtime:
         self.module = module
         for name in ('admin', 'admin.platform', 'admin.platform.xingchi', 'admin.platform.xingchi.services'):
             module(name)
+        # 平台总闸（`admin/platform/xingchi/switch.py`）：`start_startup_catchup` 的
+        # 函数体里有 `from admin.platform.xingchi import switch`，那是**运行期**
+        # import。合成包 `__path__` 是空的，不在这里补一个合成子模块就会
+        # `ImportError: cannot import name 'switch'`。沙箱语义 = 平台启用。
+        module('admin.platform.xingchi.switch', disabled=lambda: False, enabled=lambda: True)
         logger = logging.getLogger('synthetic.startup-hook')
         logger.addHandler(logging.NullHandler())
         self.lifecycle_module = selected(module('admin.lifecycle'), self.tree, 'admin/lifecycle.py', {
@@ -120,8 +125,16 @@ class Runtime:
         self.rewards = selected(module('admin.platform.xingchi.services.rewards'), self.tree,
             'admin/platform/xingchi/services/rewards.py', {'_STARTUP_LOCK', '_STARTUP_STATE',
             'STARTUP_DELAY_SECONDS', 'STARTUP_DEDUPE_SECONDS', 'start_startup_catchup',
-            'stop_startup_catchup'}, threading=reward_threading,
+            'stop_startup_catchup',
+            # `start_startup_catchup` 现在会先问「上一轮是不是刚跑过」，那个判断在
+            # `_recent_round_within` / `_startup_skip_seconds` 里。少提取这两个，
+            # 函数体执行时就 NameError —— 报错点在 start 里，根因却在白名单。
+            '_recent_round_within', '_startup_skip_seconds'}, threading=reward_threading,
             time=SimpleNamespace(monotonic=lambda: self.clock), logger=logger,
+            # `_startup_skip_seconds` 读 `os.environ.get(...)`：沙箱里没注入 os 就会
+            # AttributeError，而它被 server 的 try/except 吞成"安排失败（不影响启动）"，
+            # 测试只看到 start 没被调用，看不出根因。这里给一个空环境的替身。
+            os=SimpleNamespace(getenv=lambda _key, default=None: default, environ={}),
             run_all=self.run_all, task_summary=lambda result: result)
         self.native_start = self.rewards.start_startup_catchup
         self.native_stop = self.rewards.stop_startup_catchup
@@ -178,10 +191,19 @@ class Runtime:
             _database_probe=lambda: self.probe_result, _log_client_version=called('client_version'),
             _env_float=lambda name, default: default, READINESS_PROBE_TIMEOUT=2.0,
             READINESS_PROBE_INTERVAL=0.0, _DEGRADED_PROBE=None, _shutdown_drain_timeout=lambda: 3.0,
+            # `graceful_shutdown` 在超时日志里用 `_describe_leases` 摊开未释放的
+            # 租约；少注入这一项，关闭流程会 NameError，测试只看到 drain 没跑完。
+            _describe_leases=lambda lifecycle: 'synthetic-leases',
             _flush_ip_activity=lambda: cleanup('ip_activity'),
             _stop_upstream_connections=lambda: cleanup('upstream_pool'),
             _stop_loop_watch=lambda: cleanup('loop_watch'))
-    def run_all(self, trigger):
+    def run_all(self, trigger, cancelled=None):
+        """模拟一轮补跑。
+
+        `cancelled` 是 rewards 新增的排空让路回调（服务一进入排空就当场收手）：
+        沙箱不带这个形参时，`run_all("startup", cancelled=...)` 会直接 TypeError，
+        被 `_runner` 的 except 吞成"启动补跑失败"，测试只看到 worker 没跑起来。
+        """
         state = self.lifecycle.snapshot()
         self.runs.append(dict(trigger=trigger, phase=state['phase'],
             instance_id=state['instance_id'], active_jobs=state['active_jobs']))

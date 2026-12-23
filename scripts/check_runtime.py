@@ -19,7 +19,9 @@ def main():
     for name in list(os.environ):
         if name.startswith(('ADMIN_', 'CONVERTER_', 'WORKBUDDY_', 'WB_DESKTOP_')):
             os.environ.pop(name)
-    with tempfile.TemporaryDirectory(prefix='wb-runtime-check-') as work:
+    # Windows may retain SQLite handles in retiring background threads until
+    # process exit. Cleanup must not mask successful assertions (or their errors).
+    with tempfile.TemporaryDirectory(prefix='wb-runtime-check-', ignore_cleanup_errors=True) as work:
         os.environ.update({
             'WORKBUDDY_ANDROID' if args.android else 'WORKBUDDY_DESKTOP': '1',
             'ADMIN_DATABASE_URL': 'sqlite:///' + (Path(work) / 'check.db').as_posix(),
@@ -33,9 +35,21 @@ def main():
         from sqlalchemy import inspect
         from unittest.mock import patch
         from admin import rollup
+        # Import this recently changed route explicitly: startup isolates optional
+        # platform-registration failures, which would otherwise hide a broken model.
+        from admin.platform.xingchi.routers.accounts import ConcurrencyBody
         from admin.server import app
         from admin.db import engine
         from admin.security import create_admin_token
+
+        assert ConcurrencyBody(base_inflight=2).base_inflight == 2
+        for invalid in ({}, {"base_inflight": None}):
+            try:
+                ConcurrencyBody(**invalid)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("invalid xingchi concurrency body was accepted")
 
         backfill_schema_ready = []
         start_backfill = rollup.start_backfill_thread
@@ -61,6 +75,11 @@ def main():
                 from zoneinfo import ZoneInfo
                 assert str(ZoneInfo('Asia/Shanghai')) == 'Asia/Shanghai'
                 headers = {'X-Admin-Token': create_admin_token()}
+                xingchi = client.put(
+                    '/api/xingchi/concurrency', headers=headers,
+                    json={'account_inflight': 2, 'apply_to_all': True})
+                assert xingchi.status_code == 200, xingchi.text
+                assert xingchi.json().get('applied_to_all') is True, xingchi.text
                 import jwt
                 from admin.config import settings
                 shell_token = jwt.encode({'sub': settings.ADMIN_USERNAME, 'local_shell': True,

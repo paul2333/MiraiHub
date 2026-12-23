@@ -25,7 +25,9 @@ from admin.routers.stats import _model_pool_stats_agg  # noqa: E402
 
 
 def test_empty_uid_account_at_inflight_limit_is_not_usable():
-    engine = create_engine(settings.DATABASE_URL, future=True)
+    # This regression owns its schema. Never use settings.DATABASE_URL here:
+    # another collected module may have loaded the deployment configuration.
+    engine = create_engine("sqlite://", future=True)
     Base.metadata.create_all(engine)
     db = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)()
     held = 0
@@ -55,4 +57,4 @@ def test_empty_uid_account_at_inflight_limit_is_not_usable():
             for _ in range(held):
                 POOL.release(POOL.key_for(acc))
         db.close()
-        Base.metadata.drop_all(engine)
+        engine.dispose()

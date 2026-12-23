@@ -179,9 +179,11 @@ docs/**
 tests/*
 # 包初始化文件必须入库：两个用例写着 `from tests import assert_test_database`
 !tests/__init__.py
+!tests/gateway_contract_baseline.txt
 !tests/test_android_signing.py
 !tests/test_qimei_rotation.py
 !tests/test_anthropic_tool_result_image.py
+!tests/test_marvis_anthropic_tools.py
 !tests/test_marvis_content_fingerprint.py
 !tests/test_marvis_device_binding.py
 !tests/test_marvis_egress_pool.py
@@ -190,6 +192,7 @@ tests/*
 !tests/test_raccoon_quota_surface.py
 !tests/test_platform_rating.py
 !tests/test_workbuddy_credential_codec.py
+!tests/test_issue296_keepalive_jar.py
 # 回归：docker（APP_ENV=prod）首启被启动断言拒绝的那一类事故。
 !tests/test_docker_env.py
 !tests/test_negative_credit_repair.py
@@ -197,12 +200,19 @@ tests/*
 # 每条 PR 的 .gitignore 改动都插在 `!tests/test_upstream_auth_guard.py` 后面，
 # 攒几条以后基线偏移，新 PR 就必然在同一处冲突（本地合一次要手解一次）。
 !tests/test_accounts_job_auth.py
+!tests/test_export_file_delivery.py
 !tests/test_xingchi_inflight.py
 !tests/test_xingchi_cleanup_atomicity.py
 !tests/test_xingchi_model_catalog.py
+!tests/test_xingchi_client_fingerprint.py
+!tests/test_xingchi_loop_failover.py
 !tests/test_keepalive_schedule_next.py
 !tests/test_models_sync_skipped.py
 !tests/test_xingchi_observe_slice.py
+!tests/test_xingchi_review_followup.py
+!tests/test_xingchi_review_http_identity.py
+!tests/test_xingchi_fit_context.py
+!tests/test_xingchi_history_repair.py
 !tests/test_stats_pool_availability.py
 !tests/test_xingchi_relay_truncation.py
 # Trae 新模型同步/通道判定回归（锁「上游发了新模型但同步不到」这个故障）
@@ -214,6 +224,10 @@ tests/*
 !tests/test_upstream_auth_guard.py
 # 星驰「导入账号」回归（issue #155：控制台入口画出来了、后端没接 import_batch）
 !tests/test_xingchi_import.py
+# issue #196：jar 续期 / 自动重登链路缺口与可观测性
+!tests/test_issue196_jar_relogin_visibility.py
+# issue #200：星驰浏览器登录入口在无头 VPS / 容器里的能力校验
+!tests/test_issue200_xingchi_login_capability.py
 scripts/build_trae_catalog.py
 scripts/build_trae_icube.py
 
@@ -353,6 +367,8 @@ tools/set_safe_context_limits.py
 !tests/test_marvis_qimei_*.py
 # 部署开关（QIMEI 快照 / 受管身份 / 生成器路由）不能泄漏进测试进程
 !tests/conftest.py
+!tests/test_observation_queue.py
+!tests/test_database_isolation.py
 !tests/qimei_*_sdk_vectors.json
 !tests/test_marvis_uskey_qimei_reload.py
 !tests/test_marvis_device_identity.py
@@ -413,6 +429,9 @@ admin/platform/marvis/core/qimei_state.lock
 !tests/test_enterprise_sentinel.py
 !tests/test_xingchi_rewards_slice.py
 !tests/test_xingchi_fast_resilience_and_concentrate.py
+# WorkBuddy 5.13 路径兼容（2026-12-12，#191）：登录态目录 / 主程序定位 / 进程名
+!tests/test_workbuddy_client_layout.py
+
 # WPS 灵犀设备台账（运行期状态，含账号 uid，不入库）
 /admin/platform/wps_lingxi/core/device_pool.json
 /admin/platform/wps_lingxi/core/device_pool.json.tmp
@@ -425,6 +444,8 @@ admin/platform/marvis/core/qimei_state.lock
 out/
 # 运行时观测日志（测试/本地跑会生成，不入库）
 observe/
+!tests/test_marvis_desktop_config.py
+!tests/test_xingchi_text_cleanup.py
 
 # 手工/编辑器备份（改源码前留的副本，不属于发布内容）
 *.bak
@@ -433,3 +454,18 @@ observe/
 # 第三方客户端转储与本地预览稿（调试材料，含会话 cookie，绝不入库）
 meoo/
 /admin/ui/_preview/
+!tests/test_experience_optimization.py
+!tests/test_ui_hot_update.py
+# Loomy 平台堵塞：流中断必须收成终止帧 + 退避分档（见 FIXED-BUGS 五·补53）
+!tests/test_loomy_congestion_terminal.py
+!scripts/build_ui_update.py
+
+# 本机排障与验证产物（含测试库、截图、临时脚本，绝不入库）
+.mysql-*
+verification/
+verificationmarvis-*/
+
+# 本机运行残留：DSH 内存脚本、探测缓存、runtime-check 临时库
+_dsh-oom/
+_tmp/
+wb-runtime-check-*/

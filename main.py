@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""main.py — 一键拉起 workbuddy2api（单端口单进程部署）。
+"""main.py — 一键拉起 MiraiHub（单端口单进程部署）。
 
 本项目对外只暴露「一个端口」即可：
   - 管理后台前端（index.html）与后端 API：http://127.0.0.1:8790/admin
@@ -136,6 +136,68 @@ def _load_dotenv() -> None:
 
 
 _load_dotenv()
+
+
+def _load_env_sync_module():
+    """加载 `admin/env_sync.py` 并注册进 `sys.modules`。
+
+    两个约束让这里不能简写成一句话：
+
+    1. 不能用 `import admin.env_sync` —— 那会执行 `admin/__init__.py`，把整个
+       平台模块树拉进来，正好踩在"依赖自检之前"的雷区上（缺依赖时本来应该由
+       `_interpreter_with_deps` 先接管）；
+    2. `exec_module` 之前**必须**把模块放进 `sys.modules`。`dataclasses` 在
+       处理 `field(default_factory=...)` 时会做
+       `sys.modules.get(cls.__module__).__dict__`，没注册就是
+       `'NoneType' object has no attribute '__dict__'`。
+    """
+    import importlib.util
+
+    name = "wb_env_sync"
+    cached = sys.modules.get(name)
+    if cached is not None:
+        return cached
+    spec = importlib.util.spec_from_file_location(name, ROOT / "admin" / "env_sync.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("admin/env_sync.py 不可加载")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
+    return module
+
+
+def _sync_env_sections(dry_run: bool = False) -> list:
+    """把 `.env.example` 里带 `# @new` 标记的新增分节补进 `.env`。
+
+    为什么要有这一步：`.env.example` 是模板，存量部署的 `.env` 早就建好了。
+    升级之后新加的开关（`WB_SCHEDULER_INPROC`、`ADMIN_SHUTDOWN_DRAIN_TIMEOUT`…）
+    在用户的 `.env` 里根本不存在 —— 代码里的 `os.getenv(..., 默认值)` 会兜住
+    功能，但用户永远不知道有这个开关存在。这里把缺失的分节**注释形式**追加
+    进去：看得见、可取消注释、不会替用户做决定。
+
+    范围只限带 `# @new` 的分节：整份模板比用户 `.env` 多十几节，全搬过去会把
+    8KB 的配置灌成 22KB 注释墙，用户第一反应是"你们把我配置改了"。
+
+    `dry_run=True` 只算差异不落盘 —— `--status` 之类不该顺手改人家文件。
+    """
+    example = ROOT / ".env.example"
+    if not example.is_file():
+        return []
+    try:
+        module = _load_env_sync_module()
+        result = module.sync_best_effort(ROOT / ".env", example,
+                                         label=".env", dry_run=dry_run)
+        return list(result.added_sections) if result is not None else []
+    except Exception:  # noqa: BLE001 - 补齐失败绝不能挡住启动
+        return []
+
+
+#: 启动前不落盘，只记下"有哪些新增分节等着写"：查状态/停止不该改用户的 .env。
+_ENV_PENDING = _sync_env_sections(dry_run=True)
 
 _PRINT_LOCK = threading.Lock()
 
@@ -390,16 +452,34 @@ def _app_target() -> str:
     return value or DEFAULT_APP_TARGET
 
 
+def _shutdown_grace_seconds() -> int:
+    """关停时允许 uvicorn 等连接关完的秒数（WB_SHUTDOWN_GRACE，默认 10，0=不等）。
+
+    不给上限时 uvicorn 会一直等 `server_state.connections` 清空：一个占着
+    keep-alive 不撒手的客户端、或一条没写完的 SSE，会让进程停在"pid 还在、
+    端口不听、Ctrl+C 没反应"的中间态。
+    """
+    raw = (os.getenv("WB_SHUTDOWN_GRACE") or "").strip()
+    if not raw:
+        return 10
+    try:
+        return max(0, int(float(raw)))
+    except (TypeError, ValueError):
+        return 10
+
+
 def _worker_command(*, host: str, port: int, app_target: str,
                     control_dir: Path | None = None) -> list[str]:
     """构造单 worker 启动命令：任务 3 的 managed runner，不再是 uvicorn 命令行。
 
     只有运行器知道"封口 → 排空 → 停服 → 退出码"，父进程才能区分
-    "受理的计划重启（75）"和"真崩了（其它码）"。
+    "受理的计划重启（75）"和"真崩了（其它码）"。关停等连接的秒数也一并显式
+    交给它，别让默认值变成无限等待。
     """
     cmd = [PY, "-m", WORKER_MODULE,
            "--host", host, "--port", str(port), "--app", app_target,
-           "--log-level", "info"]
+           "--log-level", "info",
+           "--timeout-graceful-shutdown", str(_shutdown_grace_seconds())]
     if control_dir is not None:
         cmd += ["--control-dir", str(control_dir)]
     return cmd
@@ -708,39 +788,53 @@ def _process_start_time(pid: int):
         return None
 
 
-def _owner_process_matches(record: dict) -> bool:
-    """登记里的 pid 现在还是不是同一代所有者（防 pid 被复用后误判）。
+def _owner_probe(record: dict) -> tuple[bool, str]:
+    """登记里的所有者现在是否**可证明确实**活着：返回 (是否活, 判据)。
 
-    判据顺序（任一能证伪就返回 False；都取不到时宁可保留）：
-      1. pid 还活着；
-      2. 进程创建时间与登记里的 started_at 对得上（内核提供，pid 复用时必然不符）；
-      3. 命令行还是本项目入口 —— 相对路径启动（守护脚本就是 main.py）也算，
-         所以只要求出现 main.py / admin.managed_worker，或通过严格判据。
+    旧实现只要求"pid 打得开"，而且命令行取不到时默认判活（"宁可保留"）。
+    Windows 上这两条会合起来骗人：OpenProcess 对无权访问的 pid 返回
+    ERROR_ACCESS_DENIED(5)，`_pid_alive` 按保守策略当成活着；命令行又可能
+    因为 WMI/权限取到空串 —— 于是一个早已退出、pid 被系统复用掉的登记，
+    会被报成"既有实例正在运行（pid …）"，而 `--restart` 只能回一句
+    "状态暂不可用"，端口上其实什么都没在听。
+
+    现在的判据只认**正面证据**，任一成立才算活：
+      1. pid 活着，且命令行是本项目入口（守护脚本的 `main.py` 也算）；
+      2. pid 活着，命令行取不到，但内核给的创建时间与登记里的 started_at 吻合
+         （pid 复用时这两个数必然对不上）。
+    两条都拿不到（命令行空 + 创建时间读不出）→ 判为过期登记。
     """
     try:
         pid = int(record.get("owner_pid") or 0)
     except (TypeError, ValueError):
-        return False
+        return False, "登记里的 pid 不可读"
     if not pid or not _pid_alive(pid):
-        return False
+        return False, "pid %s 已退出" % (pid or "?")
     started = _process_start_time(pid)
-    recorded = record.get("started_at")
-    if started is not None:
-        try:
-            reference = float(recorded)
-        except (TypeError, ValueError):
-            reference = None
-        if reference is not None:
-            # 登记比进程自身创建更早、或晚了整整一天，只能是 pid 被复用了。
-            if started > reference + 5.0 or started < reference - 86400.0:
-                return False
+    try:
+        reference = float(record.get("started_at"))
+    except (TypeError, ValueError):
+        reference = None
+    if started is not None and reference is not None:
+        # 登记比进程自身创建更早、或晚了整整一天，只能是 pid 被复用了。
+        if started > reference + 5.0 or started < reference - 86400.0:
+            return False, "pid %d 已被别的进程复用" % pid
     cmd = _cmdline_of(pid)
-    if not cmd:
-        return True  # 取不到命令行：不据此否定（宁可保留，也不删活人的登记）
-    lowered = cmd.replace(chr(92), "/").lower()
-    if "main.py" in lowered or WORKER_MODULE in lowered:
-        return True
-    return _looks_like_our_service(cmd)
+    if cmd:
+        lowered = cmd.replace(chr(92), "/").lower()
+        if "main.py" in lowered or WORKER_MODULE in lowered:
+            return True, "命令行匹配"
+        if _looks_like_our_service(cmd):
+            return True, "命令行匹配（服务形态）"
+        return False, "pid %d 上的进程不是本项目" % pid
+    if started is not None and reference is not None:
+        return True, "创建时间匹配（命令行取不到）"
+    return False, "pid %d 的命令行与创建时间都取不到" % pid
+
+
+def _owner_process_matches(record: dict) -> bool:
+    """登记里的 pid 现在还是不是同一代所有者（防 pid 被复用后误判）。"""
+    return _owner_probe(record)[0]
 
 
 def _iter_registries() -> list[dict]:
@@ -781,7 +875,11 @@ def _find_live_owner(port: int | None = None) -> dict | None:
 
 
 def _clear_stale_registries(port: int | None = None) -> list[str]:
-    """按身份清掉死掉的登记（pid 已退出，或 pid 已被别的程序复用）。"""
+    """按身份清掉死掉的登记（pid 已退出，或 pid 已被别的程序复用）。
+
+    清理时把判据一起打出来：控制台看到"清理了过期登记（pid 5716 已退出）"
+    就知道守卫为什么忽然放行，而不是只看到一句"清理了…"。
+    """
     removed: list[str] = []
     for record in _iter_registries():
         if not _record_is_ours(record):
@@ -793,7 +891,8 @@ def _clear_stale_registries(port: int | None = None) -> list[str]:
                 recorded_port = 0
             if recorded_port != int(port):
                 continue
-        if _owner_process_matches(record):
+        matched, reason = _owner_probe(record)
+        if matched:
             continue
         registry = OwnerRegistry(int(record.get("port") or 0), ROOT)
         try:
@@ -802,6 +901,7 @@ def _clear_stale_registries(port: int | None = None) -> list[str]:
             recorded_pid = 0
         if registry.clear(owner_pid=recorded_pid,
                           identity=record.get("owner_identity") or ""):
+            _log("[main] 过期登记已清理：%s（%s）" % (registry.path, reason))
             removed.append(str(registry.path))
     return removed
 
@@ -872,7 +972,7 @@ def _print_manual_recovery(pid, port: int, *, reason: str) -> None:
         _log("[main]     - 面板/服务管理器里停止本服务，或执行 stop-service.bat")
         _log("[main]     - taskkill /PID %s /T /F" % (pid or "<pid>"))
     else:
-        _log("[main]     - systemctl stop workbuddy2api（或宝塔面板「停止」）")
+        _log("[main]     - systemctl stop miraihub（或宝塔面板「停止」）")
         _log("[main]     - kill -TERM %s，等它自己退出后再启动" % (pid or "<pid>"))
     _log("[main]   或改用其它端口：python main.py --port %d" % (int(port) + 1))
     _log("[main]   确认要强制接管（会中断在途工作）：python main.py --force")
@@ -880,8 +980,8 @@ def _print_manual_recovery(pid, port: int, *, reason: str) -> None:
 #: 宝塔面板的 pid 文件路径。写在这里，面板「停止」按钮才杀得对进程。
 #: Windows 上没有该目录树（`/www/...` 会被解析成 `<盘符>:\www\...`，
 #: 于是在项目之外凭空造目录），改用项目内的隐藏文件。
-_PIDFILE = (Path("/www/server/python_project/vhost/pids/workbuddy2api.pid")
-            if os.name != "nt" else ROOT / ".workbuddy2api.pid")
+_PIDFILE = (Path("/www/server/python_project/vhost/pids/miraihub.pid")
+            if os.name != "nt" else ROOT / ".miraihub.pid")
 
 
 def _write_pidfile() -> None:
@@ -1554,7 +1654,7 @@ class Supervisor:
             self._phase_hint = phase_hint
         record = {
             "version": 1,
-            "kind": "workbuddy2api-owner",
+            "kind": "miraihub-owner",
             "owner_pid": os.getpid(),
             "owner_identity": self.identity,
             "root": str(self.root),
@@ -1710,7 +1810,7 @@ class Supervisor:
                 return self._stop_pending()
         record = {
             "version": 1,
-            "kind": "workbuddy2api-generation",
+            "kind": "miraihub-generation",
             "instance_id": instance,
             "child_pid": None,
             "generation": context["generation"],
@@ -2069,6 +2169,10 @@ def _cmd_status(args) -> int:
         for item in live:
             _log("        --port %s（pid %s）" % (item.get("port"), item.get("owner_pid")))
         return EXIT_REFUSED
+    if record is None:
+        # 查状态时顺手把过期登记清掉：否则它会在下一次启动/重启时冒充"活实例"。
+        _clear_stale_registries(port_arg)
+        _clean_stale_pidfile()
     if record is not None:
         port = int(record.get("port") or port_arg or _default_port())
     else:
@@ -2197,6 +2301,109 @@ def _stop_owner(record, args) -> int:
              % port)
         return EXIT_UNMANAGED
     _log("[main] 已停止（所有者 pid %d 退出，端口 %d 已释放）" % (owner_pid, port))
+    return EXIT_OK
+
+
+def _clean_stale_pidfile() -> None:
+    """pid 文件指向的进程已经不是本项目实例时删掉它。
+
+    宝塔等面板是照这个文件去 `kill` 的：owner 被强杀后文件里留着旧 pid，
+    pid 被系统复用之后，"停止"按钮就杀到别人头上了。
+    """
+    try:
+        raw = _PIDFILE.read_text(encoding="utf-8").strip()
+    except OSError:
+        return
+    try:
+        pid = int(raw)
+    except (TypeError, ValueError):
+        pid = 0
+    if pid > 0 and pid != os.getpid() and _pid_alive(pid):
+        lowered = (_cmdline_of(pid) or "").replace(chr(92), "/").lower()
+        if "main.py" in lowered or WORKER_MODULE in lowered:
+            return
+    try:
+        _PIDFILE.unlink()
+    except OSError:
+        return
+    _log("[main] 清了过期的 pid 文件：%s（原 pid %s）" % (_PIDFILE, raw or "?"))
+
+
+def _cmd_clean_stale(args) -> int:
+    """只清过期登记：不启动、不停止、不结束任何进程。"""
+    port_arg = _resolve_port_arg(args)
+    removed = _clear_stale_registries(port_arg)
+    _clean_stale_pidfile()
+    scope = ("端口 %d" % int(port_arg)) if port_arg is not None else "全部端口"
+    if not removed:
+        _log("[main] 没有需要清理的过期登记（%s）" % scope)
+        return EXIT_OK
+    _log("[main] 已清理 %d 份过期登记（%s）" % (len(removed), scope))
+    return EXIT_OK
+
+
+def _env_sync_module():
+    """加载 admin/env_sync.py（不碰 admin 包的初始化，见 _load_env_sync_module）。"""
+    return _load_env_sync_module()
+
+
+def _cmd_env_diff() -> int:
+    """只列出 `.env` 里缺少的分节，不写任何文件。"""
+    env_file = ROOT / ".env"
+    example = ROOT / ".env.example"
+    if not example.is_file():
+        _log("[main] 找不到 .env.example：%s" % example)
+        return EXIT_FAILURE
+    if not env_file.is_file():
+        _log("[main] 还没有 .env：复制模板即可 —— copy .env.example .env")
+        return EXIT_OK
+    try:
+        result = _env_sync_module().sync_env(env_file, example, dry_run=True)
+    except Exception as exc:  # noqa: BLE001
+        _log("[main] 比对失败：%s" % exc)
+        return EXIT_FAILURE
+    if not result.changed:
+        _log("[main] .env 与模板一致，没有需要补齐的分节")
+        return EXIT_OK
+    _log("[main] .env 缺少 %d 个分节 / %d 个配置项："
+         % (len(result.added_sections), len(result.added_keys)))
+    for title in result.added_sections:
+        _log("        · %s" % title)
+    if result.sensitive:
+        _log("[main] 其中敏感项需要人工核对（不会自动写入）：%s"
+             % "、".join(sorted(set(result.sensitive))))
+    _log("[main] 写入（注释形式，不改变行为）：python main.py --env-sync")
+    return EXIT_OK
+
+
+def _cmd_env_sync() -> int:
+    """把缺失分节追加进 `.env`（注释形式，原文件先备份成 .env.bak）。"""
+    env_file = ROOT / ".env"
+    example = ROOT / ".env.example"
+    if not example.is_file():
+        _log("[main] 找不到 .env.example：%s" % example)
+        return EXIT_FAILURE
+    if not env_file.is_file():
+        _log("[main] 还没有 .env：复制模板即可 —— copy .env.example .env")
+        return EXIT_OK
+    try:
+        result = _env_sync_module().sync_env(env_file, example)
+    except Exception as exc:  # noqa: BLE001
+        _log("[main] 补齐失败：%s" % exc)
+        return EXIT_FAILURE
+    if not result.changed:
+        _log("[main] .env 已是最新，无需补齐")
+        return EXIT_OK
+    _log("[main] 已追加 %d 个分节 / %d 个配置项到 %s"
+         % (len(result.added_sections), len(result.added_keys), env_file))
+    for title in result.added_sections:
+        _log("        · %s" % title)
+    if result.backup is not None:
+        _log("[main] 原文件已备份：%s" % result.backup)
+    if result.sensitive:
+        _log("[main] 敏感项需人工核对（未写入）：%s"
+             % "、".join(sorted(set(result.sensitive))))
+    _log("[main] 追加的都是注释行，取消行首 # 才生效；默认值由代码兜住")
     return EXIT_OK
 
 
@@ -2370,6 +2577,17 @@ def _handle_busy_port(host: str, port: int, force: bool = False) -> int:
 
 def _cmd_start(args) -> int:
     """普通启动 / --restart：先问所有者状态，再决定是报状态、重启还是启动。"""
+    # 真正启动时才写 .env（--status / --stop 不碰用户文件），且只写带 @new 的分节。
+    synced = _sync_env_sections()
+    if synced:
+        _log("[main] .env 已自动追加 %d 个新配置分节（均为注释形式，"
+             "取消行首 # 即可生效）：" % len(synced))
+        for title in synced:
+            _log("        · %s" % title)
+        _log("[main]   原文件已备份为 .env.bak；不取消注释也能正常跑（代码默认值兜底）")
+    elif _ENV_PENDING:
+        _log("[main] 提示：模板里有 %d 个新配置分节尚未写入 .env，"
+             "查看：python main.py --env-diff" % len(_ENV_PENDING))
     host, port = _resolve_host_port(args)
     live = _find_live_owner(port)
     if live is not None:
@@ -2379,6 +2597,7 @@ def _cmd_start(args) -> int:
     removed = _clear_stale_registries(port)
     if removed:
         _log("[main] 清理了已退出的所有者登记：%s" % ", ".join(removed))
+        _clean_stale_pidfile()
     origin = "restart" if bool(getattr(args, "restart", False)) else "start"
     outcome = _drain_orphan(port, origin=origin, wait=_orphan_wait(args))
     if outcome == "unreachable":
@@ -2440,7 +2659,8 @@ def _early_duplicate_exit(argv) -> int | None:
     """
     argv = list(argv or [])
     # 这些模式要对既有实例做事，必须走完整路径，不能被当成「重复启动」
-    passthrough = {"--status", "--stop", "--restart", "--force", "-h", "--help"}
+    passthrough = {"--status", "--stop", "--restart", "--force", "--clean-stale",
+                   "--env-sync", "--env-diff", "-h", "--help"}
     if any(arg in passthrough for arg in argv):
         return None
     raw_port = None
@@ -2482,7 +2702,7 @@ def main(argv=None) -> int:
         os.execv(py, [py, os.path.abspath(__file__)] + forward)
 
     ap = argparse.ArgumentParser(
-        description="workbuddy2api 一键启动（单端口：管理后台 + 内嵌网关）")
+        description="MiraiHub 一键启动（单端口：管理后台 + 内嵌网关）")
     # 默认值设为 None：用来区分"命令行显式指定"与"没写、应回落到 .env"。
     # 若默认写成 0.0.0.0/8790，就分不清用户是否真的要这个值，也就无法让
     # 命令行压过 .env（见 _resolve_host_port）。
@@ -2501,6 +2721,12 @@ def main(argv=None) -> int:
                     help="停止本部署运行中的所有者（先排空，不强杀）")
     ap.add_argument("--status", action="store_true",
                     help="查询本部署所有者状态（脚本探活用；配 --json 输出一行 JSON）")
+    ap.add_argument("--clean-stale", action="store_true",
+                    help="只清理已退出/pid 被复用的过期所有者登记，不启动也不停止任何进程")
+    ap.add_argument("--env-sync", action="store_true",
+                    help="把 .env.example 里新增的分节补进 .env（注释形式，不改行为）")
+    ap.add_argument("--env-diff", action="store_true",
+                    help="只看 .env 与 .env.example 的差异，不写任何文件")
     ap.add_argument("--json", action="store_true",
                     help="与 --status 一起用：只输出一行 JSON")
     ap.add_argument("--wait-timeout", type=float, default=0.0,
@@ -2509,6 +2735,12 @@ def main(argv=None) -> int:
 
     if args.stop:
         return _cmd_stop(args)
+    if args.env_diff:
+        return _cmd_env_diff()
+    if args.env_sync:
+        return _cmd_env_sync()
+    if args.clean_stale:
+        return _cmd_clean_stale(args)
     if args.status:
         return _cmd_status(args)
     return _cmd_start(args)

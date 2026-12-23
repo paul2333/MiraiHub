@@ -66,6 +66,8 @@ export interface SyncConfigPayload {
   secret_revealable?: boolean
   /** 新后端：线上地址只接受 https（SYNC_ALLOW_HTTP 未开）。 */
   https_only?: boolean
+  /** 本机客户端（桌面 EXE / 安卓）用壳随机生成的后台口令，用户不可知；鉴权由已登录会话承担。 */
+  desktop_client?: boolean
   is_auto_generated: boolean
   last_push_at?: number | string | null
   last_push_result?: SyncRemoteResult | null
@@ -301,6 +303,7 @@ export function isSecretMasked(config: SyncConfigPayload | null | undefined): bo
  * 首次填写（库里还没有地址）、地址没变、清空输入框（后端不写库）都不需要。
  */
 export function needsAdminPassword(form: SyncFormInput, baseline: SyncConfigPayload | null | undefined): boolean {
+  if (baseline?.desktop_client === true) return false
   const saved = normalizeRemoteUrl(baseline?.remote_url)
   const next = normalizeRemoteUrl(form.remoteUrl)
   return Boolean(saved) && Boolean(next) && next !== saved

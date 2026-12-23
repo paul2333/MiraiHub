@@ -3,7 +3,7 @@ import type { Translate } from '@/i18n'
 import type { ImportParseResult, ImportPreviewRow } from './account-add'
 
 /** Split a validated JSON container while retaining each value's original text. */
-function entriesOf(text: string): string[] {
+export function entriesOf(text: string): string[] {
   const body = text.slice(1, -1)
   if (!body.trim()) return []
   const entries: string[] = []

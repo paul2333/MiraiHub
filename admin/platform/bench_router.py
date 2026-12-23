@@ -25,11 +25,12 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from admin.db import get_db
+from admin.db import get_stats_db as get_db
+from admin.observation import ObservationRoute
 from admin.models import UsageLog
 from admin.security import require_admin
 
-router = APIRouter(prefix="/api/platform", tags=["platform-bench"])
+router = APIRouter(route_class=ObservationRoute, prefix="/api/platform", tags=["platform-bench"])
 
 #: 视为成功的 error_kind
 _OK_KINDS = ("", "success")
@@ -53,6 +54,12 @@ def platform_speed(hours: int = Query(default=24, ge=1, le=720),
     返回按 `score` 升序（最快最稳在前），并附带每个平台的样本量，
     样本太少的平台会被标注 —— 避免「1 个请求跑得快」就排第一。
     """
+    from admin.stats_cache import cache_key, cached
+    return cached(cache_key('platform_speed', (hours, model)),
+                  lambda: _platform_speed(db, hours, model), ttl=30.0)
+
+
+def _platform_speed(db, hours, model):
     since = datetime.utcnow() - timedelta(hours=hours)
     q = (db.query(
             UsageLog.platform,
@@ -66,7 +73,7 @@ def platform_speed(hours: int = Query(default=24, ge=1, le=720),
         q = q.filter(UsageLog.model == model)
 
     buckets: dict[str, dict] = {}
-    for platform, kind, ttfb, latency, completion in q.all():
+    for platform, kind, ttfb, latency, completion in q.yield_per(1000):
         key = (platform or "").strip().lower() or "unknown"
         bucket = buckets.setdefault(key, {
             "platform": key,

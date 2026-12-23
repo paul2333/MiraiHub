@@ -9,6 +9,7 @@
  * 契约见 docs/ui-v2/contracts/accounts.md。
  */
 import { describe, expect, it } from 'vitest'
+import { fmtFullTime } from '@/utils/format'
 import {
   ACCOUNT_SORT_KEYS,
   accountFeatures,
@@ -32,7 +33,7 @@ function account(overrides: Partial<AccountItem> & { id: number }): AccountItem 
   const base: AccountItem = {
     id: overrides.id,
     name: '账号 ' + overrides.id,
-    uid: '19300001234',
+    uid: 'acct_demo_1234',
     platform: 'workbuddy',
     domain: '',
     status: 'active',
@@ -125,7 +126,7 @@ describe('accountStatusMeta：状态页签与 Badge', () => {
   it('冷却 / 熔断 / 降级按 gateway_reason 区分，标题带恢复时间', () => {
     const cooling = accountStatusMeta(account({ id: 3, gateway_state: 'cooling', gateway_reason: 'cooling', gateway_until: '2026-11-23T06:00:00Z' }))
     expect(cooling).toMatchObject({ key: 'cooling', label: '冷却', tone: 'warn' })
-    expect(cooling.title).toContain('至 2026-11-23 06:00')
+    expect(cooling.title).toContain(`至 ${fmtFullTime('2026-11-23T06:00:00Z')}`)
     expect(accountStatusMeta(account({ id: 4, gateway_state: 'cooling', gateway_reason: 'breaker' })).key).toBe('breaker')
     expect(accountStatusMeta(account({ id: 5, gateway_state: 'cooling', gateway_reason: 'breaker' })).label).toBe('熔断')
     expect(accountStatusMeta(account({ id: 6, gateway_state: 'cooling', gateway_reason: 'degraded' })).key).toBe('degraded')
@@ -134,7 +135,7 @@ describe('accountStatusMeta：状态页签与 Badge', () => {
 
 describe('maskAccountId / toAccountRows：行数据', () => {
   it('UID 脱敏保留首 3 末 4；短串原样', () => {
-    expect(maskAccountId('19300001234')).toBe('193****1234')
+    expect(maskAccountId('acct_demo_1234')).toBe('acc****1234')
     expect(maskAccountId('123')).toBe('123')
   })
 
@@ -189,7 +190,7 @@ describe('accountTabCounts / filterAccountRows：页签与筛选', () => {
 
   it('搜索名称 / UID / 绑定 Key；积分区间', () => {
     expect(filterAccountRows(rows, { q: '主号' }).map((row) => row.id)).toEqual([1])
-    expect(filterAccountRows(rows, { q: '19300001234' })).toHaveLength(4)
+    expect(filterAccountRows(rows, { q: 'acct_demo_1234' })).toHaveLength(4)
     expect(filterAccountRows(rows, { q: '主 key' }).map((row) => row.id)).toEqual([1])
     expect(filterAccountRows(rows, { min: 500 }).map((row) => row.id)).toEqual([1, 4])
     expect(filterAccountRows(rows, { min: 0, max: 200 }).map((row) => row.id)).toEqual([2, 3])

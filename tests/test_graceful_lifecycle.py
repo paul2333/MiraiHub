@@ -49,6 +49,7 @@ import unittest
 from datetime import datetime
 from pathlib import Path
 from unittest import mock
+from unittest import mock
 
 ROOT = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, str(ROOT))
@@ -651,6 +652,27 @@ class LifecycleStateTests(unittest.IsolatedAsyncioTestCase):
 class DrainingMiddlewareTests(unittest.IsolatedAsyncioTestCase):
     """原生 ASGI 中间件的准入边界与协议信封。"""
 
+    async def asyncSetUp(self):
+        """固定「非生产」：这批用例测准入，不该跟着部署的 APP_ENV 漂移。
+
+        `LifecycleMiddleware` 里有两条独立策略：
+
+            if is_drain_exempt(path, method) or env_guard.is_prod_blocked(path):
+
+        左边是「观察通道不计入在途」，右边是「生产环境封禁高危接口」。但在
+        `APP_ENV=prod` 的部署上跑测试时，右侧会把 `/api/maintenance/restore`
+        一并判成豁免 —— 于是"业务路径必须计入在途"的断言莫名其妙地失败，
+        而失败原因和被测逻辑毫无关系。
+
+        这里把右侧钉成 False，让两条策略解耦；生产封禁本身另有专门用例覆盖。
+        """
+        from admin import env_guard
+
+        self._prod_guard = mock.patch.object(env_guard, "is_prod_blocked",
+                                             return_value=False)
+        self._prod_guard.start()
+        self.addCleanup(self._prod_guard.stop)
+
     async def test_first_frame_then_drain_then_tail_frame(self):
         state = Lifecycle()
         state.mark_ready()
@@ -1037,7 +1059,7 @@ class RealAppHttpTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.lifecycle.reset()
         self.env_guard.IS_PROD = self._saved_prod
-        self.abuse_guard.reset("203.0.113.7")
+        self.abuse_guard.reset("unknown")
 
     async def call(self, method, path, *, headers=None, body=b"", session=None):
         session = session or _Session(body=body)
@@ -1076,7 +1098,9 @@ class RealAppHttpTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(forbidden, blob)
 
     async def test_banned_client_gets_old_ban_response_before_draining_reject(self):
-        banned_ip = "203.0.113.7"
+        # Invalid synthetic peer maps to the guard's stable fallback key and
+        # avoids embedding a routable address in this public test fixture.
+        banned_ip = "unknown"
         with self.abuse_guard._lock:
             self.abuse_guard._banned[banned_ip] = (time.time() + 60, 1)
         self.lifecycle.begin("restart", "op-ban")
@@ -1228,7 +1252,7 @@ def _isolated_startup(server_module):
         enter(mock.patch("admin.runtime_settings.apply_overrides", lambda db: 0))
         enter(mock.patch("admin.platform.install_paths.warmup", lambda: None))
         enter(mock.patch("admin.wb_paths.load_into_wb", lambda: {}))
-        enter(mock.patch("wb_install.WB", _StubWB))
+        enter(mock.patch("admin.platform.workbuddy.core.wb_install.WB", _StubWB))
         enter(mock.patch("admin.scheduler.start_scheduler", lambda: None))
         enter(mock.patch("admin.post_login.resume", lambda: None))
         enter(mock.patch("admin.upstream_http.install_ssl_defaults", lambda: None))
@@ -1615,10 +1639,12 @@ class SchedulerLeaseTests(unittest.TestCase):
         from admin import scheduler
 
         self.scheduler = scheduler
+        scheduler.reset_stop()
         scheduler._last_platform_seed = 0.0
 
     def tearDown(self):
         self.state.reset()
+        self.scheduler.reset_stop()
         self.scheduler._last_platform_seed = 0.0
 
     def _add_due_schedule(self, tmp):

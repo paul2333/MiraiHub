@@ -169,12 +169,12 @@ class ApiKey(Base):
     # 绑定的模型分组 id；0 = 未绑定（可用全部启用模型）。分组被删时按 0 处理（自动降级）
     group_id = Column(Integer, default=0)
     # NULL = public pool; a reservation survives revocation until explicitly released.
-    #: 是否走「聚合模型」路由（默认开）。
+    #: 是否走「聚合模型」路由（新建默认关）。
     #:
     #: 开：`/v1/models` 返回跨平台聚合列表，调用聚合名可以由网关
     #:     挑任意平台转发（多平台负载分摊）。
     #: 关：只返回该平台自己的模型，行为与以前一致。
-    aggregate = Column(Boolean, default=True, nullable=False, server_default="1")
+    aggregate = Column(Boolean, default=False, nullable=False, server_default="0")
 
     account_id = Column(Integer, nullable=True, default=None)
     #: 多选独占账号（JSON 数组的 id 列表）。**优先于 `account_id`**。

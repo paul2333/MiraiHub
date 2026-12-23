@@ -24,17 +24,18 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 from admin import routing_policy
 from typing import Literal
-from sqlalchemy import func
-from sqlalchemy.orm import Session, defer
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session, defer, load_only
 
 from admin import credits as credit_rules
-from admin.db import get_db
+from admin.db import get_stats_db as get_db
+from admin.observation import ObservationRoute
 from admin.models import Account, UsageLog
 from admin.platform import scope as platform_scope
 from admin.security import require_admin
 from admin.selection_order import ordered_accounts
 
-router = APIRouter(prefix="/api/credits", tags=["credits"])
+router = APIRouter(route_class=ObservationRoute, prefix="/api/credits", tags=["credits"])
 
 
 def _snapshot_of(acc: Account) -> dict:
@@ -378,26 +379,32 @@ def _credit_usage_payload(db: Session, days: int, account_id, top, request):
     # 之前完全没有 platform 过滤，前端传了也白传 —— 于是各平台账号混在一起。
     scope_platform, scope_realm = platform_scope.from_request(request)
 
+    filters = [UsageLog.created_at >= since, ok_filter]
+    if account_id is not None:
+        filters.append(UsageLog.account_id == account_id)
+    if scope_platform != platform_scope.ALL:
+        # 让数据库完成作用域关联，不把全平台账号 ID 拉进 Python 再拼大 IN。
+        scoped = platform_scope.filter_accounts(
+            db.query(Account.id), db, scope_platform, scope_realm).subquery()
+        filters.append(UsageLog.account_id.in_(select(scoped.c.id)))
+
     q = db.query(
         UsageLog.account_id,
         func.count(UsageLog.id),
         func.coalesce(func.sum(UsageLog.credits), 0.0),
         func.coalesce(func.sum(UsageLog.total_tokens), 0),
-    ).filter(UsageLog.created_at >= since)
-    if account_id is not None:
-        q = q.filter(UsageLog.account_id == account_id)
-    if scope_platform != platform_scope.ALL:
-        # 先取该平台下的账号 id，再过滤日志（日志只存 account_id）
-        scoped_ids = [a.id for a in platform_scope.filter_accounts(
-            db.query(Account), db, scope_platform, scope_realm).all()]
-        q = q.filter(UsageLog.account_id.in_(scoped_ids or [-1]))
-    rows = (q.filter(ok_filter)
+    ).filter(*filters)
+    rows = (q
             .group_by(UsageLog.account_id)
             .order_by(func.coalesce(func.sum(UsageLog.credits), 0.0).desc())
             .limit(max(1, min(200, top)))
             .all())
 
-    accounts = {a.id: a for a in _load_rows(db, True)}
+    # 排行只展示最多 200 个账号，只读取命中账号的展示字段和积分快照。
+    accounts = {a.id: a for a in db.query(Account).options(load_only(
+        Account.id, Account.name, Account.balance_remain,
+        Account.credits_expiring_soon, Account.credits_snapshot
+    )).filter(Account.id.in_([row[0] for row in rows])).all()}
     usage = []
     for aid, reqs, credits_used, tokens in rows:
         acc = accounts.get(aid)
@@ -419,7 +426,7 @@ def _credit_usage_payload(db: Session, days: int, account_id, top, request):
             func.count(UsageLog.id),
             func.coalesce(func.sum(UsageLog.credits), 0.0),
         )
-        .filter(UsageLog.created_at >= since, ok_filter)
+        .filter(*filters)
         .group_by(UsageLog.model)
         .order_by(func.coalesce(func.sum(UsageLog.credits), 0.0).desc())
         .limit(30)

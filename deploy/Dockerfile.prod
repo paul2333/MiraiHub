@@ -50,6 +50,12 @@ ARG PIP_INDEX_URL=https://pypi.org/simple
 COPY requirements.txt ./
 RUN pip install -i ${PIP_INDEX_URL} -r requirements.txt
 
+# 无人值守 VPS / 容器里的浏览器侧：星驰批量建号需要 Chromium + Xvfb
+# （BrowserHost 在 Linux 无 DISPLAY 时会自动拉起 Xvfb）。
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends chromium xvfb fonts-liberation ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
 # ---- 服务端代码（白名单）----
 COPY admin ./admin
 COPY --from=ui-build /ui/dist ./admin/ui/dist
@@ -58,9 +64,7 @@ COPY main.py ./main.py
 COPY converter.py responses_adapter.py responses_projection.py \
      anthropic_adapter.py desensitize.py upstream_compat.py \
      repository_instructions.py model_metadata.py ./
-# 客户端版本发现被 admin/server.py 的启动日志引用；缺少时降级为兜底版本。
-COPY wb_install.py wb_asar.py ./
-
+# 客户端版本发现（admin/platform/workbuddy/core/wb_install.py）随 admin 包一起进镜像。
 # desktop 只拷**只读元数据**：版本号、仓库地址、图标。
 # 明确不拷 app.py / updates.py / runtime.py / apply-update.ps1 ——
 # 那几个模块带着"写脚本并执行 / 下载安装包"的能力，生产不该有这条通道。

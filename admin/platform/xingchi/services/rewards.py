@@ -406,8 +406,15 @@ class _RewardClient:
             # 「签到失败 HTTP 0」，而号的额度其实没领。
             status, payload = pg._req_with_retry(path, attempts=2, **kwargs)
             if status == 0:
-                logger.info("星驰奖励请求重试后仍失败 account=%s path=%s",
-                            getattr(self._acc, "id", "?"), path)
+                # 闸门跳过（限流 / 控制面熔断）不是失败：一次上游都没打。
+                # 47 个号逐个记一条 info 会把它刷成「一直在请求」的假象。
+                if pg._gate_skipped(payload):
+                    logger.debug("星驰奖励请求被闸门跳过 account=%s path=%s reason=%s",
+                                 getattr(self._acc, "id", "?"), path,
+                                 pg._gate_skipped(payload))
+                else:
+                    logger.info("星驰奖励请求重试后仍失败 account=%s path=%s",
+                                getattr(self._acc, "id", "?"), path)
             return status, payload
         except Exception as exc:  # noqa: BLE001 - 网络异常按 0 返回，绝不冒泡
             logger.warning("星驰奖励请求异常 account=%s path=%s：%s",
@@ -1242,16 +1249,42 @@ class _TargetIdsError(RuntimeError):
     """账号列表读取失败；不能把未知目标集伪装成成功的空集。"""
 
 
+def _gate_paused() -> dict | None:
+    """站点闸门当前是否生效（限流退避 / 控制面熔断）。返回 `{reason, retry_after}`。
+
+    抽成模块级函数是为了能在测试里 monkeypatch 掉，不必真去打上游。
+    """
+    from admin.platform.xingchi.services import site_gate
+    try:
+        return site_gate.paused()
+    except Exception:  # noqa: BLE001 - 闸门自身故障不能挡住正常跑批
+        return None
+
+
 def run_all(trigger: str = "schedule", *, account_ids=None, checkin_only: bool = False,
             checkin: bool = True, draw: bool = True, box: bool = True,
             max_draws: int = MAX_DRAWS_PER_RUN, max_boxes: int = MAX_BOXES_PER_RUN,
             budget_seconds: float | None = None, on_item=None,
-            concurrency: int = RUN_CONCURRENCY) -> dict:
+            cancelled=None, concurrency: int = RUN_CONCURRENCY) -> dict:
     """所有 active 账号跑一轮奖励（并发 2，单轮有时间预算）。
 
     `on_item(result)` 用于把逐号结果实时推给控制台 job（进度条）。
     预算到点就返回，没启动的账号放进 `deferred`，仍在运行的账号记入
     `in_progress` —— **不追求一轮跑完**，这样单个慢账号不会把整轮拖死。
+
+    ## 闸门命中就整轮退出（2026-12-09）
+
+    之前只有 `_req` 里的逐请求闸门：熔断期间请求确实没发出去，但循环还是
+    把 47 个账号挨个走了一遍（每个 2 次尝试 + 0.6s 退避 + 2 条日志），
+    日志看起来就是「一直在请求」。现在每取一个账号前先问一次闸门，
+    命中就停，剩下的塞进 `deferred` 等下一轮。
+
+    ## `cancelled`：排空时能立刻停手
+
+    服务重启会先把数据面封掉、再等 job 租约归零，然后才换代。启动补跑如果
+    不肯中途退出，这 47 个号就会把「排空」拖成两分钟 —— 这两分钟里所有
+    `/v1/*` 都是 503（2026-12-09 14:22 那次现场）。传 `cancelled` 进来后，
+    每取一个账号前问一次，命中就当场收手，drain 最多多等一个账号。
     """
     started = time.monotonic()
     budget = RUN_BUDGET_SECONDS if budget_seconds is None else max(1.0, float(budget_seconds))
@@ -1284,9 +1317,22 @@ def run_all(trigger: str = "schedule", *, account_ids=None, checkin_only: bool =
     pending: dict = {}
     remaining = list(ids)
     timed_out = False
+    #: 闸门（限流/熔断）命中时的 `{reason, retry_after}`；非空表示本轮提前收手
+    paused: dict | None = None
+    #: 排空/取消请求是否把本轮打断了
+    aborted = False
     try:
         while remaining or pending:
             while remaining and len(pending) < workers:
+                if cancelled is not None and cancelled():
+                    aborted = True
+                    break
+                # 熔断窗口里再提交账号毫无意义：请求会被本地闸门拦下，
+                # 只剩下「47 个号挨个走一遍 + 打日志」的副作用。
+                gate = _gate_paused()
+                if gate:
+                    paused = gate
+                    break
                 if time.monotonic() - started >= budget:
                     timed_out = True
                     break
@@ -1296,7 +1342,7 @@ def run_all(trigger: str = "schedule", *, account_ids=None, checkin_only: bool =
                     checkin=checkin, draw=draw, box=box,
                     max_draws=max_draws, max_boxes=max_boxes,
                     deadline_monotonic=started + budget)] = aid
-            if timed_out or not pending:
+            if timed_out or paused or aborted or not pending:
                 break
             left = budget - (time.monotonic() - started)
             if left <= 0:
@@ -1317,7 +1363,7 @@ def run_all(trigger: str = "schedule", *, account_ids=None, checkin_only: bool =
                         on_item(item)
                     except Exception:  # noqa: BLE001 - 进度上报失败不影响奖励
                         logger.debug("星驰奖励进度回调失败", exc_info=True)
-        if timed_out:
+        if timed_out or paused or aborted:
             deferred = list(remaining)
             for future, aid in list(pending.items()):
                 if future.done():
@@ -1360,11 +1406,24 @@ def run_all(trigger: str = "schedule", *, account_ids=None, checkin_only: bool =
         "deferred": deferred,
         "in_progress": in_progress,
         "results": results,
+        # 本轮是不是被站点闸门提前收手（限流 / 控制面熔断），以及要等多久
+        "skipped": (paused or {}).get("reason", ""),
+        "retry_after": (paused or {}).get("retry_after"),
+        # 排空/取消把本轮打断（重启时用来判断「不用打完成日志」）
+        "aborted": aborted,
         "elapsed_ms": int((time.monotonic() - started) * 1000),
     }
-    logger.info("星驰奖励一轮完成 trigger=%s 账号=%d 成功=%d 抽=%d 开=%d 待登录=%d 进行中=%d 延迟=%d",
-                trigger, summary["total"], summary["ok"], summary["drawn"],
-                summary["boxes"], summary["need_login"], len(in_progress), len(deferred))
+    if aborted:
+        logger.info("星驰奖励本轮被排空打断 trigger=%s 已跑=%d 留到下轮=%d",
+                    trigger, len(results), len(deferred))
+    elif paused:
+        logger.info("星驰奖励本轮被站点闸门收手 trigger=%s 原因=%s 已跑=%d 留到下轮=%d 建议等待=%ss",
+                    trigger, paused.get("reason"), len(results), len(deferred),
+                    paused.get("retry_after"))
+    else:
+        logger.info("星驰奖励一轮完成 trigger=%s 账号=%d 成功=%d 抽=%d 开=%d 待登录=%d 进行中=%d 延迟=%d",
+                    trigger, summary["total"], summary["ok"], summary["drawn"],
+                    summary["boxes"], summary["need_login"], len(in_progress), len(deferred))
     return summary
 
 
@@ -1409,7 +1468,10 @@ def task_summary(result: dict) -> dict:
         pieces.append("待重新登录 %d" % need_login)
     text = ("奖励账号列表读取失败，本轮未执行" if error == "account_list_failed"
             else " · ".join(pieces))
-    if not error and deferred:
+    skipped = str(result.get("skipped") or "")
+    if skipped:
+        text += "（站点限流/不可达，本轮提前收手，%d 个号留到下一轮）" % len(deferred)
+    elif not error and deferred:
         text += "（本轮超时，%d 个号未启动，留到下一轮）" % len(deferred)
     if not error and in_progress:
         text += "（本轮超时，%d 个号仍在执行）" % len(in_progress)
@@ -1434,6 +1496,9 @@ def task_summary(result: dict) -> dict:
         "deferred": len(deferred),
         "in_progress": len(in_progress),
         "error": error,
+        # 闸门跳过：控制台据此显示「站点限流，等 N 秒」而不是一片失败
+        "skipped": skipped,
+        "retry_after": result.get("retry_after"),
     })
 
 
@@ -1522,14 +1587,83 @@ def stop_startup_catchup(timeout_seconds: float = 1.0) -> bool:
     return thread is None or not thread.is_alive()
 
 
+def _startup_skip_seconds() -> float:
+    """最近一轮跑过之后，多久内不再启动补跑（默认 1800s，可环境变量覆盖）。"""
+    raw = (os.environ.get("XINGCHI_STARTUP_SKIP_SECONDS") or "").strip()
+    if not raw:
+        return 1800.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 1800.0
+
+
+def _recent_round_within(seconds: float) -> bool:
+    """`xingchi_rewards` 这条定时任务上次运行是不是在 `seconds` 秒内（纯读库）。
+
+    ## 为什么要看它
+
+    启动补跑的本意是「服务停了一段时间、签到窗口错过了，补一轮」。可它过去
+    是无条件全量扫 47 个号：**重启一次就扫一遍**。2026-12-09 14:22 实测代价
+    是补跑占着 job 租约，重启的排空阶段等它，等了两分钟 —— 这两分钟里所有
+    `/v1/*` 都是 503。
+
+    上一轮刚跑过（默认 30 分钟内）就没必要再补：签到窗口、转盘次数都不是
+    分钟级敏感的东西。
+    """
+    if seconds <= 0:
+        return False
+    db = None
+    try:
+        # import 也放进 try：这个函数的前提是"读不到就按该补处理，别错过签到"。
+        # 放在 try 外面时，缺模块（裁剪部署、测试沙箱）会直接 ImportError 抛到
+        # 调用方，把整条启动补跑链断掉 —— 那和注释承诺的降级正好相反。
+        from admin.db import SessionLocal
+        from admin.models import Schedule
+
+        db = SessionLocal()
+        row = (db.query(Schedule)
+               .filter(Schedule.task == "xingchi_rewards")
+               .order_by(Schedule.id.desc()).first())
+        if row is None or row.last_run_at is None:
+            return False
+        age = (datetime.utcnow() - row.last_run_at).total_seconds()
+        return 0 <= age < float(seconds)
+    except Exception:  # noqa: BLE001 - 读不到就按「该补」处理，别错过签到
+        return False
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def start_startup_catchup(delay_seconds: float = STARTUP_DELAY_SECONDS) -> bool:
     """服务启动后后台补跑一轮（daemon，**不挡就绪**）。
 
     5 分钟内重复调用只跑一次：`_init_after_database_ready()` 在「正常启动」
     与「降级启动后恢复」两条路径上都会被调用，没有去重就会连着跑两轮。
     返回 True 表示本次真的起了线程。
+
+    两条克制（2026-12-09，重启后 47 个号把排空拖成两分钟 503）：
+
+    * 上一轮定时跑了不到 `STARTUP_SKIP_SECONDS`（默认 1800s）就**不补** ——
+      重启不该等于「立刻再扫一遍全池」；
+    * 补跑接 `cancel`：服务一开始排空就当场收手，不再占着 job 租约。
     """
     from admin.lifecycle import get_lifecycle
+    # 平台总闸走**函数内** import：`tests/helpers/startup_runtime.py` 会把本函数
+    # 源码编译进一套合成命名空间（只给少量显式名称），模块级名字在那里不存在。
+    from admin.platform.xingchi import switch as xswitch
+
+    if xswitch.disabled():
+        logger.info("星驰奖励启动补跑跳过：平台已关闭（switch）")
+        return False
+    if _recent_round_within(_startup_skip_seconds()):
+        logger.info("星驰奖励启动补跑跳过：最近 %.0f 秒内已经跑过一轮",
+                    _startup_skip_seconds())
+        return False
 
     lifecycle = get_lifecycle()
     instance_id = lifecycle.snapshot()["instance_id"]
@@ -1556,8 +1690,12 @@ def start_startup_catchup(delay_seconds: float = STARTUP_DELAY_SECONDS) -> bool:
             lease = lifecycle.try_admit("job")
             if lease is None or cancel.is_set():
                 return
-            result = run_all("startup")
-            if not cancel.is_set():
+            # 排空时 `stop_startup_catchup()` 置位 cancel，`run_all` 在下一个
+            # 账号之前退出 —— 不这么传，drain 就得等这 47 个号走完。
+            result = run_all("startup", cancelled=cancel.is_set)
+            if cancel.is_set() or result.get("aborted"):
+                logger.info("星驰奖励启动补跑被排空打断，留到下一轮")
+            else:
                 logger.info("星驰奖励启动补跑完成：%s", task_summary(result).get("summary"))
         except Exception as exc:  # noqa: BLE001 - 启动补跑失败不能影响服务
             logger.warning("星驰奖励启动补跑失败：%s", type(exc).__name__)

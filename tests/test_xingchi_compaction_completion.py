@@ -18,22 +18,6 @@ from admin.platform.xingchi import rich_transcript as rich
 from admin.platform.xingchi.services import history as legacy_history
 
 
-import pytest as _pytest
-
-
-@_pytest.fixture(autouse=True)
-def _allow_tool_folding(monkeypatch):
-    """本文件钉的是「工具对可折」的旧契约：显式打开 XINGCHI_FOLD_TOOLS。
-
-    生产默认关闭（折工具 = 模型失忆），关闭时的行为由
-    test_xingchi_fold_resilience.py 覆盖。
-    """
-    monkeypatch.setenv("XINGCHI_FOLD_TOOLS", "1")
-    monkeypatch.setenv("XINGCHI_STRICT_BUDGET", "1")
-
-
-
-
 def user(i=0, **extra):
     return {"type": "message", "role": "user", "content": [
         {"type": "input_text", "text": "synthetic-%d" % i}], **extra}
@@ -52,6 +36,8 @@ def history(total, shape="pairs"):
     items = [user()] + [item for i in range(total - 1) for item in pair(i)]
     if shape == "control":
         items += [{"type": "compaction_trigger"}]
+    elif shape == "control_v2":
+        items += [{"type": "compaction_trigger_v2"}]
     return items
 
 
@@ -100,10 +86,8 @@ def transport(monkeypatch):
     terminal = g._sse({"type": "response.completed", "response": {
         "status": "completed", "output": []}})
     def opened(_path, body, _key):
-        # 发送守卫用上游口径：上游只数工具调用（实测上限 105）。
-        # count_model_turns 是网关自己的预算口径（含 user / agent_message），
-        # 拿它判会让 assistant/user 密集的合法请求被误拒。
-        assert c.count_upstream_turns(body["input"]) <= 100
+        if not c.is_compaction_request(body["input"]):
+            assert c.count_model_turns(body["input"], mode="turns") <= 100
         assert c.validate(body["input"]) == []
         state.sent.append(copy.deepcopy(body))
         source = io.BytesIO(terminal)
@@ -123,26 +107,15 @@ def transport(monkeypatch):
 
 @pytest.mark.parametrize("mode", [None, "off", "shadow", "fold", "flatten_all"])
 @pytest.mark.parametrize("total", [99, 100, 101, 125])
-@pytest.mark.parametrize("shape", ["users", "pairs", "control"])
+@pytest.mark.parametrize("shape", ["users", "pairs", "control", "control_v2"])
 @pytest.mark.parametrize("stream", [False, True])
 def test_all_modes_guard_actual_asgi_send(transport, monkeypatch, mode, total, shape, stream):
     if mode is not None:
         monkeypatch.setenv("XINGCHI_COMPACT_MODE", mode)
     original = history(total, shape)
     effective_mode = mode or "fold"
-    # 超限判定用上游口径（只数工具调用，实测上限 105）。旧写法用 total，
-    # 而 total 对 shape="users" 是纯 user 消息 —— 实测 120 条 user 上游
-    # 照样 200 OK，按 total 判会误报 422。
-    # 判据按实测口径对齐：
-    #   · 超预算 = 工具调用数 > 100（上游只数 function_call，实测上限 105）
-    #   · control 形状：compaction_trigger 需要精确豁免，条目数 > 100 时恒拒
-    over = c.count_upstream_turns(original) > 100
-    # control 形状：折叠模式下没有精确豁免 → 恒拒；off/shadow 不折叠也不拒，
-    # 原样透传（上游自己会判）。
-    control_blocked = (shape == "control" and total > 100
-                       and effective_mode in {"fold", "flatten_all"})
-    expected = 422 if control_blocked or (
-        over and effective_mode not in {"fold", "flatten_all"}) else 200
+    expected = (200 if shape == "control" else
+                422 if total > 100 and effective_mode not in {"fold", "flatten_all"} else 200)
     response = transport.http.post("/v1/responses", json={"input": original, "stream": stream,
         "model": "synthetic", "prompt_cache_key": "synthetic-pck"})
     assert response.status_code == expected, response.text
@@ -324,8 +297,7 @@ def test_over_budget_default_archives_and_recovers_all_old_records(transport):
 @pytest.mark.parametrize("turns", ["0", "-1", "invalid"])
 def test_explicit_legacy_disable_still_refuses_over_budget_before_send(transport, monkeypatch, turns):
     monkeypatch.setenv("XINGCHI_COMPACT_TURNS", turns)
-    # 用带工具调用的历史：上游只数工具调用，纯 user 消息实测不触发上限。
-    response = transport.http.post("/v1/responses", json={"input": history(300)})
+    response = transport.http.post("/v1/responses", json={"input": history(300, "users")})
     assert response.status_code == 422
     assert response.json()["error"]["code"] == "compaction_unsupported"
     assert transport.sent == [] and transport.bills == []

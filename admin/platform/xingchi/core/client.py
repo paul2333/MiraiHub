@@ -16,15 +16,11 @@
 """
 from __future__ import annotations
 
-import email.message
-import io
 import json
 import os
 import urllib.error
 import urllib.request
 from urllib.parse import quote
-
-import urllib3
 
 BASE = "https://api.xingchiapi.com"
 
@@ -47,116 +43,30 @@ _UPSTREAM_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
 #: 站点认这个指纹；换成普通 UA 会被 `client_not_allowed` 拦掉。
-CODEX_UA = "codex_cli_rs/0.171.0 (Windows 10.0.26200; x86_64) vscode"
+#:
+#: ## 为什么 UA 的版本号必须跟 `CODEX_CLIENT_VERSION` 同源
+#:
+#: 2026-12-13 站点把入口规则改成「只认**最新版**官方编程客户端」，并且明确把
+#: 「伪装旧版」列进拒绝名单。当时这里写死 `codex_cli_rs/0.60.0`，而目录请求
+#: 带的是 `client_version=0.171.0` —— 两个版本号差了三代，站点判定为伪装版：
+#:
+#:     403 client_not_allowed：本站仅支持最新版官方编程客户端使用…
+#:
+#: 后果不是「这一条请求失败」，而是**全池 61 个号在几分钟内被熔断冷却**，
+#: 对外就是 503「星驰号池无可用账号」。同一个故障会让运维误判成「号全被封了」
+#: 而去批量删号建号 —— 实际上一个号都没事，只有指纹过期了。
+#:
+#: 所以：UA = 目录版本，单一旋钮。要跟站点对齐只改 `XINGCHI_CODEX_CLIENT_VERSION`
+#: （或整体覆盖 `XINGCHI_CODEX_UA`），别再出现第二个写死的版本号。
+CODEX_UA = (os.getenv("XINGCHI_CODEX_UA")
+            or f"codex_cli_rs/{CODEX_CLIENT_VERSION} "
+               "(Windows 10.0.26200; x86_64) vscode").strip()
 CODEX_HEADERS = {
     "User-Agent": CODEX_UA,
     "originator": "codex_cli_rs",
 }
 
 
-def _connect_timeout() -> float:
-    raw = (os.getenv("XINGCHI_CONNECT_TIMEOUT") or "").strip()
-    if not raw:
-        return 15.0
-    try:
-        return max(1.0, float(raw))
-    except (TypeError, ValueError):
-        return 15.0
-
-
-class _PooledStreamResponse:
-    """Adapter around urllib3.HTTPResponse matching HTTPResponse streaming + close contracts."""
-
-    def __init__(self, raw_resp: urllib3.HTTPResponse):
-        self._resp = raw_resp
-        self.status = raw_resp.status
-        self.headers = raw_resp.headers
-
-    @property
-    def fp(self):
-        return getattr(getattr(self._resp, "_fp", None), "fp", None)
-
-    def read(self, amt: int | None = None) -> bytes:
-        return self._resp.read(amt, decode_content=True)
-
-    def read1(self, amt: int = 65536) -> bytes:
-        return self._resp.read1(amt, decode_content=True)
-
-    def readline(self, limit: int = -1) -> bytes:
-        if hasattr(self._resp, "readline"):
-            return self._resp.readline(limit)
-        return self._resp.read(65536, decode_content=True)
-
-    def close(self) -> None:
-        try:
-            if not self._resp.isclosed():
-                self._resp.close()
-        finally:
-            try:
-                self._resp.release_conn()
-            except Exception:  # noqa: BLE001
-                pass
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self.close()
-
-
-class _PooledOpener:
-    """Thread-safe keep-alive connection pool bypassing env proxies."""
-
-    def __init__(self):
-        self._pool = urllib3.PoolManager(
-            num_pools=8,
-            maxsize=64,
-            block=False,
-            retries=False,
-        )
-
-    def open(self, req: urllib.request.Request, *, timeout: float = 30.0):
-        url = req.full_url
-        method = req.get_method()
-        headers = {k: v for k, v in req.header_items()}
-        body = req.data
-        conn_timeout = min(_connect_timeout(), max(1.0, float(timeout)))
-        try:
-            resp = self._pool.request(
-                method,
-                url,
-                body=body,
-                headers=headers,
-                preload_content=False,
-                decode_content=True,
-                redirect=False,
-                timeout=urllib3.Timeout(connect=conn_timeout, read=float(timeout)),
-            )
-        except urllib3.exceptions.TimeoutError as exc:
-            raise TimeoutError(str(exc)) from exc
-        except urllib3.exceptions.HTTPError as exc:
-            raise OSError(str(exc)) from exc
-
-        if resp.status >= 400:
-            try:
-                raw = resp.read(decode_content=True) or b""
-            except Exception:  # noqa: BLE001
-                raw = b""
-            finally:
-                try:
-                    if not resp.isclosed():
-                        resp.close()
-                finally:
-                    resp.release_conn()
-            hdrs = email.message.Message()
-            for k, v in resp.headers.items():
-                hdrs[k] = v
-            raise urllib.error.HTTPError(url, resp.status, "", hdrs, io.BytesIO(raw))
-
-        return _PooledStreamResponse(resp)
-
-
-_DEFAULT_OPENER = _PooledOpener()
 #: 上游**静默**多久就判死（秒）。它限制的是「两次读之间空等多久」，不是总时长：
 #: 正常的流式回答会持续吐 delta，读永远不会等满这么久。
 #:
@@ -188,11 +98,14 @@ def stream_idle_seconds() -> float:
 class UpstreamError(Exception):
     """上游明确返回的错误（带状态码与响应体）。"""
 
-    def __init__(self, status: int, body: str, *, url: str = ""):
+    def __init__(self, status: int, body: str, *, url: str = "", retry_after=None):
         super().__init__(f"upstream {status}: {body[:200]}")
         self.status = status
         self.body = body
         self.url = url
+        self.retry_after = (str(retry_after)[:128]
+                            if isinstance(retry_after, (str, int, float))
+                            and not isinstance(retry_after, bool) else None)
 
     def json(self) -> dict:
         try:
@@ -201,12 +114,23 @@ class UpstreamError(Exception):
             return {}
 
 
-def _opener():
-    # Keep-alive pool without env proxies; tests can still monkeypatch _opener().
-    return _DEFAULT_OPENER
+def _opener(proxy: str = "") -> urllib.request.OpenerDirector:
+    """构造 opener。`proxy` 为空时**显式禁用**系统代理（保持旧行为）。
+
+    为什么要能传：站点按**出口 IP** 限流，48 个号共用一个本机出口时，
+    轮号轮得再勤也绕不过那一层（2026-12-09 归因）。代理由
+    `admin.proxy_egress.resolve()` 按账号挑，调用方传进来即可。
+    传空仍走 `ProxyHandler({})`：容器里的 `http_proxy` 不能被顺手用上。
+    """
+    text = (proxy or "").strip()
+    if not text:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    handlers = urllib.request.ProxyHandler({"http": text, "https": text})
+    return urllib.request.build_opener(handlers)
 
 
-def open_stream(path: str, body: dict, key: str, *, timeout: float | None = None):
+def open_stream(path: str, body: dict, key: str, *, timeout: float | None = None,
+                proxy: str = ""):
     """发起流式请求，返回原始 HTTPResponse（调用方负责关闭）。
 
     `timeout` 是**单次 socket 操作**的上限，也就是「上游多久没动静算超时」。
@@ -221,7 +145,8 @@ def open_stream(path: str, body: dict, key: str, *, timeout: float | None = None
     for k, v in CODEX_HEADERS.items():
         req.add_header(k, v)
     try:
-        resp = _opener().open(req, timeout=stream_idle_seconds() if timeout is None else timeout)
+        resp = _opener(proxy).open(
+            req, timeout=stream_idle_seconds() if timeout is None else timeout)
         return resp
     except urllib.error.HTTPError as exc:
         raw = ""
@@ -229,10 +154,12 @@ def open_stream(path: str, body: dict, key: str, *, timeout: float | None = None
             raw = exc.read().decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             pass
-        raise UpstreamError(exc.code, raw, url=BASE + path) from None
+        raise UpstreamError(exc.code, raw, url=BASE + path,
+                            retry_after=exc.headers.get("Retry-After") if exc.headers else None) from None
 
 
-def post_json(path: str, body: dict, key: str, *, timeout: float = 120.0) -> dict:
+def post_json(path: str, body: dict, key: str, *, timeout: float = 120.0,
+              proxy: str = "") -> dict:
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(BASE + path, data=data, method="POST")
     req.add_header("Authorization", "Bearer " + key)
@@ -240,7 +167,7 @@ def post_json(path: str, body: dict, key: str, *, timeout: float = 120.0) -> dic
     for k, v in CODEX_HEADERS.items():
         req.add_header(k, v)
     try:
-        with _opener().open(req, timeout=timeout) as resp:
+        with _opener(proxy).open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
         raw = ""
@@ -248,10 +175,12 @@ def post_json(path: str, body: dict, key: str, *, timeout: float = 120.0) -> dic
             raw = exc.read().decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             pass
-        raise UpstreamError(exc.code, raw, url=BASE + path) from None
+        raise UpstreamError(exc.code, raw, url=BASE + path,
+                            retry_after=exc.headers.get("Retry-After") if exc.headers else None) from None
 
 
-def _get_json(path: str, key: str, *, timeout: float = 30.0) -> dict:
+def _get_json(path: str, key: str, *, timeout: float = 30.0,
+              proxy: str = "") -> dict:
     """带 Codex 指纹的 GET，返回解析后的 JSON 对象。"""
     req = urllib.request.Request(BASE + path, method="GET")
     req.add_header("Authorization", "Bearer " + key)
@@ -259,7 +188,7 @@ def _get_json(path: str, key: str, *, timeout: float = 30.0) -> dict:
     for k, v in CODEX_HEADERS.items():
         req.add_header(k, v)
     try:
-        with _opener().open(req, timeout=timeout) as resp:
+        with _opener(proxy).open(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8", "replace"))
         return payload if isinstance(payload, dict) else {}
     except urllib.error.HTTPError as exc:
@@ -268,7 +197,8 @@ def _get_json(path: str, key: str, *, timeout: float = 30.0) -> dict:
             raw = exc.read().decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             pass
-        raise UpstreamError(exc.code, raw, url=BASE + path) from None
+        raise UpstreamError(exc.code, raw, url=BASE + path,
+                            retry_after=exc.headers.get("Retry-After") if exc.headers else None) from None
 
 
 def catalog_models(payload: dict) -> list[dict]:
@@ -342,14 +272,17 @@ def catalog_models(payload: dict) -> list[dict]:
     return rows
 
 
-def list_models(key: str, *, timeout: float = 30.0) -> list[dict]:
+def list_models(key: str, *, timeout: float = 30.0, proxy: str = "") -> list[dict]:
     """模型清单。优先读 Codex 目录（带上下文/思考档位），失败再退回普通接口。"""
+    request_options = {"timeout": timeout}
+    if proxy:
+        request_options["proxy"] = proxy
     payload: dict = {}
     if CODEX_CLIENT_VERSION:
         try:
             payload = _get_json(
                 "/v1/models?client_version=" + quote(CODEX_CLIENT_VERSION),
-                key, timeout=timeout,
+                key, **request_options,
             )
         except UpstreamError as exc:
             if exc.status not in (400, 404, 405, 422):
@@ -358,5 +291,5 @@ def list_models(key: str, *, timeout: float = 30.0) -> list[dict]:
     if isinstance(payload.get("models"), list):
         return catalog_models(payload)
     plain = payload if isinstance(payload.get("data"), list) else _get_json(
-        "/v1/models", key, timeout=timeout)
+        "/v1/models", key, **request_options)
     return plain.get("data") or []

@@ -54,6 +54,26 @@ beforeEach(async () => {
 afterEach(() => { wrapper?.unmount(); wrapper = null })
 
 describe('导入抽屉的星驰选择闭包', () => {
+  it('接受大于旧 8MB 上限的备份，累计超过 32MB 时不继续读取', async () => {
+    const view = mountDrawer()
+    const input = view.find('input[type="file"]')
+    const first = new File([], 'large.jsonl')
+    const second = new File([], 'overflow.jsonl')
+    const readFirst = vi.fn().mockResolvedValue('{"key_id":1}')
+    const readSecond = vi.fn().mockResolvedValue('{"key_id":2}')
+    Object.defineProperties(first, { size: { value: 20 * 1024 * 1024 }, text: { value: readFirst } })
+    Object.defineProperties(second, { size: { value: 20 * 1024 * 1024 }, text: { value: readSecond } })
+    Object.defineProperty(input.element, 'files', { configurable: true, value: [first, second] })
+    await input.trigger('change')
+    await flushPromises()
+    expect(readFirst).toHaveBeenCalledOnce()
+    expect(readSecond).not.toHaveBeenCalled()
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('32MB'))
+    expect(view.findAll('.acc-scan__row')).toHaveLength(1)
+    await view.find('[data-submit]').trigger('click')
+    await flushPromises()
+    expect(importAccountsAsync).toHaveBeenCalledWith({ storage: 'xingchi', items: [], text: '[{"key_id":1}]', verify: false })
+  })
   it('默认文件入口可达，粘贴入口展开后只提交仍勾选的记录', async () => {
     const view = mountDrawer()
     expect(view.find('input[type="file"]').exists()).toBe(true)

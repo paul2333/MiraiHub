@@ -94,13 +94,13 @@ describe('saveExportedFile', () => {
     expect(saved.size).toBeGreaterThan(0)
   })
 
-  it('APK 保存器不可用时退回服务端落盘，而不是静默失败', async () => {
+  it('APK 取消保存时停止，不把凭证静默保存到其它目录', async () => {
     ;(window as unknown as { WBMobile?: unknown }).WBMobile = {
       saveText: vi.fn().mockRejectedValue(new Error('cancelled')),
     }
-    const saved = await saveExportedFile(file)
-    expect(saved.kind).toBe('local')
-    expect(accountsApi.saveExportFile).toHaveBeenCalled()
+    await expect(saveExportedFile(file)).rejects.toMatchObject({ name: 'ExportCancelled' })
+    expect(accountsApi.saveExportFile).not.toHaveBeenCalled()
+    expect(download).not.toHaveBeenCalled()
   })
 
   it('后端还没有 export-save（404/405）时退回浏览器下载，而不是报「导出失败」', async () => {
@@ -114,6 +114,27 @@ describe('saveExportedFile', () => {
   it('服务端真失败（磁盘/权限）照常抛出，不掩盖问题', async () => {
     vi.mocked(accountsApi.saveExportFile).mockRejectedValueOnce(Object.assign(new Error('目录不可写'), { status: 400 }))
     await expect(saveExportedFile(file)).rejects.toThrow('目录不可写')
+  })
+})
+
+describe('桌面原生保存', () => {
+  afterEach(() => { delete (window as unknown as { pywebview?: unknown }).pywebview; vi.clearAllMocks() })
+  it('原生保存回传真实路径，打开位置使用同一条路径', async () => {
+    const save = vi.fn().mockResolvedValue({ ok: true, path: 'C:/Backup/a.jsonl', directory: 'C:/Backup', filename: 'a.jsonl', size: 100 })
+    const reveal = vi.fn().mockResolvedValue({ opened: true })
+    ;(window as unknown as { pywebview?: unknown }).pywebview = { api: { save_account_export: save, reveal_export: reveal } }
+    const saved = await saveExportedFile({ token: 'tk', filename: 'a.jsonl', count: 2, skipped: 0 })
+    expect(saved.kind).toBe('desktop')
+    expect(saved.path).toBe('C:/Backup/a.jsonl')
+    expect(save).toHaveBeenCalledWith('tk', 'a.jsonl')
+    expect(await revealSavedExport(saved)).toBe(true)
+    expect(reveal).toHaveBeenCalledWith('C:/Backup/a.jsonl')
+    expect(download).not.toHaveBeenCalled()
+  })
+  it('取消原生保存后不继续浏览器下载', async () => {
+    ;(window as unknown as { pywebview?: unknown }).pywebview = { api: { save_account_export: vi.fn().mockResolvedValue({ ok: false, cancelled: true }) } }
+    await expect(saveExportedFile({ token: 'tk', filename: 'a.jsonl', count: 2, skipped: 0 })).rejects.toMatchObject({ name: 'ExportCancelled' })
+    expect(download).not.toHaveBeenCalled()
   })
 })
 

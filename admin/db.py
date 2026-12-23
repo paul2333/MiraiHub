@@ -1,5 +1,6 @@
 """SQLAlchemy 引擎 / 会话 / Base，并负责建库建表。"""
 import logging
+import os
 import re
 import time
 from datetime import datetime
@@ -25,8 +26,12 @@ def _quote_db_name(name: str) -> str:
     """库名（来自配置）去除反引号转义后安全引用。"""
     return name.replace("`", "").replace("\\", "").strip()
 
+_connect_args = {}
+if settings.DATABASE_URL.startswith('mysql+pymysql:'):
+    _connect_args = dict(connect_timeout=5, read_timeout=30, write_timeout=15)
 engine = create_engine(settings.DATABASE_URL, pool_pre_ping=True, pool_recycle=3600,
-                        pool_timeout=30, pool_size=20, max_overflow=40, future=True)
+                        pool_timeout=30, pool_size=20, max_overflow=40,
+                        connect_args=_connect_args, future=True)
 if engine.dialect.name == "sqlite":
     @event.listens_for(engine, "connect")
     def _sqlite_pragmas(connection, _record):
@@ -34,6 +39,63 @@ if engine.dialect.name == "sqlite":
         connection.execute("PRAGMA busy_timeout=30000")
         connection.execute("PRAGMA synchronous=NORMAL")
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+# ---------------------------------------------------------------------------
+# 定时任务专用连接池
+# ---------------------------------------------------------------------------
+#
+# 为什么单独一个池：定时任务（每日签到 / 成长任务 / 保活）本来就是跑在
+# `wb-scheduler` 守护线程里，不是独立进程 —— 但线程模型下它和对话共用**同一个
+# engine**，也就共用同一个连接池（pool_size=20 + max_overflow=40）。
+#
+# 一次签到要逐个账号开 session 写入，实测能把池子占满；对话请求随后卡在
+# `pool_timeout=30` 上拿不到连接，前端看到的就是 SSE 首字节一直不来。
+# 这不是"线程够不够"的问题，是"池子有没有分家"的问题。
+#
+# 独立池（3 + 2）之后：签到最多占 5 个连接，对话的 60 个基本不受影响；
+# 仍然是同一进程、同一条线程，不多开端口、不多开进程。
+#
+# SQLite 下收益有限（WAL 允许多读一写，瓶颈在文件锁不在池大小），但不有害；
+# 真正解决问题场景是 MySQL —— 那里的池大小才是硬约束。
+_SCHEDULER_POOL = max(1, int(os.getenv("ADMIN_SCHEDULER_DB_POOL", "3") or 3))
+_SCHEDULER_OVERFLOW = max(0, int(os.getenv("ADMIN_SCHEDULER_DB_OVERFLOW", "2") or 2))
+
+scheduler_engine = create_engine(
+    settings.DATABASE_URL, pool_pre_ping=True, pool_recycle=3600,
+    pool_timeout=15, pool_size=_SCHEDULER_POOL,
+    max_overflow=_SCHEDULER_OVERFLOW, connect_args=_connect_args, future=True)
+if scheduler_engine.dialect.name == "sqlite":
+    @event.listens_for(scheduler_engine, "connect")
+    def _scheduler_sqlite_pragmas(connection, _record):
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA busy_timeout=30000")
+        connection.execute("PRAGMA synchronous=NORMAL")
+
+SchedulerSessionLocal = sessionmaker(bind=scheduler_engine, autoflush=False,
+                                     expire_on_commit=False)
+
+# Heavy dashboard reads have their own small pool. A slow scan must not take
+# the last connection needed to admit or settle a conversation.
+_stats_connect_args = {}
+if engine.dialect.name == "mysql" and engine.dialect.driver == "pymysql":
+    _stats_connect_args = dict(connect_timeout=3, read_timeout=10, write_timeout=5)
+stats_engine = create_engine(
+    settings.DATABASE_URL, pool_pre_ping=True, pool_recycle=3600,
+    pool_size=2, max_overflow=0, pool_timeout=1,
+    connect_args=_stats_connect_args, future=True)
+if stats_engine.dialect.name == "sqlite":
+    @event.listens_for(stats_engine, "connect")
+    def _stats_sqlite_pragmas(connection, _record):
+        connection.execute("PRAGMA busy_timeout=1000")
+
+StatsSessionLocal = sessionmaker(bind=stats_engine, autoflush=False,
+                                expire_on_commit=False)
+
+
+def get_stats_db():
+    with StatsSessionLocal() as db:
+        yield db
 
 
 def is_locked_error(exc) -> bool:
@@ -80,6 +142,17 @@ def get_db():
         db.close()
 
 
+#: 启动期裸 pymysql 的建连 / 读写硬超时（秒）。
+#:
+#: 为什么必须显式给：MySQL 进程没在监听时（被 OOM 杀掉、服务没起来、Windows 上
+#: 端口没有 RST 只有 SYN 超时），`socket.create_connection()` 会走系统级 SYN 重试，
+#: 单次能卡 20 秒以上。async 栈之外的这段代码跑在 startup 里，一卡就是**全站没有
+#: 心跳**（现场：`loop_watch` 打印 `socket.create_connection` 栈，13.3 秒无心跳）。
+#: 有了 3 秒上限，「连不上」就变成一个快速失败的普通错误，退避重试才有意义。
+_DB_CONNECT_TIMEOUT = float(os.getenv("ADMIN_DB_CONNECT_TIMEOUT", "3") or 3)
+_DB_IO_TIMEOUT = float(os.getenv("ADMIN_DB_IO_TIMEOUT", "8") or 8)
+
+
 def ensure_database():
     """若 DATABASE_URL 指向的库不存在则创建（仅 MySQL）。"""
     url = settings.DATABASE_URL
@@ -94,7 +167,9 @@ def ensure_database():
     port = int(host_port.split(":")[1]) if ":" in host_port else 3306
     import pymysql
 
-    conn = pymysql.connect(host=host, port=port, user=user, password=pwd, charset="utf8mb4")
+    conn = pymysql.connect(host=host, port=port, user=user, password=pwd, charset="utf8mb4",
+                           connect_timeout=_DB_CONNECT_TIMEOUT,
+                           read_timeout=_DB_IO_TIMEOUT, write_timeout=_DB_IO_TIMEOUT)
     try:
         with conn.cursor() as cur:
             cur.execute(f"CREATE DATABASE IF NOT EXISTS `{_quote_db_name(db_name)}` CHARACTER SET utf8mb4")
@@ -114,10 +189,28 @@ def ensure_database():
 _STARTUP_RETRIES = 30
 _STARTUP_RETRY_INTERVAL = 2.0
 
+#: 启动期「等数据库」的总预算（秒）——超过就**立即**降级启动，交后台探测恢复。
+#:
+#: 为什么要有总预算：`_startup()` 里这两步是串行阻塞的，原来各 30×2s = 60 秒，
+#: 加起来最长 120 秒。而这期间 uvicorn 还没有开始 serve（lifespan startup 没返回
+#: 之前它不接单），nginx 侧就是 502 / 前端一直转圈，loop_watch 还会不断打印
+#: 「事件循环卡死」。降级启动本身就是个已经实现好的正常路径（523 行起
+#: `start_degraded_readiness_probe` 会在后台探测、恢复后补跑初始化并发布就绪），
+#: 所以启动期只需要「确认一下能不能连」，确认不出来就交给它，不在启动里硬等。
+_STARTUP_CONNECT_BUDGET = float(os.getenv("ADMIN_DB_STARTUP_WAIT", "5") or 5)
+_STARTUP_INIT_BUDGET = float(os.getenv("ADMIN_DB_INIT_WAIT", "10") or 10)
 
-def _retry_db_startup(label: str, fn) -> bool:
-    """带退避地执行启动期数据库操作；全部失败时返回 False（调用方降级启动）。"""
+
+def _retry_db_startup(label: str, fn, *, budget_s: float | None = None) -> bool:
+    """带退避地执行启动期数据库操作；全部失败时返回 False（调用方降级启动）。
+
+    `budget_s` 是**墙钟总预算**：用完就不再重试，直接返回 False。默认取
+    `_STARTUP_CONNECT_BUDGET`，调用方按操作类型给不同的值（建表要久一点）。
+    """
+    budget = _STARTUP_CONNECT_BUDGET if budget_s is None else max(0.0, float(budget_s))
+    deadline = time.monotonic() + budget
     last: Exception | None = None
+    attempt = 0
     for attempt in range(1, _STARTUP_RETRIES + 1):
         try:
             fn()
@@ -131,11 +224,19 @@ def _retry_db_startup(label: str, fn) -> bool:
                     "数据库%s失败（第 %d/%d 次）：%s；%ss 后重试",
                     label, attempt, _STARTUP_RETRIES, e, _STARTUP_RETRY_INTERVAL,
                 )
-            time.sleep(_STARTUP_RETRY_INTERVAL)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logger.warning(
+                    "数据库%s：启动等待预算 %.1fs 已用完（共试 %d 次），立即降级启动，"
+                    "由后台探测在数据库恢复后补跑并发布就绪",
+                    label, budget, attempt,
+                )
+                return False
+            time.sleep(min(_STARTUP_RETRY_INTERVAL, remaining))
     logger.error(
         "数据库%s在 %d 次重试后仍失败，服务将以降级模式启动"
         "（进程保持存活，请求返回 503；数据库恢复后无需重启即可自愈）。最后错误：%s",
-        label, _STARTUP_RETRIES, last,
+        label, attempt, last,
     )
     return False
 
@@ -185,6 +286,8 @@ def init_db() -> bool:
         #
         # 实测：`api_keys` 缺 aggregate / account_ids 两项时，
         # GET /api/keys → 500 Internal Server Error。
+        # Legacy keys predate this flag and retain their original routing.
+        # New ORM/API creations explicitly default to False.
         _ensure_column("api_keys", "aggregate", "BOOLEAN", "DEFAULT 1")
         _ensure_column("api_keys", "account_ids", "TEXT", "")
 
@@ -316,6 +419,9 @@ def init_db() -> bool:
         # 修复历史脏数据：负倍率曾经把 `api_keys.credit_used` 反向冲成负数
         # （issue #78，「已用 -61.754 / 剩余 1561.75 / 使用率 -4.1%」）。
         _repair_negative_key_credits()
+        # 修复历史脏数据：`0000-00-00 00:00:00` 会被 pymysql 读成字符串，
+        # 让 `row.created_at.isoformat()` 直接 AttributeError（模型配置页 500）。
+        _normalize_zero_datetimes()
         # 迁移：视频任务表（OpenAI /v1/videos 的对外 ID ↔ 上游任务 + 账号）。
         # 老库没有这张表时 create_all 会建；此处只为「表已存在但缺字段」的
         # 半升级状态兜底（历史版本曾在同一路径上改过列）。
@@ -385,12 +491,13 @@ def init_db() -> bool:
 
         # 迁移：创建 system_settings / schedules 表（create_all 已处理，这里仅兜底）
 
-    return _retry_db_startup("建表/迁移", _do)
+    return _retry_db_startup("建表/迁移", _do, budget_s=_STARTUP_INIT_BUDGET)
 
 
-def wait_database_ready() -> bool:
-    """确保数据库存在（带重试）。返回 False 表示暂不可用，调用方降级启动。"""
-    return _retry_db_startup("连接/建库", ensure_database)
+def wait_database_ready(budget_s: float | None = None) -> bool:
+    """确保数据库存在（带重试 + 总预算）。返回 False 表示暂不可用，调用方降级启动。"""
+    return _retry_db_startup("连接/建库", ensure_database,
+                             budget_s=_STARTUP_CONNECT_BUDGET if budget_s is None else budget_s)
 
 
 def _backfill_usage_platform() -> None:
@@ -565,6 +672,52 @@ def _repair_negative_key_credits() -> None:
                            "账号余额请用「同步余额」拉上游真值覆盖", fixed)
     except Exception as e:  # noqa: BLE001 - 数据修复失败不该阻塞启动
         logger.warning("负数「已用额度」修复失败（不影响启动）：%s", e)
+
+
+def _normalize_zero_datetimes() -> None:
+    """把 ``0000-00-00 00:00:00`` 收敛成 NULL（幂等，只扫小表）。
+
+    ## 为什么必须修（2026-12-09「模型配置页 500」）
+
+    非严格模式的 MySQL 允许把解析不出来的值写成零值日期（历史导入用过
+    不带列名的 `INSERT ... SELECT`，列错位后时间戳列就吃了 0）。pymysql 的
+    `convert_datetime` **解析失败时不抛异常，原样返回字符串**，于是：
+
+        row.created_at              # 声明是 DateTime，实际是 str
+        row.created_at.isoformat()  # AttributeError -> 500
+        # 'str' object has no attribute 'isoformat'
+
+    线上 `model_configs` 79 行中招；同一份脏数据只影响「正好翻到那一页」的
+    接口，报错看起来像随机故障，所以这里在启动时一次性收敛。
+
+    ## 判定为什么用 `YEAR(col)=0`
+
+    不写成 ``col = '0000-00-00 00:00:00'``：开了 `NO_ZERO_DATE` 的实例连
+    **比较**都会报 1525（Incorrect DATETIME value），修数据的语句不该被同一份
+    脏数据卡住。`YEAR()` 对零值日期返回 0、对 NULL 返回 NULL，两者都好区分。
+
+    只扫「行数可控」的表。`usage_logs` 这种千万级表在本函数里不做全表扫描，
+    需要时用 `scripts/repair_model_configs.py` 那类脚本在维护窗口跑。
+    """
+    targets = ("model_configs", "accounts", "api_keys", "schedules", "video_tasks")
+    if engine.dialect.name == "sqlite":
+        return  # SQLite 没有零值日期，直接跳过
+    for table in targets:
+        if not _IDENT_RE.match(table):
+            continue
+        for column in ("created_at", "updated_at"):
+            try:
+                with engine.begin() as conn:
+                    result = conn.execute(text(
+                        f"UPDATE `{table}` SET `{column}` = NULL "
+                        f"WHERE `{column}` IS NOT NULL AND YEAR(`{column}`) = 0"))
+                    fixed = int(getattr(result, "rowcount", 0) or 0)
+                if fixed:
+                    logger.warning("%s.%s 有 %d 行零值日期（0000-00-00），已收敛成 NULL",
+                                   table, column, fixed)
+            except Exception as e:  # noqa: BLE001 - 修数据失败不该阻塞启动
+                logger.warning("%s.%s 零值日期清理失败（不影响启动）：%s",
+                               table, column, e)
 
 
 def _ensure_column(table: str, col: str, col_type: str, default: str = ""):

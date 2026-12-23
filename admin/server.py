@@ -276,13 +276,77 @@ async def _join_gate_middleware(request: Request, call_next):
 #:
 #: 抽成常量的另一个原因：新版路由在响应上**显式**带上它，这样即使以后有人
 #: 改了中间件的路径分支，新版页面也不会静默丢掉 CSP。
+#: 后台页面的 CSP。
+#:
+#: ## 为什么给极验开了口子（2026-12-19）
+#
+# 控制台里嵌了「获取验证码」的极验滑块（`admin/ui/src/components/SmsCaptchaButton.vue`），
+# 用途只有一个：AStudio 发码前的挑战必须由人在浏览器里拖一次 —— 把它嵌进来之后，
+# 授权就彻底不依赖本机浏览器（云上部署也能用）。
+#
+# 极验 v3 的 SDK 只能从它自己的域加载，挑战图片/接口也在那几个域上，所以：
+#
+#   script-src   +static.geetest.com / dn-staticdown.qbox.me   （SDK，按挑战类型再加载子脚本）
+#   connect-src  +api.geetest.com / static.geetest.com         （ajax.php / get.php 校验）
+#   img-src      +static.geetest.com / dn-staticdown.qbox.me   （滑块底图）
+#   frame-src    +static.geetest.com                            （部分形态用 iframe 承载）
+#
+# **只放这几个域，不放 'unsafe-inline' / 'unsafe-eval'**：极验自己的脚本是外链，
+# 内联脚本仍然一律不执行，控制台自身的 XSS 面没有变大（2026-11-28 收紧的那两条
+# 依然生效）。真要更严，可以把滑块放进同源 sandbox iframe 再 postMessage 回传，
+# 但那是另一笔改造；这里先按「最小必要域」放行。
+#: 极验那几个域。**http 与 https 都要列**：v3 SDK 按当前页面的 scheme 拼请求，
+#: 控制台走 http（回环部署）时它请求的是 `http://api.geetest.com/gettype.php`，
+#: 只放 https 会被 CSP 拦下，表现是极验内部报 508、滑块永远不出来。
+_GT_HOSTS = ("static.geetest.com", "api.geetest.com",
+             "dn-staticdown.qbox.me", "monitor.geetest.com",
+             # 极验的备用域：主域抖动时 SDK 会自己回落到 geevisit
+             "static.geevisit.com", "api.geevisit.com")
+_GT_SCRIPT = " ".join("http://%s https://%s" % (host, host) for host in _GT_HOSTS)
+_GT_CONNECT = " ".join("http://%s https://%s" % (host, host)
+                       for host in ("api.geetest.com", "static.geetest.com",
+                                    "monitor.geetest.com", "api.geevisit.com",
+                                    "static.geevisit.com"))
+_GT_IMG = " ".join("http://%s https://%s" % (host, host)
+                   for host in ("static.geetest.com", "dn-staticdown.qbox.me",
+                                "static.geevisit.com"))
+
+# 阿里云 Captcha4（科搭手机的验证码，`admin/ui/src/components/AliyunCaptcha4Button.vue`）。
+#
+# 跟极验是**两家**，域完全不重叠 —— 只放极验那几个域，阿里云 SDK 会被 CSP
+# 拦下，表现就是组件里那句「人机验证脚本加载失败」（2026-12-22 实测）。
+#
+# 依赖从 `ct4.js` 里读出来（`Config.prototype`）：
+#
+#     apiServers    captcha.alicaptcha.com / captchabak.alicaptcha.com
+#     staticServers static.alicaptcha.com（`/load` 拉真正的实现）
+#
+# 另外 SDK 是从**科搭自己的域**下载的（`https://codar.speedai.com/ct4.js`），
+# 那个也得放。
+#: http 与 https 都要列：SDK 按 `window.location.protocol` 拼请求，
+#: 回环部署走 http 时请求的是 `http://captcha.alicaptcha.com/...`。
+_C4_HOSTS = ("codar.speedai.com", "captcha.alicaptcha.com",
+             "captchabak.alicaptcha.com", "static.alicaptcha.com")
+_C4_SCRIPT = " ".join("http://%s https://%s" % (host, host) for host in _C4_HOSTS)
+_C4_CONNECT = " ".join("http://%s https://%s" % (host, host)
+                       for host in ("captcha.alicaptcha.com",
+                                    "captchabak.alicaptcha.com",
+                                    "static.alicaptcha.com"))
+
 _ADMIN_CSP = (
     "default-src 'self'; "
-    "script-src 'self'; "
-    "style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob:; "
-    "font-src 'self' data:; "
-    "connect-src 'self'; "
+    "script-src 'self' " + _GT_SCRIPT + " " + _C4_SCRIPT + "; "
+    # style-src 也要放行：极验的「皮肤」是一张外链 CSS
+    # （`static.geetest.com/static/wind/style.*.css`）。只放 script 的话，
+    # SDK 会报「皮肤加载失败」，滑块容器高度为 0 —— 这条踩过。
+    "style-src 'self' 'unsafe-inline' " + _GT_SCRIPT + " " + _C4_SCRIPT + "; "
+    "img-src 'self' data: blob: " + _GT_IMG + " https://static.alicaptcha.com http://static.alicaptcha.com; "
+    "font-src 'self' data: " + _GT_SCRIPT + "; "
+    "connect-src 'self' " + _GT_CONNECT + " " + _C4_CONNECT + "; "
+    # 阿里云 Captcha4 把胶囊/拼图放在 iframe 里，frame-src 不放行同样白屏
+    "frame-src http://static.geetest.com https://static.geetest.com "
+    "https://static.alicaptcha.com http://static.alicaptcha.com "
+    "https://captcha.alicaptcha.com http://captcha.alicaptcha.com; "
     "media-src 'self' blob:; "
     "object-src 'none'; base-uri 'self'; "
     "frame-ancestors 'none'; form-action 'self'"
@@ -981,6 +1045,14 @@ def _init_after_database_ready() -> dict:
             done.append("xingchi_balance_maintenance_queued")
     except Exception:  # noqa: BLE001 - optional maintenance must not block readiness
         logger.exception("安排星驰余额维护失败（不影响启动）")
+    try:
+        # 星驰上游健康看门狗：分层探针（dns/tls/models/generate）+ 熔断。
+        # 它只读不写业务数据，失败也不该影响就绪，所以单独 try。
+        from admin.platform.xingchi.services import healthcheck as xhealth
+        if xhealth.start():
+            done.append("xingchi_health_watchdog")
+    except Exception:  # noqa: BLE001 - optional probe must not block readiness
+        logger.exception("启动星驰上游健康看门狗失败（不影响启动）")
     return {"steps": done}
 
 
@@ -1002,7 +1074,7 @@ def _log_client_version() -> None:
     except Exception:  # noqa: BLE001 - 数据库不可用时继续用自动扫描
         logger.debug("后台路径设置暂时套用不上（继续用自动扫描）", exc_info=True)
     try:
-        from wb_install import WB
+        from admin.platform.workbuddy.core.wb_install import WB
         logger.info("客户端版本：%s", WB.describe())
         if not WB.is_version_dynamic():
             logger.warning(
@@ -1027,8 +1099,39 @@ def _shutdown_drain_timeout() -> float:
 
     正常路径的「等多久」由用户和进程所有者（控制通道 / 运行器）决定，这里只是
     「有人直接给进程发信号」时的有序收尾；超时只记日志，不谎报已排空。
+
+    取值顺序：后台面板（`SHUTDOWN_DRAIN_TIMEOUT`）→ `.env` 的
+    `ADMIN_SHUTDOWN_DRAIN_TIMEOUT` → 默认 15 秒。原来写死 60 秒，卡住时
+    「关闭」就是「等半天」；真正需要等长活的部署在面板里调大即可。
     """
-    return _env_float("ADMIN_SHUTDOWN_DRAIN_TIMEOUT", 60.0)
+    try:
+        from admin.runtime_settings import tuning
+
+        value = float(tuning("SHUTDOWN_DRAIN_TIMEOUT", 15.0))
+        return max(0.0, value)
+    except Exception:  # noqa: BLE001 - 读不到就回退环境变量
+        return _env_float("ADMIN_SHUTDOWN_DRAIN_TIMEOUT", 15.0)
+
+
+def _describe_leases(lifecycle) -> str:
+    """把未释放的租约摊开写进日志（种类 + 短 id + 各自几个）。
+
+    没有这一行，超时日志只有「还有 1 个后台任务在跑」，谁都没法据此定位；
+    有了它，配合 `admin.scheduler` / `jobrunner` 的 key 就能找到具体模块。
+    """
+    try:
+        leases = lifecycle.active_leases()
+    except Exception:  # noqa: BLE001 - 诊断信息取不到不能影响收尾
+        return "（租约明细不可用）"
+    if not leases:
+        return "（已无未释放租约）"
+    counts: dict[str, int] = {}
+    for item in leases:
+        counts[item["kind"]] = counts.get(item["kind"], 0) + 1
+    detail = "、".join("%s×%d" % (kind, count) for kind, count in sorted(counts.items()))
+    ids = "、".join("%s:%s" % (item["kind"], item["id"]) for item in leases[:8])
+    more = "" if len(leases) <= 8 else " 等 %d 个" % len(leases)
+    return "%s（%s%s）" % (detail, ids, more)
 
 
 @app.on_event("shutdown")
@@ -1064,6 +1167,10 @@ async def graceful_shutdown():
         except Exception:  # noqa: BLE001 - 封口失败也要继续按顺序收尾
             logger.exception("关闭时封口失败（继续收尾）")
     order.append("sealed")
+    from admin import scheduler
+    scheduler.request_stop()
+    from admin import rollup
+    rollup.stop_backfill_thread()
     try:
         from admin.platform.xingchi.services import rewards as xrewards
         # Seal before cancelling delayed catchup. Running work keeps its job
@@ -1076,14 +1183,20 @@ async def graceful_shutdown():
         await asyncio.to_thread(xbalance.stop, 1.0)
     except Exception:  # noqa: BLE001 - the admitted job remains visible to drain
         logger.exception("关闭星驰余额维护失败（继续排空）")
+    try:
+        from admin.platform.xingchi.services import healthcheck as xhealth
+        await asyncio.to_thread(xhealth.stop, 1.0)
+    except Exception:  # noqa: BLE001 - 探针线程是 daemon，不 join 也能退出
+        logger.exception("关闭星驰上游健康看门狗失败（继续排空）")
 
     timeout = _shutdown_drain_timeout()
     timed_out = False
     pending = lifecycle.snapshot()
     if pending["active_requests"] or pending["active_jobs"]:
         logger.info(
-            "关闭：仍有 %d 个请求、%d 个后台任务在跑，等它们结束（上限 %.0fs）",
-            pending["active_requests"], pending["active_jobs"], timeout)
+            "关闭：仍有 %d 个请求、%d 个后台任务在跑，等它们结束（上限 %.0fs）：%s",
+            pending["active_requests"], pending["active_jobs"], timeout,
+            _describe_leases(lifecycle))
     try:
         if timeout > 0:
             await asyncio.wait_for(lifecycle.wait_empty(), timeout)
@@ -1091,8 +1204,9 @@ async def graceful_shutdown():
             await lifecycle.wait_empty()
     except (asyncio.TimeoutError, TimeoutError):
         timed_out = True
-        logger.warning("关闭时等待在途工作超时（%.0fs），继续收尾：%s",
-                       timeout, lifecycle.snapshot())
+        # 超时必须说清"是谁没还租约"：只说"超时"等于什么都没说，下一次还是查不出来。
+        logger.warning("关闭时等待在途工作超时（%.0fs），继续收尾：%s；未释放的租约：%s",
+                       timeout, lifecycle.snapshot(), _describe_leases(lifecycle))
     order.append("drained")
 
     lifecycle.mark_stopping()
@@ -1371,6 +1485,21 @@ try:
     app.include_router(xingchi_accounts_router.router)
 except Exception:  # noqa: BLE001 - xingchi 目录被裁剪时降级为不挂载
     logger.exception("星驰公益站管理接口挂载失败（其它功能不受影响）")
+try:
+    # 有道龙虾（DSH 二开）：扫本机 SQLite 凭证、续期、注入、导出
+    from admin.platform.lobsterai.routers import accounts as lobsterai_accounts_router
+    app.include_router(lobsterai_accounts_router.router)
+except Exception:  # noqa: BLE001 - lobsterai 目录被裁剪时降级为不挂载
+    logger.exception("LobsterAI 管理接口挂载失败（其它功能不受影响）")
+try:
+    # 有道龙虾 浏览器授权：/api/lobsterai/auth/{start,status,callback,exchange}
+    from admin.platform.lobsterai.routers import oauth as lobsterai_oauth_router
+    app.include_router(lobsterai_oauth_router.router)
+    # 裸 /auth/callback：门户前端的 redirect_uri 校验写死了这个路径，
+    # 挂到 /api/lobsterai/auth/callback 上永远收不到 code（见 core/oauth.py）
+    app.include_router(lobsterai_oauth_router.root_router)
+except Exception:  # noqa: BLE001 - lobsterai 目录被裁剪时降级为不挂载
+    logger.exception("LobsterAI 授权接口挂载失败（其它功能不受影响）")
 if os.getenv("WORKBUDDY_ANDROID") != "1" and not env_guard.IS_PROD:
     # 逆向产物管理（任意目录创建 + 递归读取）：**生产不挂载**。
     # 中间件还有一道 404，双保险 —— 见 env_guard.PROD_BLOCKED_PREFIXES。
@@ -1389,7 +1518,30 @@ app.include_router(join_gate_api.router)
 
 
 @app.on_event("startup")
+async def _startup_offload():
+    """启动钩子（异步外壳）：把真正会阻塞的 `_startup` 整体丢进线程池。
+
+    为什么必须是 `async def` + `run_in_threadpool`：Starlette / FastAPI 对
+    **同步** startup 钩子是直接在事件循环线程上 `handler()` 调用的（`is_async_callable`
+    为假就走同步调用），而 `_startup` 里有等数据库（退避重试 + `time.sleep`）、
+    建表迁移、路径预热、客户端版本扫盘 —— 任何一处阻塞都是「全站没有心跳」：
+    `loop_watch` 打印主线程栈、已建立的连接得不到响应、nginx 侧 502、前端转圈。
+    现场栈就停在 `socket.create_connection` 与 `time.sleep` 上。
+
+    换成线程池之后阻塞仍然存在（等库该等还得等），但只阻塞工作线程，事件循环
+    继续跑心跳、继续处理探活与已就绪的请求。
+
+    保留 `_startup` 这个同步名字：测试与内部调用都直接调它，改签名会连带改一堆
+    回归用例；这里只加一层外壳，语义不变。
+    """
+    await run_in_threadpool(_startup)
+
+
 def _startup():
+    from admin import request_payload
+    settings.LOG_REQUEST_PAYLOAD = False
+    request_payload.configure(None)
+    request_payload.clear()
     # 生命周期换代：**每次 lifespan 启动都重建 instance_id**，避免同一个进程里
     # 重建 app（测试、uvicorn 复用进程、--reload）继承上一次的 draining/stopping。
     # 这是**本 handler 的第一步**（不是整个 lifespan 的第一步）：真正最早执行的
@@ -1476,6 +1628,8 @@ def _startup():
         except Exception:
             logger.exception("建表/迁移失败，先不发布就绪（降级模式继续运行）")
         if init_ok:
+            from admin.account_onboarding import install as install_account_onboarding
+            install_account_onboarding(SessionLocal)
             # api_keys.key_full 旧 base64 → secret_box 密文（幂等；2026-11-24 第 3 轮）。
             _migrate_key_full = getattr(keys, "migrate_key_full", None)
             try:
@@ -2174,16 +2328,17 @@ def admin_index(request: Request):
             _attach_auth_cookies(resp, request, boot, device_id, new_device)
             return resp
 
-    if not (UI_DIST / "index.html").is_file():
+    ui_root = _active_ui_root()
+    if not (ui_root / "index.html").is_file():
         _log_ui_missing()
         raise HTTPException(status_code=404)
     if not _console_allowed(request):
-        login = UI_DIST / "login.html"
+        login = ui_root / "login.html"
         if not login.is_file():
             _log_ui_missing()
             raise HTTPException(status_code=404)
         return FileResponse(login, headers=dict(_UI_HTML_HEADERS))
-    return FileResponse(UI_DIST / "index.html", headers=dict(_UI_HTML_HEADERS))
+    return FileResponse(ui_root / "index.html", headers=dict(_UI_HTML_HEADERS))
 
 
 # ---------------------------------------------------------------------------
@@ -2214,14 +2369,16 @@ def ui_asset(file_path: str):
     缓存：文件名变了内容才变，所以一年 immutable。旧版那套「按 `?v=` 查询串校验
     内容哈希」的机制随 `admin/console` 一并移除，新版在构建期就完成了内容寻址。
     """
-    root = (UI_DIST / "assets").resolve()
-    try:
-        target = (root / file_path).resolve()
-    except OSError:
-        raise HTTPException(status_code=404) from None
-    if not str(target).startswith(str(root) + os.sep) or not target.is_file():
-        raise HTTPException(status_code=404)
-    return FileResponse(target, headers=dict(_UI_ASSET_HEADERS))
+    from admin.ui_updates import asset_roots
+    for bundle in asset_roots(UI_DIST):
+        root = (bundle / "assets").resolve()
+        try:
+            target = (root / file_path).resolve()
+        except OSError:
+            continue
+        if str(target).startswith(str(root) + os.sep) and target.is_file():
+            return FileResponse(target, headers=dict(_UI_ASSET_HEADERS))
+    raise HTTPException(status_code=404)
 
 
 class UIStaticGZipMiddleware:
@@ -2266,6 +2423,11 @@ app.user_middleware.append(_StarletteMiddleware(UIStaticGZipMiddleware))
 # 旧控制台 `admin/console/`（手写 JS）已下线，不再有任何路由服务它；
 # `/admin/v2/*` 保留一条 301 哑跳转，只是为了不让老书签和文档链接 404。
 UI_DIST = Path(__file__).resolve().parent / "ui" / "dist"
+
+
+def _active_ui_root():
+    from admin.ui_updates import active_root
+    return active_root(UI_DIST)
 
 #: 入口 HTML（含 SPA 回退）的响应头：**一律不缓存**。
 #:
@@ -2335,7 +2497,7 @@ def ui_file(file_path: str, request: Request):
     }
     if not _console_allowed(request) and not (public_entry or public_image):
         raise HTTPException(status_code=404)
-    root = UI_DIST.resolve()
+    root = _active_ui_root().resolve()
     try:
         target = (root / normalized).resolve()
     except OSError:
@@ -2372,7 +2534,7 @@ def legacy_login_page():
 @app.get("/static/join.html")
 def join_index(request: Request, db: Session = Depends(get_db)):
     """Vue public account entry; access remains controlled by the join gate middleware."""
-    target = UI_DIST / "join.html"
+    target = _active_ui_root() / "join.html"
     if not target.is_file():
         _log_ui_missing()
         raise HTTPException(status_code=404)

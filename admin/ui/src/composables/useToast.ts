@@ -5,6 +5,7 @@
  * 错误用 "<动作>失败：<原因>"，原因取后端 detail / message（utils/error 的 failureText）。
  */
 import { useIslandMessage as useMessage } from '@/components/feedback/islandQueue'
+import type { IslandAction } from '@/components/feedback/islandQueue'
 
 /** 各类型的默认停留时长（毫秒）。 */
 export const TOAST_DURATION = {
@@ -19,6 +20,7 @@ export type ToastType = keyof typeof TOAST_DURATION
 export interface ToastOptions {
   duration?: number
   closable?: boolean
+  action?: IslandAction
 }
 
 export function useToast() {
@@ -36,7 +38,7 @@ export function useToast() {
           : type === 'warning'
             ? message.warning
             : message.info
-    return send(text, { duration, closable, keepAliveOnHover: type === 'error' })
+    return send(text, { duration, closable, keepAliveOnHover: type === 'error', action: options.action })
   }
 
   return {

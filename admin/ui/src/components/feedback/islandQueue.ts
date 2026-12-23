@@ -2,10 +2,12 @@ import { computed, inject, ref, type InjectionKey } from 'vue'
 import { useMessage } from 'naive-ui'
 
 export type IslandTone = 'success' | 'error' | 'warning' | 'info' | 'loading'
-export interface IslandOptions { duration?: number; closable?: boolean; keepAliveOnHover?: boolean }
+export interface IslandAction { label: string; run: () => void | Promise<void> }
+export interface IslandOptions { duration?: number; closable?: boolean; keepAliveOnHover?: boolean; action?: IslandAction }
 export interface IslandItem {
   id: number; tone: IslandTone; text: string; count: number; duration: number; closable: boolean
   keepAliveOnHover: boolean
+  action?: IslandAction
 }
 const durations: Record<IslandTone, number> = { success: 2800, info: 3200, warning: 5000, error: 7000, loading: 0 }
 
@@ -60,8 +62,9 @@ export function createIslandQueue() {
     const existing = items.value.find(item => item.tone === tone && item.text === text)
     if (existing) {
       existing.count++
+      existing.action = options.action
       const recent = history.value.find(item => item.id === existing.id)
-      if (recent) recent.count = existing.count
+      if (recent) { recent.count = existing.count; recent.action = options.action }
       if (existing.id === current.value?.id) reset()
       return { destroy: () => dismiss(existing.id) }
     }
@@ -71,7 +74,7 @@ export function createIslandQueue() {
       const removable = items.value.findIndex((item, index) => index > 0 && item.tone !== 'error')
       items.value.splice(removable > 0 ? removable : 1, 1)
     }
-    const item = { id, tone, text, count: 1, duration: Math.max(0, options.duration ?? durations[tone]), closable: options.closable ?? true, keepAliveOnHover: options.keepAliveOnHover ?? false }
+    const item = { id, tone, text, count: 1, duration: Math.max(0, options.duration ?? durations[tone]), closable: options.closable ?? true, keepAliveOnHover: options.keepAliveOnHover ?? false, action: options.action }
     items.value.push(item)
     history.value.unshift({ ...item })
     history.value.splice(20)

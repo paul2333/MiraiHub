@@ -21,13 +21,12 @@
    却每次分页都执行一遍；这两个表很小所以不致命，但属于无谓开销。
 
 本实现的对策：
-  * **名称筛选改成「先查匹配 id 集合，再 IN 过滤」**（不丢记录），
-    并且有匹配不到时**短路**（不可能有结果，直接返回空页，不扫日志表）。
+  * **名称筛选使用 IN 子查询**，不在 Python 侧展开 id，也不截断匹配结果；
+    搜索文本中的 LIKE 通配符按字面量处理。
   * **复合索引**覆盖「等值过滤 + created_at 倒序」，见 admin/db.py 的
     `_ensure_index`（`ix_usage_logs_account_created` 等）。有了索引，
     分页变成「沿索引倒序取 N 行」，不再全表扫 + filesort。
-  * **名称映射只取用到的 id**（`IN (...)` 而非全表），并缓存到进程内
-    （短 TTL），因为这两个表几乎不变。
+  * **名称映射只取用到的 id**（`IN (...)` 而非全表），只读必要字段。
   * **分页走 keyset（游标）优先**：给一个 `before_id` 时用
     `id < before_id ORDER BY id DESC LIMIT n`，这条路只需主键索引，
     深翻页不再是 `OFFSET 100000`（那是 O(offset) 的扫描）。
@@ -39,6 +38,7 @@ import copy
 import io
 import json
 import secrets
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -46,14 +46,15 @@ from typing import Optional
 
 from fastapi import APIRouter, Body, Depends, Query, Request, Response, HTTPException
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, or_, case
+from sqlalchemy import func, or_, case, select
 from sqlalchemy.orm import Session, defer
 from starlette.concurrency import run_in_threadpool
+from starlette.background import BackgroundTask
 
-from admin.db import get_db
+from admin.db import get_stats_db as get_db
+from admin.observation import ObservationRoute, run_observation
 from admin.models import Account, ApiKey, UsageLog, RequestAudit
 from admin.platform import scope as platform_scope
-from sqlalchemy import or_
 from admin.security import require_admin, verify_admin_token
 
 
@@ -193,10 +194,37 @@ def _cached_stats(key, compute, ttl=None):
     """单飞 + L1/L2 缓存的聚合入口（实现见 admin/stats_cache.py）。"""
     return _shared_stats_cache.cached(key, compute, ttl)
 
-router = APIRouter(prefix="/api/logs", tags=["logs"])
+router = APIRouter(route_class=ObservationRoute, prefix="/api/logs", tags=["logs"])
 
 #: 单页上限：防止 `page_size=1000000` 把整张表拉进内存（既是性能问题也是 DoS 面）。
 MAX_PAGE_SIZE = 500
+EXPORT_BATCH_SIZE = 500
+EXPORT_MEMORY_BYTES = 1024 * 1024
+
+
+def _export_batches(q, limit: int):
+    """Read bounded ID pages; later inserts cannot extend the export."""
+    before_id = None
+    remaining = limit
+    while remaining > 0:
+        batch_query = q if before_id is None else q.filter(UsageLog.id < before_id)
+        batch_size = min(EXPORT_BATCH_SIZE, remaining)
+        rows = batch_query.order_by(UsageLog.id.desc()).limit(batch_size).all()
+        if not rows:
+            break
+        yield rows
+        before_id = rows[-1].id
+        remaining -= len(rows)
+        if len(rows) < batch_size:
+            break
+
+
+def _file_chunks(file):
+    try:
+        while chunk := file.read(65536):
+            yield chunk
+    finally:
+        file.close()
 
 
 def _activity_probe(db: Session, key: Optional[str], limit: int,
@@ -270,30 +298,19 @@ _activity_sample_lock = threading.Lock()
 
 
 def _activity_sample(key: Optional[str], limit: int) -> dict:
-    """Let one execution serve several callers that ask at the same instant.
-
-    Deliberately does NOT keep a time-based cache: the stream must still sample
-    on its own schedule, otherwise "no database queries while idle" would turn
-    into stale frames. This only collapses the momentary double-run when several
-    tabs sample together on a two-core box.
-    """
-    flight_key = (key or '', int(limit))
+    """Share concurrent snapshots only while live state remains unchanged."""
+    flight_key = (key or '', int(limit), _activity_live_signature(key))
     with _activity_sample_lock:
         entry = _activity_sample_cache.get(flight_key)
         leader = entry is None
         if leader:
             entry = _activity_sample_cache[flight_key] = {'event': threading.Event()}
     if not leader:
-        # 合并同一瞬间的重复采样。**但不能返回别的调用的快照就完事** ——
-        # 原来这里直接 `copy.deepcopy(shared)` 返回，而 `shared` 是**上一次**
-        # 采样的结果：SSE 推送每 0.5 秒踢一次、前端同时也在轮询，非 leader
-        # 每次拿到的都是「几秒前的状态」，于是「正在处理 N 路」在请求进行中
-        # 反复闪成 0。
-        #
-        # 正确做法：等到 leader 完成（最多 SAMPLE_TTL），然后**自己再采一次**
-        # —— 数据一定比 leader 更新，且不额外增加并发压力。
-        entry['event'].wait(timeout=_ACTIVITY_STREAM_SAMPLE_TTL)
-        return _activity_fetch(key, limit)
+        if not entry['event'].wait(timeout=_ACTIVITY_STREAM_SAMPLE_TTL):
+            raise HTTPException(503, '实时采样繁忙，请稍后重试')
+        if entry.get('payload') is not None:
+            return copy.deepcopy(entry['payload'])
+        raise HTTPException(503, '实时采样暂不可用')
     payload = None
     try:
         payload = _activity_fetch(key, limit)
@@ -482,7 +499,7 @@ def _activity_fetch(key: Optional[str], limit: int) -> dict:
     静默吞掉 —— 表现就是「推送忽然没了」。会话工厂运行时取，便于测试替换。
     """
     from admin import db as admin_db
-    db = admin_db.SessionLocal()
+    db = admin_db.StatsSessionLocal()
     try:
         return _activity_probe(db, key, limit)
     finally:
@@ -493,9 +510,15 @@ def _max_usage_id() -> int:
     """usage_logs 最大 id（独立短会话；在线程池里跑，见 usage 推送流）。"""
     from admin import db as admin_db
 
-    with admin_db.SessionLocal() as db:
+    with admin_db.StatsSessionLocal() as db:
         row = db.query(UsageLog.id).order_by(UsageLog.id.desc()).first()
         return int(row[0]) if row else 0
+
+
+def _usage_revision():
+    # All open tabs share the same indexed probe during each polling period.
+    return _shared_stats_cache.cached(
+        _shared_stats_cache.cache_key('usage_revision', ()), _max_usage_id, ttl=2.0)
 
 
 @router.get('/requests/ticket')
@@ -562,7 +585,7 @@ async def usage_log_stream(
                 # 只查最大 id（走主键索引，微秒级）—— 不扫表、不聚合。
                 # 第 4 轮 R4-BE-07：同步 DB 放进线程池（MySQL 每次一个网络往返，
                 # 每个打开的面板每 2 秒一次，原来都跑在事件循环上）。
-                rev = await run_in_threadpool(_max_usage_id)
+                rev = await run_observation(_usage_revision)
             except Exception:  # noqa: BLE001 - 查不到就继续等下一拍
                 rev = None
             if rev is not None and rev != last_rev:
@@ -648,7 +671,7 @@ async def request_activity_stream(
                         last_mem = live
                         last_db = now
                         try:
-                            payload = await run_in_threadpool(_activity_sample, key, limit)
+                            payload = await run_observation(_activity_sample, key, limit)
                         except Exception:
                             # 数据库短暂不可用不该让面板永远空白：发一帧空结果。
                             payload = {'active': [], 'active_count': 0, 'recent': [],
@@ -678,21 +701,24 @@ async def request_activity_stream(
 # ---------------------------------------------------------------------------
 # 名称 → id 解析
 # ---------------------------------------------------------------------------
-def _resolve_ids_by_name(db: Session, model, term: str,
-                         fields: tuple[str, ...]) -> list[int]:
-    """按名称/UID 模糊匹配出一组 id（**不做 LIMIT 1**）。
+def _matching_name_ids(model, term: str, fields: tuple[str, ...]):
+    """Keep substring matching in SQL; user text is not a LIKE pattern.
 
-    原实现用 `.scalar()` 只取第一条：号池里有多条匹配时结果会丢，
-    这是「按账号查使用记录查不全」的直接原因。这里返回完整集合，
-    调用方用 `IN` 过滤，语义才是用户期待的「名字里含这个词的都算」。
+    Use the selectable directly in log filters so neither a Python ID list nor
+    an arbitrary 500-account truncation is needed. Contains searches still scan
+    the small name/UID table; exact IDs remain the indexed fast path.
     """
     term = (term or "").strip()
     if not term:
-        return []
-    like = f"%{term}%"
-    conds = [getattr(model, f).like(like) for f in fields]
-    q = db.query(model.id).filter(or_(*conds))
-    return [r[0] for r in q.limit(500).all()]
+        return select(model.id).where(False)
+    return select(model.id).where(or_(*(
+        getattr(model, field).contains(term, autoescape=True) for field in fields)))
+
+
+def _resolve_ids_by_name(db: Session, model, term: str,
+                         fields: tuple[str, ...]) -> list[int]:
+    """Resolve IDs for live activity, which also filters in-memory records."""
+    return list(db.scalars(_matching_name_ids(model, term, fields)))
 
 
 def _resolve_single_id(db: Session, model, term: str,
@@ -724,7 +750,7 @@ def _build_filters(q, *, key_id, account_ids, models, model, key, account,
     """构造统一的 where 条件（列表与导出共用，保证口径一致）。
 
     返回 `(query, short_circuit)`：`short_circuit=True` 表示「筛选条件不可能
-    有任何匹配」（例如按名称筛选但一个账号都没匹配上）——
+    有任何匹配」（例如显式限定为空的账号集合）——
     此时调用方应直接返回空结果，**不要**去扫日志表。这是最省的一次优化：
     一次不存在的结果不该付出全表扫描的代价。
 
@@ -785,15 +811,11 @@ def _build_filters(q, *, key_id, account_ids, models, model, key, account,
     if model:
         q = q.filter(UsageLog.model == model)
     if key:
-        kids = _resolve_ids_by_name(db, ApiKey, key, ("name",))
-        if not kids:
-            return q, True
-        q = q.filter(UsageLog.api_key_id.in_(kids))
+        q = q.filter(UsageLog.api_key_id.in_(
+            _matching_name_ids(ApiKey, key, ("name",))))
     if account:
-        aids = _resolve_ids_by_name(db, Account, account, ("name", "uid"))
-        if not aids:
-            return q, True
-        q = q.filter(UsageLog.account_id.in_(aids))
+        q = q.filter(UsageLog.account_id.in_(
+            _matching_name_ids(Account, account, ("name", "uid"))))
     if client_ip:
         from admin.client_ip import normalize_ip
         try:
@@ -960,21 +982,28 @@ def list_logs(
 
     total = None
     stats = None
-    if with_total and before_id is None:
+    # 增量读（`after_id`）不需要总数：它的返回体里只有 items / last_id，
+    # `total` 用的是 len(rows)，`stats` 根本不返回。原来这里照样跑一遍
+    # `COUNT(*) + SUM(CASE ...)` —— 12 万行的表上就是 20 多毫秒纯浪费，
+    # 而且是在「实时流量」这种最高频的轮询路径上。
+    if with_total and before_id is None and after_id is None:
         # ⚠️ 缓存键必须包含平台维度：否则先在 workbuddy 下统计一次，
         # 切到 trae 会直接命中旧缓存，显示的是**另一个平台**的总数。
         # 这类 bug 表现得像「切换没生效」，但接口和查询都是对的，极难排查。
         cache_key = _stats_cache_key('list_total', (
             key_id, account_id, model, key, account, client_ip, start, end, result,
             scope_platform, scope_realm))
-        stats = _stats_cache_get(cache_key)
-        if stats is None:
+
+        def compute_totals():
             total, successes = q.with_entities(func.count(UsageLog.id), func.coalesce(func.sum(case(
                 (func.coalesce(UsageLog.error_kind, "").in_(("", "success")), 1), else_=0)), 0)).one()
             total = int(total or 0)
             successes = int(successes or 0)
-            stats = {"total": total, "success": successes, "error": total - successes}
-            _stats_cache_put(cache_key, stats)
+            return {"total": total, "success": successes, "error": total - successes}
+
+        stats = _stats_cache_get(cache_key)
+        if stats is None:
+            stats = _cached_stats(cache_key, compute_totals)
         total = stats['total']
 
     # keyset 分页优先；否则退回 OFFSET
@@ -1004,9 +1033,21 @@ def list_logs(
                 .order_by(UsageLog.id.desc()).limit(page_size + 1).all())
         has_more = len(rows) > page_size
         rows = rows[:page_size]
+    elif page == 1:
+        # The first page has no discarded rows, so a derived-table join adds
+        # work without reducing row reads.
+        rows = q.order_by(UsageLog.id.desc()).offset(0).limit(page_size + 1).all()
+        has_more = len(rows) > page_size
+        rows = rows[:page_size]
     else:
-        rows = (q.order_by(UsageLog.id.desc())
-                .offset((page - 1) * page_size).limit(page_size + 1).all())
+        # Select IDs before loading wide rows. OFFSET still scans skipped IDs,
+        # but only the returned page needs its full columns fetched. LIMIT in
+        # the derived table also prevents MySQL from merging it into the join.
+        page_ids = (q.with_entities(UsageLog.id).order_by(UsageLog.id.desc())
+                    .offset((page - 1) * page_size).limit(page_size + 1).subquery())
+        rows = (db.query(UsageLog).options(defer(UsageLog.diagnostic_json))
+                .join(page_ids, UsageLog.id == page_ids.c.id)
+                .order_by(UsageLog.id.desc()).all())
         has_more = len(rows) > page_size
         rows = rows[:page_size]
 
@@ -1055,7 +1096,8 @@ def export_logs(
 
     `limit` 是**必须有的护栏**：原实现 `.all()` 会把整张表读进内存，
     日志上百万行时会直接把进程打爆（OOM 杀掉的正是这个服务）。
-    默认 5 万行，配合时间范围筛选足够覆盖正常对账需求。
+    默认 5 万行。按主键每批读取 500 行，CSV 超过 1 MiB 后转入临时文件，
+    数据库读取在响应前完成，慢速下载不占用数据库连接或观察查询名额。
 
     导出同样受平台作用域约束：控制台在 Trae 平台下导出，拿到的就是
     Trae 的账单，不需要手工再按账号筛一遍。
@@ -1082,42 +1124,53 @@ def export_logs(
     w.writerow(["ID", "Key", "账号", "模型", "积分", "提示tokens", "补全tokens", "缓存tokens", "总tokens",
                 "TTFB(ms)", "总耗时(ms)", "结果", "客户端IP", "用途", "思考强度(请求)", "时间(北京)"] + (["诊断JSON（含上游响应及本地错误）"] if diagnostics else []))
 
-    if not short:
-        rows = q.order_by(UsageLog.id.desc()).limit(limit).all()
-        key_names, acc_names = _name_maps(
-            db,
-            {r.api_key_id for r in rows if r.api_key_id},
-            {r.account_id for r in rows if r.account_id},
+    output = tempfile.SpooledTemporaryFile(max_size=EXPORT_MEMORY_BYTES, mode='w+b')
+    try:
+        output.write(buf.getvalue().encode('utf-8'))
+        if not short:
+            for rows in _export_batches(q, limit):
+                buf.seek(0)
+                buf.truncate(0)
+                key_names, acc_names = _name_maps(
+                    db,
+                    {r.api_key_id for r in rows if r.api_key_id},
+                    {r.account_id for r in rows if r.account_id},
+                )
+                for r in rows:
+                    t = r.created_at
+                    # Stored UTC; export uses Beijing time as before.
+                    t_str = (t + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S") if t else ""
+                    w.writerow([
+                        r.id,
+                        key_names.get(r.api_key_id) or f"#{r.api_key_id}",
+                        acc_names.get(r.account_id) or (f"#{r.account_id}" if r.account_id else "未记录账号 / 未选号"),
+                        r.model, r.credits,
+                        r.prompt_tokens if r.prompt_tokens is not None else "",
+                        r.completion_tokens if r.completion_tokens is not None else "",
+                        r.cached_tokens if r.cached_tokens is not None else "",
+                        r.total_tokens if r.total_tokens is not None else "",
+                        r.ttfb_ms if r.ttfb_ms is not None else "",
+                        r.latency_ms if r.latency_ms is not None else "",
+                        r.error_kind or "", r.client_ip or "",
+                        r.use_case or "", r.reasoning_effort or "", t_str,
+                    ] + ([r.diagnostic_json or ""] if diagnostics else []))
+                output.write(buf.getvalue().encode('utf-8'))
+        size = output.tell()
+        output.seek(0)
+        # End the read transaction before a client starts a potentially slow
+        # download. This dependency session is read-only and request-scoped.
+        db.close()
+        return StreamingResponse(
+            _file_chunks(output), media_type="text/csv",
+            headers={"Content-Disposition": "attachment; filename=usage_logs.csv",
+                     "Content-Length": str(size)},
+            background=BackgroundTask(output.close),
         )
-        for r in rows:
-            t = r.created_at
-            t_str = ""
-            if t:
-                # 数据库存 UTC，导出统一 +8 北京时间，与界面显示一致
-                t_str = (t + timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S")
-            w.writerow([
-                r.id,
-                key_names.get(r.api_key_id) or f"#{r.api_key_id}",
-                acc_names.get(r.account_id) or (f"#{r.account_id}" if r.account_id else "未记录账号 / 未选号"),
-                r.model,
-                r.credits,
-                r.prompt_tokens if r.prompt_tokens is not None else "",
-                r.completion_tokens if r.completion_tokens is not None else "",
-                r.cached_tokens if r.cached_tokens is not None else "",
-                r.total_tokens if r.total_tokens is not None else "",
-                r.ttfb_ms if r.ttfb_ms is not None else "",
-                r.latency_ms if r.latency_ms is not None else "",
-                r.error_kind or "",
-                r.client_ip or "",
-                r.use_case or "",
-                r.reasoning_effort or "",
-                t_str,
-            ] + ([r.diagnostic_json or ""] if diagnostics else []))
-    return Response(
-        content=buf.getvalue(),
-        media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=usage_logs.csv"},
-    )
+    except BaseException:
+        output.close()
+        raise
+    finally:
+        buf.close()
 
 
 @router.get("/accounts")

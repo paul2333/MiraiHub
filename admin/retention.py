@@ -218,9 +218,9 @@ def maybe_run(db=None, now: datetime | None = None) -> dict | None:
         return None
     own = db is None
     if own:
-        from admin.db import SessionLocal
+        from admin.db import SchedulerSessionLocal
 
-        db = SessionLocal()
+        db = SchedulerSessionLocal()
     try:
         now = now or datetime.utcnow()
         last = _last_run(db)

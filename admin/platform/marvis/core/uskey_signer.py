@@ -430,31 +430,10 @@ def sign_for(busiid: str, bus_info: str, openid: str, *,
              device_qimei: str = "", dev18: bytes | None = None) -> str:
     """**按账号**签一枚 uskey。
 
-    ## 三条路径，按 `MARVIS_USKEY_BACKEND` 选择
-
-        remote   → 远程签名服务（`MARVIS_USKEY_SERVICE`）。**当前默认**。
-                   线上 wine 那套签出来的形态上游才认（352 字符 / 264 字节，
-                   head `0ac0d50c2111`）。本地纯 Python mint 签的是 376 字节，
-                   实测稳定 403。
-        dll      → 本机 beacon_wrapper.dll 直出。注意同一进程连打约 1000 次后
-                   会从 376 字节切到 264（实测），做对照实验用。
-        mint     → 纯 Python 复刻（`uskey_local.mint_uskey`）。
-                   不依赖任何外部服务，但**上游不认**（403），只留作离线自检。
-
-    ## 为什么默认改成了 remote
-
-        2026-11-19 逐个变量排除后（出口 IP / TLS 指纹 / UA / 请求头 /
-        设备串 / 签名实现 / 模型 / body），唯一能稳定 200 的组合是
-        「线上 wine 签的 uskey + 本地其它全部照旧」。
-
-        本地 DLL 在 Windows 下无论怎么调都出 376 字节（换 bus_info、
-        busiid、缓冲大小、干净目录、DLL 版本都不变），而同一份 DLL
-        在 wine 里出 264 —— 差异在 DLL 内部的平台分支，靠参数改不动。
-
-    ## 兜底顺序
-
-        remote 失败 → dll → mint。任一层拿到非空结果就返回。
-        三层全失败抛 `SignerUnavailable`（由 `endpoints` 转成 503）。
+    默认 local：直接调用本地 Python `uskey_local.mint_uskey`，使用账号
+    已分配的 QIMEI；不回退设备级远程/DLL 签名，以保证设备串替换生效。
+    `mint` 保留旧的本地优先兜底顺序；`remote` / `dll` 仍可显式选择。
+    签名失败抛 `SignerUnavailable`（由 `endpoints` 转成 503）。
 
     ## 设备串从哪来（2026-11-29）
 
@@ -472,7 +451,7 @@ def sign_for(busiid: str, bus_info: str, openid: str, *,
 
     from . import device
 
-    backend = (os.environ.get("MARVIS_USKEY_BACKEND") or "remote").strip().lower()
+    backend = (os.environ.get("MARVIS_USKEY_BACKEND") or "local").strip().lower()
 
     def _remote() -> str:
         from . import uskey_remote
@@ -493,10 +472,11 @@ def sign_for(busiid: str, bus_info: str, openid: str, *,
         return mint_uskey(qimei, bus_info, bytes18)
 
     order = {
+        "local": [_mint],
         "remote": [_remote, _dll, _mint],
         "dll": [_dll, _remote, _mint],
         "mint": [_mint, _dll, _remote],
-    }.get(backend) or [_remote, _dll, _mint]
+    }.get(backend) or [_mint]
 
     last: Exception | None = None
     for fn in order:

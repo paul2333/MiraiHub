@@ -24,6 +24,7 @@ import urllib.request
 from admin.db import SessionLocal
 from admin.models import Account
 from admin.platform.gateway import AccountOps, ClientProbe, Gateway
+from admin.platform.xingchi import switch as xswitch
 from admin.platform.xingchi.services import accounts as xaccounts
 
 logger = logging.getLogger("admin.platform.xingchi.platform_gateway")
@@ -47,6 +48,38 @@ class _RefreshFailed(RuntimeError):
         self.need_login = bool(need_login)
         super().__init__("缺少 refresh_token，需要用浏览器重新登录一次" if status is None and need_login
                          else "refresh 失败 %s" % (status if status is not None else "请求异常"))
+
+class _RefreshPaused(RuntimeError):
+    """站点闸门挡下了这次刷新（限流退避 / 控制面熔断）。
+
+    与 `_RefreshFailed` 的区别是**责任方**：这种情况下一次上游都没打，
+    账号、token、key 全是好的，只是站点现在不让连。把它当失败上报，一整批
+    新号就会在控制台上集体变红（2026-12-13 09:54 现场：30 个新号全被打成
+    「余额刷新失败」，真实原因只是站点 429 退避）。调用方应当「稍后重试」，
+    而不是提示重新登录。
+    """
+    def __init__(self, retry_after=None, reason="rate_limited"):
+        try:
+            self.retry_after = max(0, min(int(retry_after or 0), 600))
+        except (TypeError, ValueError):
+            self.retry_after = 0
+        self.reason = str(reason or "rate_limited")[:40]
+        super().__init__("站点限流或暂不可达（%s），稍后重试" % self.reason)
+
+
+def _gate_skipped(payload) -> str:
+    """`_req` 被闸门挡下时返回的标记（`skipped=rate_limited` 之类）。"""
+    if not isinstance(payload, dict):
+        return ""
+    return str(payload.get("skipped") or "")
+
+
+def _retry_after_of(payload) -> int:
+    try:
+        return int((payload or {}).get("retry_after") or 0)
+    except (TypeError, ValueError, AttributeError):
+        return 0
+
 
 class _CredentialPersistenceFailed(RuntimeError):
     """本地提交失败，不能解释为上游凭据失效。"""
@@ -120,6 +153,27 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 def _req(path: str, *, method: str = "GET", token: str = "", body: dict | None = None,
          timeout: float = 45.0) -> tuple[int, dict]:
+    # 平台总闸（见 switch.py）：关闭后一个上游请求都不发。这条是**所有**控制面
+    # 请求的唯一出口，放在最前面，签到 / 余额 / 健康 / 建号一律本地短路。
+    if xswitch.disabled():
+        return 0, {"skipped": "platform_disabled"}
+    # 站点正在限流时，后台任务（签到 / 余额 / 建号）不要跟着一起撞：
+    # 一次都不打，等退避窗口过去。返回 (0, skipped) 而不是抛错 —— 调用方
+    # 一律按「这轮没做成」处理，不会把号标坏。
+    try:
+        from admin.platform.xingchi.services import site_gate
+        limited = site_gate.guard()
+        if limited is not None:
+            return 0, {"skipped": "rate_limited",
+                       "retry_after": limited.get("retry_after")}
+        paused = site_gate.transport_guard()
+        if paused is not None:
+            # 控制面连不上已经连续很多次了：别再 47 个号挨个撞，
+            # 它们只会继续刷握手超时、占满出口连接槽。
+            return 0, {"skipped": "control_api_paused",
+                       "retry_after": paused.get("retry_after")}
+    except Exception:  # noqa: BLE001 - 闸门本身不能挡住正常请求
+        pass
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(SITE + path, data=data, method=method)
     req.add_header("Accept", "application/json")
@@ -132,6 +186,11 @@ def _req(path: str, *, method: str = "GET", token: str = "", body: dict | None =
         req.add_header("Content-Type", "application/json")
     try:
         with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+            try:
+                from admin.platform.xingchi.services import site_gate
+                site_gate.note_transport_ok()
+            except Exception:  # noqa: BLE001
+                pass
             return resp.status, json.loads(resp.read().decode("utf-8", "replace") or "{}")
     except urllib.error.HTTPError as exc:
         raw = ""
@@ -139,6 +198,12 @@ def _req(path: str, *, method: str = "GET", token: str = "", body: dict | None =
             raw = exc.read().decode("utf-8", "replace")
         except Exception:  # noqa: BLE001
             pass
+        if exc.code == 429:
+            try:
+                from admin.platform.xingchi.services import site_gate
+                site_gate.note_rate_limit("control_api_429")
+            except Exception:  # noqa: BLE001
+                pass
         try:
             return exc.code, json.loads(raw or "{}")
         except Exception:  # noqa: BLE001
@@ -147,6 +212,11 @@ def _req(path: str, *, method: str = "GET", token: str = "", body: dict | None =
         # 网络层失败（超时 / DNS / 连接被重置）**不往上抛**：provision 是
         # 「能拿多少拿多少」，一步卡死不该把整批建号拖进 job 超时。
         logger.info("星驰上游网络失败 path=%s err=%s", path, exc)
+        try:
+            from admin.platform.xingchi.services import site_gate
+            site_gate.note_transport_failure(path)
+        except Exception:  # noqa: BLE001
+            pass
         return 0, {"transport_error": str(exc)[:160]}
 
 
@@ -170,6 +240,10 @@ def refresh_account(acc: Account) -> dict:
         raise _RefreshFailed(need_login=True)
 
     status, payload = _req("/api/v1/auth/refresh", method="POST", body={"refresh_token": rt})
+    if _gate_skipped(payload):
+        # 站点在退避窗口里 / 控制面熔断：这次**一次上游都没打**。
+        # 号是好的，别记成刷新失败（否则批量建号时 30 个号一起变红）。
+        raise _RefreshPaused(_retry_after_of(payload), _gate_skipped(payload))
     if status != 200 or payload.get("code") != 0:
         login_reasons = {"invalid_refresh_token", "refresh_token_expired", "invalid_grant"}
         need_login = status == 401 or any(
@@ -192,6 +266,10 @@ def refresh_account(acc: Account) -> dict:
                                  else "刷新暂未完成，仅同步余额；请稍后重试"),
                     "need_login": need_login,
                 }
+        if status == 429:
+            # 没有闸门（`XINGCHI_RATE_BACKOFF=0`）时也会走到这里：
+            # 429 是站点对出口的态度，不是这个号的问题，同样按「稍后重试」处理。
+            raise _RefreshPaused(_retry_after_of(payload), "rate_limited")
         raise _RefreshFailed(status, need_login=need_login)
 
     data = payload.get("data") or {}
@@ -290,6 +368,22 @@ def _create_key(access_token: str, *, name: str = "miraihub-auto",
     return payload.get("data") or {}
 
 
+#: `_req` 被**本地闸门**拦下时回填的 `skipped` 原因（见 `site_gate`）。
+#:
+#: 这类 `status == 0` **不是失败**：一次上游都没打。重试只会白等 0.6 秒，
+#: 再记一条「重试 N 次仍失败」，把日志刷成每秒两条 —— 2026-12-09 13:51
+#: 控制面熔断那 10 分钟里，47 个号 × 2 次尝试堆出来的就是这堆噪音。
+_GATE_SKIPS = ("rate_limited", "control_api_paused", "platform_disabled")
+
+
+def _gate_skipped(payload) -> str:
+    """这次 `status == 0` 是不是本地闸门跳过；是则返回原因，否则空串（纯函数）。"""
+    if not isinstance(payload, dict):
+        return ""
+    reason = str(payload.get("skipped") or "")
+    return reason if reason in _GATE_SKIPS else ""
+
+
 def _req_with_retry(path: str, *, attempts: int = 3, backoff: float = 0.6, **kwargs):
     """连接层失败（`status == 0`）重试。
 
@@ -301,12 +395,22 @@ def _req_with_retry(path: str, *, attempts: int = 3, backoff: float = 0.6, **kwa
     ⚠️ `_req` **不会抛异常**：网络层失败它返回 `(0, {...})`（见上面的注释，
     那是为了不把整批建号拖进 job 超时）。所以这里必须按 `status == 0` 判重试，
     不能 `except` —— 第一版写成 except 时一次都没重试过。
+
+    ⚠️ 闸门跳过要**单独判**：见 `_GATE_SKIPS`。这类返回同样 `status == 0`，
+    但重试毫无意义（下一次一样被拦），只会在熔断窗口里持续空转。
     """
     status, payload = _req(path, **kwargs)
+    skipped = _gate_skipped(payload)
+    if skipped:
+        logger.debug("星驰上游请求被本地闸门跳过 path=%s reason=%s", path, skipped)
+        return status, payload
     tries = 1
     while status == 0 and tries < attempts:
         time.sleep(backoff * tries)
         status, payload = _req(path, **kwargs)
+        if _gate_skipped(payload):
+            logger.debug("星驰上游请求被本地闸门跳过 path=%s", path)
+            return status, payload
         tries += 1
     if status == 0:
         logger.info("星驰上游重试 %d 次仍失败 path=%s", tries, path)
@@ -607,6 +711,11 @@ class _Ops(AccountOps):
             acc = xaccounts._fresh(db, acc)
             try:
                 patch = refresh_account(acc)
+            except _RefreshPaused as exc:
+                # 站点限流 / 控制面熔断：换个时间再刷就好，别动凭据、别提示登录。
+                return {"ok": False, "retryable": True, "retry_after": exc.retry_after,
+                        "skipped": exc.reason,
+                        "error": "站点限流或暂不可达，稍后自动重试（不需要重新登录）"}
             except Exception as exc:  # no upstream payload in a public task result
                 need_login = isinstance(exc, _RefreshFailed) and exc.need_login
                 return {"ok": False, "need_login": need_login,
@@ -627,7 +736,9 @@ class _Ops(AccountOps):
                     acc.balance_remain = int(round(balance))
                     acc.balance_total = acc.balance_remain
                 _persist_account(db, acc)
-                return {"ok": False, **patch, **balance_note,
+                return {"ok": False, "retryable": not patch.get("need_login"),
+                        "need_login": bool(patch.get("need_login")),
+                        **patch, **balance_note,
                         "error": patch.get("degraded") or "刷新暂未完成，请稍后重试"}
             info = json.loads(acc.auth_json or "{}")
             info.update({k: v for k, v in patch.items() if v is not None})
@@ -643,6 +754,13 @@ class _Ops(AccountOps):
                 import datetime
 
                 acc.balance_synced_at = datetime.datetime.utcnow()
+            # 记一次「这个号的资源已经同步过」。
+            #
+            # `post_login.resume()` 用 `last_sync_at is None` 判断要不要在启动时
+            # 把账号重新排进资源队列。星驰这条路径以前**只**写 `balance_synced_at`，
+            # 于是 40 多个号每次重启都被重新排队刷新一轮 —— 那串 429 退避和
+            # 「新增账号余额刷新失败」正是这么刷出来的（2026-12-13 09:54 现场）。
+            acc.last_sync_at = datetime.datetime.utcnow()
             _persist_account(db, acc)
             return {"ok": True, **patch, **balance_note}
 
@@ -891,6 +1009,9 @@ class XingchiGateway(Gateway):
         一次流程要发十几到几十个上游请求、可能跑几十秒，复用调用方的事务会
         把一个长事务压在号池上，反而拖慢选号。
         """
+        if xswitch.disabled():
+            return {"ok": True, "skipped": "platform_disabled",
+                    "summary": "星驰平台已关闭，未执行"}
         from admin.platform.xingchi.services import rewards as xrewards
 
         if account_id:
@@ -962,14 +1083,41 @@ def _float_balance(acc: Account) -> float:
     return float(acc.balance_remain or 0)
 
 
+def _site_paused() -> dict | None:
+    """站点限流 / 控制面连不上时，整轮任务直接跳过。
+
+    为什么要在**任务入口**跳：`_req` 里已经做了单请求跳过，但一轮 47 个号
+    仍会各自走一遍冷却检查再空转，日志照样刷 47 行「跳过」。
+    入口一刀切，日志干净、也不占调度线程。
+
+    批次内部（每个账号之前）还有第二次检查，见 `site_gate.paused()`：
+    一轮跑到一半才熔断的情况只靠入口这一刀挡不住。
+    """
+    try:
+        from admin.platform.xingchi.services import site_gate
+
+        return site_gate.paused()
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _run_refresh_balance() -> dict:
     """Share bounded observations and low-balance maintenance with the worker.
 
     定时余额刷新由 services/balance.py 统一承载（每账号刷新预留、账号锁内的
     轮换凭据落盘、取消与就绪代次门闩）。这里只做委托，不再保留第二套轮询。
     """
+    if xswitch.disabled():
+        return {"ok": True, "skipped": "platform_disabled",
+                "summary": "星驰平台已关闭，本轮余额刷新跳过"}
     from admin.lifecycle import get_lifecycle
     from admin.platform.xingchi.services import balance
+
+    paused = _site_paused()
+    if paused is not None:
+        return {"ok": True, "skipped": paused.get("reason"),
+                "retry_after": paused.get("retry_after"),
+                "summary": "站点限流/不可达，本轮余额刷新跳过"}
 
     lifecycle = get_lifecycle()
     token = lifecycle._readiness_token()
@@ -991,6 +1139,9 @@ def _run_reset_rounds() -> dict:
 
 
 def _run_checkin_all() -> dict:
+    if xswitch.disabled():
+        return {"ok": True, "skipped": "platform_disabled",
+                "summary": "星驰平台已关闭，本轮签到跳过"}
     db = SessionLocal()
     try:
         return XingchiGateway().account_ops().checkin(db)
@@ -1004,7 +1155,17 @@ def _run_rewards_all() -> dict:
     结果会被调度器整段写进 `schedules.last_result`，所以这里只交出
     **脱敏后的摘要**：逐号只留 账号/签到状态/金额/抽了几次/开了几个/余额/错误。
     """
+    if xswitch.disabled():
+        return {"ok": True, "skipped": "platform_disabled",
+                "summary": "星驰平台已关闭，本轮签到与转盘跳过"}
     from admin.platform.xingchi.services import rewards as xrewards
+
+    paused = _site_paused()
+    if paused is not None:
+        # 站点在限流/连不上：这一轮整批跳过，别让 47 个号排队去撞
+        return {"ok": True, "skipped": paused.get("reason"),
+                "retry_after": paused.get("retry_after"),
+                "summary": "站点限流/不可达，本轮签到与转盘跳过"}
 
     # 调度线程是**同步**执行任务的：预算压到 5 分钟，账号很多时也不会把
     # 整个调度循环卡住十分钟（下一轮会接着跑，`deferred` 里有留批）。

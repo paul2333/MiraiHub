@@ -45,6 +45,7 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.requests import ClientDisconnect
 
+from admin import resource_guard
 from admin.platform import shared
 from admin.platform.marvis.core import client, endpoints
 from admin.platform.marvis.services import accounts as marvis_accounts
@@ -72,6 +73,27 @@ class _BadRequest(Exception):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+class _ResourceUnavailable(Exception):
+    """进程资源不足（内存 / 线程），**与账号、凭证、请求内容都无关**。
+
+    2026-12-15 的现场：`_body_of()` 里 `request.json()` 撞 `MemoryError`，被
+    那个 `except Exception` 吞掉 → 返回 `{}` → `_validate_model()` 判定
+    「请求缺少 messages」→ 客户端拿到 **400**。于是同一次内存打满，在日志里
+    长成了两个毫不相干的样子：
+
+        WARNING Marvis 调用失败 acc=542: MemoryError     ← 真的那一个
+        INFO    POST /v1/chat/completions 400 Bad Request ← 伪装的这一个
+
+    400 会让客户端去改请求体（它没写错），503 才不会。所以资源错误必须
+    **穿透**所有 `except Exception`，在入口处统一报成 503 + `Retry-After`。
+    """
+
+    def __init__(self, message: str, *, retry_after: float = 3.0):
+        super().__init__(message)
+        self.message = message
+        self.retry_after = retry_after
 
 
 def _realm(request) -> str:
@@ -159,8 +181,25 @@ def _error_payload(exc: client.UpstreamError,
                           else "1000007")
         message = _quota_tight_message(shown_code, notes)
         family = "quota"
+    elif (exc.kind == "upstream_internal"
+          and int(getattr(exc, "request_bytes", 0) or 0) > 0):
+        # 体积型上游 5xx（2026-12-08 线上）：上游 RPC 层装不下这条请求，
+        # 同号重发、换账号都是同一个结果 ⇒ 说真话，别让用户去等它自己好。
+        size = int(getattr(exc, "request_bytes", 0) or 0)
+        status = 413
+        code = "context_too_large"
+        err_type = "invalid_request_error"
+        message = (
+            "请求体 %.2f MB 超过上游 Marvis 的 RPC 上限（约 %.1f MB）：上游在它自己"
+            "的依赖服务上把这条请求判死（上游 %s），网关已经停止重试 —— 同一份 body"
+            "重发、换账号、换 Key 都是同一个结果。这是**这段对话的历史太长**，"
+            "不是账号、额度或上游故障。处理：① 新开一个会话；② 或让客户端压缩历史"
+            "（只带最近几轮 + 已确认的结论），把请求体降到 %.1f MB 以下再发。"
+            "原始信息：%s"
+            % (size / 1048576.0, _rpc_body_limit() / 1048576.0,
+               upstream_code or "5104002", _rpc_body_limit() / 1048576.0,
+               exc.message))
     elif exc.kind == "upstream_internal":
-        # 上游服务端内部错误：换号只会把整池的 err_count 写满，与账号无关。
         status = 502
         code = "upstream_internal_error"
         err_type = "upstream_internal"
@@ -206,8 +245,8 @@ def _error_payload(exc: client.UpstreamError,
     return status, error_obj, headers
 
 
-def _fail(exc: client.UpstreamError, *,
-          notes: dict | None = None) -> JSONResponse:
+def _fail_mapped(exc: client.UpstreamError, *,
+                 notes: dict | None = None) -> JSONResponse:
     """把**上游账号侧**的失败翻译成客户端能看懂的错误。
 
     ## 为什么不能把 401 原样透出去（2026-11-16 用户实测踩坑）
@@ -247,6 +286,23 @@ def _fail(exc: client.UpstreamError, *,
         q_status, q_obj, q_headers = quota
         return JSONResponse({"error": q_obj}, status_code=q_status,
                             headers=q_headers or None)
+    # ------------------------------------------------------------------
+    # 进程资源不足（memory / thread）—— **本机问题，与账号无关**
+    # ------------------------------------------------------------------
+    #
+    # 排在 signer / 内容风控 / 风控之前：这三类都是「上游给了结论」，而这一条
+    # 是「网关自己没资源」。`Retry-After` 取熔断窗口剩余（+1s 下限），客户端
+    # 按它退避就不会在内存还没回收时又撞上来。
+    if exc.kind == "resource_exhausted":
+        return JSONResponse(
+            {"error": {"type": "resource_unavailable",
+                       "code": exc.code or "gateway_resource_exhausted",
+                       "message": exc.message,
+                       # 不是号池问题：上层不该 failover 换号（换号要分配同一块内存）
+                       "upstream_account": False}},
+            status_code=503,
+            headers={"Retry-After": str(max(1, int(round(
+                resource_guard.cooldown_remaining() or 3.0))))})
     # ------------------------------------------------------------------
     # 签名器不可用（fail-closed）—— **请求根本没发出去**
     # ------------------------------------------------------------------
@@ -364,13 +420,13 @@ def _fail(exc: client.UpstreamError, *,
             status_code=reject.status,
             headers=dict(reject.headers or {}))
     if status == 401 or exc.kind == "auth" or code == "credential_expired":
-        status = 503
-        if "重新扫码" not in message and "授权登录" not in message:
-            message = ("Marvis 平台账号的登录态已失效（与你的 API Key 无关）："
-                       "请在控制台「授权登录」重新扫码。原始信息：%s" % message)
-        else:
-            message = ("%s —— 这是 Marvis 平台账号的问题，你的 API Key 是有效的。"
-                       % message)
+        # 上游给的是 401/403 就原样回 401/403（带上游 code 与 message）。
+        # 「这是平台账号问题」只作为 gateway_hint 附注，不能把状态改成 503。
+        hint = ("这是 Marvis 平台账号的登录态问题，与你的 API Key 无关；"
+                "请在控制台「授权登录」重新扫码。")
+        return shared.upstream_error_response(
+            exc, platform="marvis", hint=hint,
+            extra={"upstream_account": True})
     elif status == 400:
         # 参数类 400 必须带出**上游原文**。以前只有一句「模型网关失败（HTTP 400）」，
         # 客户端 / 控制台 / 日志三处都看不出是哪个字段踩的 —— 2026-11-17 排查
@@ -403,6 +459,13 @@ def _fail(exc: client.UpstreamError, *,
         status_code=status)
 
 
+def _fail(exc: client.UpstreamError, *,
+          notes: dict | None = None) -> JSONResponse:
+    """保留 Marvis 的语义分类，同时补齐完整上游证据（detail/upstream/body）。"""
+    response = _fail_mapped(exc, notes=notes)
+    return shared.with_upstream_evidence(response, exc, platform="marvis")
+
+
 # ---------------------------------------------------------------------------
 # 请求体体积兜底（2026-11-18）
 # ---------------------------------------------------------------------------
@@ -418,12 +481,34 @@ def _fail(exc: client.UpstreamError, *,
 #:
 #: 最初取 4MB，依据是「3.7MB 的正常大对话成功过」。但真实长对话会到 6.5MB
 #: 级，被本地 4MB 的 413 挡住 —— 用户看到的是「请求体过大」，只能去拆消息，
-#: 而拆消息对他们往往是不可接受的。所以默认值提到 256MiB：它已远超任何真实
-#: 对话，实际上等于「不设限」，但仍保留一个兜底，防止单个请求把进程内存打爆。
+#: 而拆消息对他们往往是不可接受的。
+#:
+#: ## 为什么最终是 16MiB（2026-12-15 从 256MiB 降下来）
+#:
+#: 上一版提到 256MiB，理由写的是「防止单个请求把进程内存打爆」——**恰恰相反**，
+#: 256MiB 就是打爆内存的那一个值。一条请求在网关里会被序列化好几遍：
+#:
+#:     json.loads(body)             1 份 dict（约为原文的 2~3 倍）
+#:     _prepare_body(dict(body))     浅拷贝 + 改写后的 system 字符串
+#:     _run_normalized 里的 dumps    1 份 str + 1 份 bytes（/messages、/responses 入口）
+#:     发给上游前的 dumps            1 份 str + 1 份 bytes
+#:     失败画像里的 dumps            1 份 str + 1 份 bytes
+#:
+#: 实测放大 6~8 倍（`resource_guard.amplification()` 默认按 4 保守估）。也就是说
+#: 一条 256MiB 的请求要 1.5~2GB 峰值 —— 15.8GB 的机器上还跑着 MySQL 与桌面端，
+#: 一撞就是 `MemoryError`，并顺带把新建线程打死（`can't start new thread`）。
+#:
+#: 而**允许到 256MiB 本身没有意义**：上游 RPC 层实测在 4.5MiB
+#: （`DEFAULT_RPC_BODY_LIMIT`，4,787,851B / 1090 条必挂 `5104002`）就装不下，
+#: 本地放行到 256MiB 的唯一效果，是先把「上游一定会拒的请求」吃进内存，再以 502 收场。
+#:
+#: 16MiB = 真实长对话上限（实测 6.5MB 级）的 2.4 倍，覆盖所有正常用法；
+#: 峰值约 128MB，不会把进程推到内存压力区。确实需要更大就显式设
+#: `MIRAIHUB_MARVIS_MAX_BODY_BYTES`（0 / 负数 = 关闭检查）。
 #:
 #: ## 环境变量 `MIRAIHUB_MARVIS_MAX_BODY_BYTES` 的语义
 #:
-#:   * 未设置 / 非法值 → 用 `DEFAULT_MAX_BODY_BYTES`（256 MiB）
+#:   * 未设置 / 非法值 → 用 `DEFAULT_MAX_BODY_BYTES`（16 MiB）
 #:   * 正数           → 用该值（按需调大或调小）
 #:   * **0 或负数**   → 完全关闭体积检查（不限制）
 #:
@@ -431,9 +516,40 @@ def _fail(exc: client.UpstreamError, *,
 #:     升级后若要保留旧上限，请显式写 `MIRAIHUB_MARVIS_MAX_BODY_BYTES=4194304`，
 #:     不要依赖 0 的旧行为。负数一律按「关闭」处理，与 0 等价。
 MAX_BODY_ENV = "MIRAIHUB_MARVIS_MAX_BODY_BYTES"
-DEFAULT_MAX_BODY_BYTES = 256 * 1024 * 1024   # 256 MiB：给长对话留足空间
+DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024    # 16 MiB：见上「为什么最终是 16MiB」
 #: 旧名字保留，避免外部脚本 / 历史代码引用时炸掉。
 MAX_BODY_DEFAULT_BYTES = DEFAULT_MAX_BODY_BYTES
+
+# ---------------------------------------------------------------------------
+# 上游 RPC 层的**实测**体积判据（2026-12-08 线上）
+# ---------------------------------------------------------------------------
+#
+#     acc=465 单号，同一模型、同一出口，只改体积：
+#
+#       4,787,851 B / 1090 条 -> 5104002（456 次，同号重试 0 次成功）
+#          52,358 B / 1100 条 -> 200
+#          61,858 B / 1300 条 -> 200
+#
+# 条数不是判据（1300 条小消息照过），体积才是。所以「体积极大的上游 5xx」
+# 属于**确定性失败**：同一份 body 重发多少次都是同一个答案，重试只是在
+# 客户端面前多耗 3~5 秒，并且把「历史太长」误报成「上游抖动、等一两分钟」。
+#
+# ⚠ 这个值**只用来决定要不要重试**，不用来拒请求 —— 首发永远放行，
+#   否则会把 3.7 MB 这类历史上真能过的大对话一起挡掉（见上面 MAX_BODY 段）。
+#   环境变量 `MIRAIHUB_MARVIS_RPC_BODY_LIMIT` 可覆盖；0 / 负数 = 关闭该判据。
+RPC_BODY_LIMIT_ENV = "MIRAIHUB_MARVIS_RPC_BODY_LIMIT"
+DEFAULT_RPC_BODY_LIMIT = 4_718_592          # 4.5 MiB
+
+
+def _rpc_body_limit() -> int:
+    """上游 RPC 体积判据（字节）；`<= 0` 表示不启用（任何体积都照常重试）。"""
+    raw = str(os.environ.get(RPC_BODY_LIMIT_ENV) or "").strip()
+    if not raw:
+        return DEFAULT_RPC_BODY_LIMIT
+    try:
+        return int(float(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_RPC_BODY_LIMIT
 
 
 def _max_body_bytes() -> int:
@@ -487,8 +603,93 @@ def _unreadable_body(code: str, message: str) -> JSONResponse:
         status_code=400)
 
 
+def _waited_at_entry(request) -> float:
+    """入口（`dispatch` 层）已经为这条请求等过多久（秒）。
+
+    两层都各自等满一次预算会把耗时叠加（10 + 10 秒），把客户端自己的首字节
+    超时撞出来。所以入口等过之后，平台网关只补一个很短的等待。
+    `request` 可能为 `None`（部分单测直接调 `_attempt`），一律按 0 处理。
+    """
+    try:
+        scope = getattr(request, "scope", None) or {}
+        return float(scope.get("_wb_resource_waited") or 0.0)
+    except (TypeError, ValueError, AttributeError):
+        return 0.0
+
+
+async def _resource_budget_reject(size: int, request=None):
+    """体积没超上限，但**当前进程装不下它的峰值** → 503，None 表示放行。
+
+    与 413 的分工很清楚：
+
+      · 413（`_too_large`）= 这条请求**永远**太大，改配置或缩历史才有意义；
+      · 503（这里）      = 这条请求**现在**太大，等几秒 / 等别的请求跑完就好。
+
+    后者能挡住的正是 2026-12-15 那种形态：连续的 4MB 级请求把 RSS 顶到上限，
+    再叠一条就 `MemoryError`。判据是「预估峰值 vs 剩余可提交内存 × 比例」，
+    见 `resource_guard.over_budget()`；取不到内存数据时一律放行。
+
+    ## 先等，不先报（2026-12-15 用户反馈）
+
+    客户端的 harness 看到 4xx/5xx 会把整轮掐断（用户只能再发一句「继续」）。
+    内存紧张绝大多数是瞬时的，所以这里先 `wait_ready_async` 等一会儿 ——
+    等到了就**当作什么都没发生**继续转发；真等不到才报 503，且文案写成
+    「暂时、请重试」，不是「你的请求有问题」。
+    """
+    blocked, retry_after, info = resource_guard.blocked_now(size)
+    if not blocked:
+        return None
+    # 入口（dispatch）已经等过一次的话，这里只补一个很短的等待：两次各等
+    # 满 10 秒会叠加成 20 秒，把客户端自己的首字节超时撞出来。
+    wait_budget = 3.0 if _waited_at_entry(request) > 0 else None
+    try:
+        ok, waited, info = await resource_guard.wait_ready_async(
+            size, wait_budget,
+            is_disconnected=getattr(request, "is_disconnected", None))
+    except Exception:  # noqa: BLE001
+        logger.warning("Marvis 资源等待异常，按超时处理", exc_info=True)
+        ok, waited = False, 0.0
+    if ok:
+        logger.info(
+            "Marvis 资源等待 %.1fs 后放行 bytes=%s（没有向客户端报任何错误）",
+            waited, _fmt_bytes(size))
+        return None
+    reason = info.get("reason") or "budget"
+    logger.warning(
+        "Marvis 请求等待 %.1fs 后仍装不下，按 503 报出 reason=%s bytes=%s "
+        "预估峰值=%s 可提交=%s rss=%s 冷却=%.1fs",
+        waited, reason, _fmt_bytes(size), _fmt_bytes(info.get("peak_bytes") or 0),
+        _fmt_bytes(info.get("available_bytes") or 0),
+        _fmt_bytes(info.get("rss_bytes") or 0), retry_after)
+    if reason == "cooldown":
+        message = (
+            "网关刚发生过一次内存不足（%s），正在回收内存。这条请求体 %s 偏大，"
+            "为免再次触发，网关在 %.0f 秒内不再接收同等大小的请求 —— 这不是你的"
+            "请求写错了，也不是 API Key / 账号问题。请按 Retry-After 重试；"
+            "小请求不受影响。"
+            % (info.get("cooldown_kind") or "memory", _fmt_bytes(size), retry_after))
+    else:
+        message = (
+            "网关当前可用内存不足：这条请求体 %s，序列化峰值约 %s，而本机还能"
+            "提交的只有 %s（按 %.0f%% 预算计算）。这不是你的请求写错了，也不是"
+            " API Key / 账号问题 —— 正在有其它大请求在跑，或进程需要回收内存。"
+            "请按 Retry-After 重试；持续出现可在控制台重启服务，或调小单次"
+            "请求体（当前网关上限 %s）。"
+            % (_fmt_bytes(size), _fmt_bytes(info.get("peak_bytes") or 0),
+               _fmt_bytes(info.get("available_bytes") or 0),
+               float(info.get("ratio") or 0.55) * 100,
+               _fmt_bytes(_max_body_bytes()) if _max_body_bytes() > 0 else "不限制"))
+    return JSONResponse(
+        {"error": {"type": "resource_unavailable",
+                   "code": "gateway_resource_exhausted",
+                   "message": message,
+                   "upstream_account": False}},
+        status_code=503,
+        headers={"Retry-After": str(max(1, int(round(retry_after))))})
+
+
 async def _reject_oversized(request: Request):
-    """体积检查：超限 413，预读失败 400，否则 None。
+    """体积 / 资源检查：超限 413，预读失败 400，内存不够 503，否则 None。
 
     上限 <= 0（`MIRAIHUB_MARVIS_MAX_BODY_BYTES=0` 或负数）关闭检查；先看
     `Content-Length`（不读 body、零成本）。没有 Content-Length 时必须增量读：
@@ -497,17 +698,36 @@ async def _reject_oversized(request: Request):
     只认这个缓存），`_body_of` 读到的仍是完整原文。读失败 / `http.disconnect`
     就地 400（`body_read_failed` / `client_disconnected`），不重读、不进业务逻辑；
     `asyncio.CancelledError` 属 BaseException，照常上抛。
+
+    ## 增量读分支必须区分「读到 0 字节」与「读到了空 body」
+
+    chunked（无 Content-Length）请求如果**一个字节都没读到**，说明 receive
+    在到达这里之前就已经被消费（dispatch 预读、中间件读 body、客户端提前断开
+    都会这样）。此时把 `request._body` 写成 `b""` 的后果是：`_body_of()` 解析
+    失败 → 返回 `{}` → `_validate_model()` 判定「请求缺少 messages」→ 客户端
+    收到 400，而真正发生的是「body 没读到」。所以这里直接报 400 + 明确 code，
+    让日志和客户端都看得出是哪一类。
     """
     limit = _max_body_bytes()
-    if limit <= 0:              # 0 / 负数 = 不限制
-        return None
     declared = request.headers.get("content-length")
     if declared:
         try:
             size = int(declared)
         except (TypeError, ValueError):
             size = 0
-        return _too_large(size, limit) if size > limit else None
+        if limit > 0 and size > limit:
+            return _too_large(size, limit)
+        # 体积过关，再看进程当前装不装得下（历史上这里缺的就是这一层）。
+        return await _resource_budget_reject(size, request)
+    if limit <= 0:
+        # 体积检查已关闭（`MIRAIHUB_MARVIS_MAX_BODY_BYTES=0`/负数）且没有
+        # Content-Length：**保持老语义 —— 不读 body、直接放行**。
+        #
+        # 不能顺手在这里做 chunked 预读：那等于「用户明确关掉了体积检查，
+        # 我们仍然把整个 body 读进内存再判断」，既是行为变化，也让
+        # `test_zero_disables_without_reading` 这类契约失去意义。
+        # 真正吃掉内存的路径（有 Content-Length 的大请求）上面已经拦过了。
+        return None
     # 未知长度：增量读，越线即停（不把整段先缓存下来再判断）。
     chunks: list[bytes] = []
     total = 0
@@ -516,25 +736,104 @@ async def _reject_oversized(request: Request):
             if not chunk:
                 continue
             total += len(chunk)
-            if total > limit:
+            if limit > 0 and total > limit:
                 return _too_large(total, limit)
             chunks.append(chunk)
     except ClientDisconnect:
         # 断开不是 EOF：已读部分可能只是半截 JSON，交给业务逻辑就会静默截断。
         return _unreadable_body("client_disconnected",
                                 "客户端在请求体发送完成前断开")
-    except Exception:  # noqa: BLE001 - 读失败：receive 已消费，不能再读一次
+    except Exception as exc:  # noqa: BLE001 - 读失败：receive 已消费，不能再读一次
+        if resource_guard.is_resource_error(exc):
+            resource_guard.relieve()
+            return _resource_error_response(_ResourceUnavailable(
+                "网关进程内存不足，读取请求体时分配失败。这不是你的请求写错了，"
+                "请按 Retry-After 稍后重试。"))
         logger.warning("Marvis 请求体增量读取失败", exc_info=True)
         return _unreadable_body("body_read_failed", "读取请求体失败")
+    if total == 0:
+        # 见上面 docstring：0 字节 ≠ 空 body。绝不回写 `_body = b""`。
+        logger.warning(
+            "Marvis chunked 请求体读到 0 字节（receive 已被消费或客户端未发送）"
+            " path=%s；拒绝转发，避免伪装成 400「请求缺少 messages」",
+            getattr(request.url, "path", "-"))
+        return _unreadable_body("body_not_received",
+                                "请求体为空或已被上游读取（chunked 传输未收到数据）")
     # 已消费的 body 必须回写，否则下游 `_body_of` 读不到任何东西。
     request._body = b"".join(chunks)  # noqa: SLF001 - Starlette 的官方缓存位
-    return None
+    return await _resource_budget_reject(total, request)
+
+
+def _fmt_bytes(size: int) -> str:
+    size = int(size or 0)
+    if size <= 0:
+        return "0B"
+    if size < 1024:
+        return "%dB" % size
+    if size < 1048576:
+        return "%.1fKB" % (size / 1024.0)
+    return "%.2fMB" % (size / 1048576.0)
+
+
+def _resource_error_response(exc: "_ResourceUnavailable",
+                            request=None) -> JSONResponse:
+    """503：**本机网关**的资源问题，别让客户端去改一个没写错的请求。
+
+    为什么不是 400/500：
+
+      · 400 等于告诉客户端「你的请求体有问题」—— 它会去裁剪历史、换格式，
+        改完还是同样的 503，白折腾一轮（2026-12-15 现场就是这么误导的：
+        真正的 `MemoryError` 被 `_body_of()` 吞成了 `400 请求缺少 messages`）；
+      · 500 会让客户端以为网关有 bug 直接放弃重试；
+      · 503 + `Retry-After` 是标准语义：服务暂时不可用，按提示退避后重发。
+
+    `upstream_account: False` 同样关键 —— 这不是号池的问题，上层不该去
+    failover 换号（换号只会再分配一次同样大的内存）。
+    """
+    retry_after = max(1.0, float(getattr(exc, "retry_after", 3.0) or 3.0))
+    snapshot = resource_guard.snapshot()
+    logger.error(
+        "Marvis 入口资源不足已拒绝（未打上游、未换号）path=%s rss=%s 可提交=%s "
+        "线程=%s 冷却=%.1fs",
+        getattr(getattr(request, "url", None), "path", "-"),
+        _fmt_bytes(snapshot.get("rss_bytes") or 0),
+        _fmt_bytes(snapshot.get("available_bytes") or 0),
+        snapshot.get("threads"), retry_after)
+    return JSONResponse(
+        {"error": {
+            "type": "resource_unavailable",
+            "code": "gateway_resource_exhausted",
+            "message": exc.message,
+            "upstream_account": False}},
+        status_code=503,
+        headers={"Retry-After": str(int(round(retry_after)))})
 
 
 async def _body_of(request: Request) -> dict:
+    """读请求体 / JSON。
+
+    ⚠ 这里的 `except` **不能吞资源错误**（`MemoryError` 等）。吞掉就会返回
+    `{}`，然后 `_validate_model()` 把它判成「请求缺少 messages」400 ——
+    一次内存打满被伪装成一次「客户端写错了请求」，这是 2026-12-15 那次
+    排查绕了最弯的一段路。资源错误一律转成 `_ResourceUnavailable` 穿透。
+    """
     try:
         data = await request.json()
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        if resource_guard.is_resource_error(exc):
+            resource_guard.relieve()
+            remaining = resource_guard.note_exhaustion(
+                "memory", "解析请求体时 %s" % type(exc).__name__)
+            raise _ResourceUnavailable(
+                "网关进程内存不足，无法解析本次请求体（%s）。这不是你的请求"
+                "写错了，也不是 API Key / 账号的问题 —— 换号、换 Key、裁剪历史"
+                "都不会改变结果。请按 Retry-After 稍后重试；频繁出现时请调小"
+                "单次请求体（%s）或重启服务回收内存。"
+                % (type(exc).__name__,
+                   _fmt_bytes(len(getattr(request, "_body", b"") or b""))),
+                retry_after=max(3.0, remaining)) from exc
+        logger.warning("Marvis 请求体解析失败（按空 body 处理）",
+                       exc_info=True)
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -2071,8 +2370,12 @@ def _clear_model_quota_tight(db, account, model: str) -> None:
 
 def _log_failure_profile(account, exc: "client.UpstreamError", *,
                          model: str, stream: bool, body: dict,
-                         degraded: bool) -> None:
+                         degraded: bool, size: int | None = None) -> None:
     """上游失败画像 —— **必须带 max_tokens 与 degraded 两列**。
+
+    `size` 由调用方传入（`_attempt` 里本来就要序列化一次发给上游，长度是现成的）：
+    大请求失败时再 `json.dumps` 一遍只是又一份几 MB 的临时对象，而失败往往正好
+    发生在内存紧张的时候 —— 画像是为了排障，不能成为第二次 `MemoryError` 的来源。
 
     为什么这两列是硬要求：3000100 的判据是「`max_tokens` 与该号该模型当次剩余
     预算的对照」，没有 `max_tokens` 就看不出这次到底是原始值还是降级值撞的；
@@ -2083,10 +2386,11 @@ def _log_failure_profile(account, exc: "client.UpstreamError", *,
     """
     messages = body.get("messages") if isinstance(body, dict) else None
     msgs = len(messages) if isinstance(messages, list) else 0
-    try:
-        size = len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
-    except Exception:  # noqa: BLE001 - 画像失败绝不能影响转发
-        size = 0
+    if size is None:
+        try:
+            size = len(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+        except Exception:  # noqa: BLE001 - 画像失败绝不能影响转发
+            size = 0
     detail = str(exc.detail or exc.message or "").replace("\n", " ")
     max_tokens = body.get("max_tokens", "-") if isinstance(body, dict) else "-"
     logger.warning(
@@ -2096,6 +2400,108 @@ def _log_failure_profile(account, exc: "client.UpstreamError", *,
         int(getattr(account, "id", 0) or 0), model or "-",
         "1" if stream else "0", size, msgs, max_tokens,
         "1" if degraded else "0", detail[:200])
+
+
+def _accepts_kwarg(func, name: str) -> bool:
+    """目标函数接不接受这个关键字参数。
+
+    `raw_body` 是新加的参数（省掉 client 内部又一次 `json.dumps`）。但
+    `gateway._attempt` 里的上游调用是**可替换的**：测试替身、第三方包装、
+    历史脚本都可能在 `client.open_chat_stream` 上挂自己的实现。无条件多传
+    一个 kwarg 会把它们打成 `TypeError`，而那个 TypeError 会被外层
+    `except Exception` 归成「上游调用异常」—— 又是一次「实现细节泄漏成
+    假故障」。
+
+    与 `sticky_key` 那处用同一套判据（`inspect.signature` 而不是
+    `try/except TypeError`：后者会把实现内部真正的 TypeError 一起吞掉）。
+    """
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):   # 内建函数 / 签名不可得：当不支持
+        return False
+    if name in params:
+        return True
+    return any(param.kind is inspect.Parameter.VAR_KEYWORD
+               for param in params.values())
+
+
+def _estimated_size(value, _depth: int = 0) -> int:
+    """粗估请求体的 JSON 字节数 —— **不序列化、不分配大对象**。
+
+    `resource_guard` 的熔断要在**进上游之前**判断「这条请求有多大」，而那时
+    还没到必须序列化的那一步（序列化只做一次，见 `_encode_body`）。用
+    `len(json.dumps(body))` 去估体积，等于在内存最紧张的时刻再造一份几 MB
+    的字符串 —— 正是要避免的事。
+
+    口径：字符串按字符数（UTF-8 中文会偏小，所以乘不了就用固定项补），
+    容器按固定开销 + 子项累加。误差 ±30%，而这个值只用于「量级判断」
+    （够不够 1 MiB 阈值、峰值会不会超过剩余内存），不需要精确。
+    """
+    if _depth > 32:                     # 异常深的嵌套：放弃精确，给个占位
+        return 64
+    if isinstance(value, str):
+        return len(value) + 2
+    if isinstance(value, (bytes, bytearray)):
+        return len(value)
+    if isinstance(value, dict):
+        total = 16
+        for key, item in value.items():
+            total += _estimated_size(key, _depth + 1)
+            total += _estimated_size(item, _depth + 1) + 4
+        return total
+    if isinstance(value, (list, tuple)):
+        total = 16
+        for item in value:
+            total += _estimated_size(item, _depth + 1) + 1
+        return total
+    if value is None or isinstance(value, bool):
+        return 5
+    if isinstance(value, (int, float)):
+        return 16
+    return 32
+
+
+def _encode_body(body: dict) -> bytes:
+    """把请求体序列化成发往上游的字节 —— **整条链路只做这一次**。
+
+    ## 为什么必须只做一次（2026-12-15 `MemoryError`）
+
+    改造前同一条请求至少被序列化三遍：
+
+        `_log_failure_profile`   算体积
+        2226 行的体积判据         算体积
+        `client._open_chat_stream_direct`  真正发出去的那一份
+
+    每遍都是「一个近满长的 str + 一份同长 bytes」，几 MB 的请求就是几十 MB
+    的瞬时分配；三遍叠在一起、再叠上 `json.loads` 出来的 dict，就是那次
+    `MemoryError` 的直接来源（机器当时只剩 3.2GB 可用）。
+
+    现在算出来的这份字节**同时**用作：体积判据、`raw_body` 传给 `client`
+    （它不再自己 `dumps`）、失败画像的 `size`。语义完全一致 —— 上游收到的
+    字节就是这一份。
+
+    分配失败（`MemoryError`）转成 `_ResourceUnavailable`：这条请求根本没发出去，
+    不该被记成账号失败，也不该换号重试（换号要分配同一块内存）。
+    """
+    try:
+        return json.dumps(body, ensure_ascii=False).encode("utf-8")
+    except Exception as exc:  # noqa: BLE001
+        if not resource_guard.is_resource_error(exc):
+            raise
+        resource_guard.relieve()
+        resource_guard.note_exhaustion(
+            "memory", "序列化请求体时 %s" % type(exc).__name__)
+        # 抛 `UpstreamError` 而不是 `_ResourceUnavailable`：这个函数在 `_attempt`
+        # 的同步路径里被调用，调用方只认 `client.UpstreamError`（`_fail()` 统一
+        # 出错误体）。`_ResourceUnavailable` 是 async 入口层的形状。
+        raise client.UpstreamError(
+            "网关进程内存不足，序列化请求体失败（%s）。这条请求一个字节都没有"
+            "发往上游，也没有消耗任何账号额度；换号、换 Key、重试都不会改变"
+            "结果。请按 Retry-After 稍后重试，或调小单次请求体（当前上限 %s）。"
+            % (type(exc).__name__,
+               _fmt_bytes(_max_body_bytes()) if _max_body_bytes() > 0 else "不限制"),
+            status=503, code="gateway_resource_exhausted",
+            kind="resource_exhausted") from exc
 
 
 def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
@@ -2137,6 +2543,50 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
             "Marvis 平台级风控退避中，拒绝上游调用：剩余 %.0fs model=%s",
             remaining, model or "-")
         raise _risk_control_rejected()
+    # ------------------------------------------------------------------
+    # 进程级资源熔断（2026-12-15）：**大请求**在还没选号时就拒绝
+    # ------------------------------------------------------------------
+    #
+    # 上一轮刚出现过 `MemoryError` / `can't start new thread` 时，用同样大小的
+    # 请求再打一次上游不会有新结果 —— 只会在分配同一块内存时再爆一次，还额外
+    # 把号池里的下一个号写进 `exclude`（`except Exception` 的旧行为）。
+    #
+    # 只拦大请求（> `resource_guard.SMALL_REQUEST_BYTES`）：一次内存尖峰不该让
+    # 整个网关停摆，几 KB 的小请求在熔断窗口里照常放行，用户的大部分交互不受影响。
+    #
+    # 判据用 `_estimated_size`（不序列化）：这里要的是量级，不是精确字节数，
+    # 而在内存紧张的时刻再 `dumps` 一份正是要避免的事。
+    #
+    # ⚠ 但**不能直接报错**：客户端 harness 看到 4xx/5xx 会把整轮掐断
+    #   （2026-12-15 用户反馈：报一次就只能再发「继续」）。内存紧张几乎都是
+    #   瞬时的，所以先在**工作线程**里等（`time.sleep`，不阻塞事件循环），
+    #   等到空间就当作什么都没发生继续走。
+    est_bytes = _estimated_size(body)
+    res_blocked, res_after, res_info = resource_guard.blocked_now(est_bytes)
+    if res_blocked:
+        # 同上：入口等过就只补 3 秒，避免两层等待叠加撞客户端超时。
+        ok, res_waited, res_info = resource_guard.wait_ready(
+            est_bytes, 3.0 if _waited_at_entry(request) > 0 else None)
+        if not ok:
+            logger.error(
+                "Marvis 大请求等待 %.1fs 后仍装不下，按 503 报出 reason=%s "
+                "est_bytes=%s 可提交=%s rss=%s model=%s（不选号、不打上游、"
+                "不记账号失败）",
+                res_waited, res_info.get("reason"),
+                _fmt_bytes(res_info.get("payload_bytes") or 0),
+                _fmt_bytes(res_info.get("available_bytes") or 0),
+                _fmt_bytes(res_info.get("rss_bytes") or 0), model or "-")
+            raise client.UpstreamError(
+                "网关内存紧张，这条请求（约 %s）已经等了 %.0f 秒仍未等到空间。"
+                "这不是你的请求写错了，也不是 API Key / 账号问题 —— 网关没有把"
+                "这次拒绝记到任何账号上。请直接重试，大多数情况下一秒就好；"
+                "持续出现请释放主机内存或重启服务。"
+                % (_fmt_bytes(res_info.get("payload_bytes") or 0), res_waited),
+                status=503, code="gateway_resource_exhausted",
+                kind="resource_exhausted")
+        logger.info(
+            "Marvis 资源等待 %.1fs 后放行 est_bytes=%s model=%s（未向客户端报错）",
+            res_waited, _fmt_bytes(est_bytes), model or "-")
     # 会话亲和：同一会话在 TTL 内优先回到上次成功的号。算不出就是空串，
     # 退化成完全不粘 —— 行为与改动前逐字节一致。
     sticky_key = _sticky_key_for(body)
@@ -2157,6 +2607,10 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
     # 反映整条请求的状态，否则第二个号会同时打出「max_tokens=32768」和
     # 「degraded=0」，事后读不出它到底是不是降级后的那一发。
     degraded_max_tokens = False
+    # 请求体的序列化结果 —— **整条请求只做一次**（见 `_encode_body`）。
+    # body 会被下面的降级就地修改（去图 / 摘字段 / 降 max_tokens），
+    # 每处修改后置 None，下一轮循环自动重算，保证发出去的永远是当前值。
+    body_payload: bytes | None = None
     while attempts < MAX_ATTEMPTS:
         attempts += 1
         # `min_balance=0` = 只要余额 > 0 的号。
@@ -2203,9 +2657,17 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
             #   而且流式路径直接越过循环返回，非流式却在循环外返回。
             while True:
                 try:
+                    if body_payload is None:
+                        body_payload = _encode_body(body)
+                    # `raw_body` 只在目标实现真的接这个参数时才传：测试替身 /
+                    # 第三方包装的老签名不该被一个新 kwarg 打挂（见 `_accepts_kwarg`）。
                     if stream:
+                        extra = ({"raw_body": body_payload}
+                                 if _accepts_kwarg(client.open_chat_stream, "raw_body")
+                                 else {})
                         resp = client.open_chat_stream(
-                            data, realm, body, account_id=int(account.id or 0))
+                            data, realm, body, account_id=int(account.id or 0),
+                            **extra)
                         clear_risk_hits()
                         # 拿到流就算这个 (账号 × 模型) 已经出字：额度隔离立刻作废。
                         _clear_model_quota_tight(db, account, model)
@@ -2217,8 +2679,11 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                         # 这里是对称补齐。
                         _bind_sticky(sticky_key, account)
                         return resp, account, started
+                    extra = ({"raw_body": body_payload}
+                             if _accepts_kwarg(client.chat_completions, "raw_body")
+                             else {})
                     result = client.chat_completions(
-                        data, realm, body, account_id=int(account.id or 0))
+                        data, realm, body, account_id=int(account.id or 0), **extra)
                     shared.note_success(account)
                     # 成功一次就把 4100404 的「连续」计数清零：阈值判的是**连续**
                     # 成串，不是历史累计（否则一天里零散撞 5 次也会锁一次平台）。
@@ -2237,7 +2702,9 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                     # 画像自带 max_tokens 与 degraded 两列（判据缺一不可）。
                     _log_failure_profile(account, exc, model=model,
                                          stream=stream, body=body,
-                                         degraded=degraded_max_tokens)
+                                         degraded=degraded_max_tokens,
+                                         size=(len(body_payload)
+                                               if body_payload is not None else None))
                     # ① 3000100（额度族）：把输出预算降下来，**同号**再试一次。
                     #
                     # 就地改 `body`（不是 `body = dict(body)`）是硬要求：这个
@@ -2256,6 +2723,7 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                             body["max_tokens"] = MAX_TOKENS_DEGRADE_TARGET
                             body.pop("max_completion_tokens", None)
                             body.pop("max_output_tokens", None)
+                            body_payload = None      # body 变了：下次循环重新序列化
                             degraded_max_tokens = True
                             logger.warning(
                                 "Marvis max_tokens 降级同号重试 degraded=1 "
@@ -2272,6 +2740,23 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                     # 重试上限按码分开：`5100007`（服务端严重报错）1 次够；
                     # `5104002`（上游 RPC 依赖报错）是抖动型，给 2 次。
                     if _is_upstream_internal(exc):
+                        # 体积型 5xx：上限在上游 RPC 层，重发是同一个答案。
+                        # 只在**超限**时跳过重试（首发已经发出去了，不额外拒请求），
+                        # 记下真实体积给 `_error_payload` 出 413 的可操作文案。
+                        # 复用已经序列化好的那份字节，不再为「算个长度」而
+                        # 重新 dumps 一遍（大请求时那是又一 MB 级临时对象）。
+                        _size = len(body_payload or b"")
+                        _limit = _rpc_body_limit()
+                        if _limit > 0 and _size > _limit:
+                            exc.request_bytes = _size        # type: ignore[attr-defined]
+                            logger.warning(
+                                "Marvis 上游内部错误源自体积（%.2f MB > %.2f MB），"
+                                "不再同号重试 acc=%s code=%s（上限在上游 RPC 层，"
+                                "重发只会得到同一个答案）",
+                                _size / 1048576.0, _limit / 1048576.0,
+                                int(account.id or 0),
+                                "5104002" if _is_rpc_internal(exc) else "5100007")
+                            raise
                         limit = (RPC_INTERNAL_RETRIES if _is_rpc_internal(exc)
                                  else INTERNAL_RETRIES)
                         if internal_retries < limit:
@@ -2391,6 +2876,7 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                             account.id,
                             (exc.detail or exc.message or "")[:180])
                         body = stripped
+                        body_payload = None          # body 变了：下次循环重新序列化
                         last_error = exc
                         attempts -= 1
                         continue
@@ -2402,6 +2888,7 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                         sorted(dropped), account.id,
                         (exc.detail or exc.message or "")[:180])
                     body = degraded
+                    body_payload = None              # body 变了：下次循环重新序列化
                     last_error = exc
                     # 同号重试：不进 exclude、不 note_failure
                     attempts -= 1
@@ -2482,6 +2969,35 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                 break
         except Exception as exc:  # noqa: BLE001
             shared.release(account)
+            # ------------------------------------------------------------------
+            # 进程级资源耗尽：**不换号、不记账号失败、不进 exclude、立刻停**
+            # ------------------------------------------------------------------
+            #
+            # 2026-12-15 现场：这条分支把 `MemoryError` 当成「上游调用异常」，
+            # 于是 acc=542 撞完换 acc=591 再撞一次（两次去分配同一块大内存），
+            # 最后 502。三个副作用全是错的：
+            #
+            #   · 换号无用 —— 内存是**进程**共享的，与哪个号无关；
+            #   · `exclude` 会把好号写进本次请求的坏名单，日志上看起来像「两个号
+            #     坏了」，掩盖了真实原因；
+            #   · 502 让客户端以为上游挂了，实际是本机内存不够。
+            #
+            # 所以：释放（gc）+ 记一次熔断 + 报 503，然后 `break` 结束换号循环。
+            if resource_guard.is_resource_error(exc):
+                resource_guard.relieve()
+                leftover = resource_guard.note_exhaustion(
+                    "memory", "%s（acc=%s est=%s）" % (
+                        type(exc).__name__, account.id,
+                        _fmt_bytes(_estimated_size(body))))
+                last_error = client.UpstreamError(
+                    "网关进程资源不足（%s）：这条请求在执行过程中分配内存失败。"
+                    "这不是 Marvis 账号问题 —— 换号、重扫码、换 Key 都不会改变"
+                    "结果，网关也没有把这次失败记到任何账号上。%.0f 秒内只接收"
+                    "小请求，请按 Retry-After 稍后重试。"
+                    % (type(exc).__name__, leftover),
+                    status=503, code="gateway_resource_exhausted",
+                    kind="resource_exhausted")
+                break
             logger.warning("Marvis 调用失败 acc=%s: %s",
                            account.id, type(exc).__name__)
             last_error = client.UpstreamError(
@@ -2956,11 +3472,27 @@ async def chat_completions(request: Request):
     oversized = await _reject_oversized(request)
     if oversized is not None:
         return oversized
-    body = await _body_of(request)
+    try:
+        body = await _body_of(request)
+    except _ResourceUnavailable as exc:
+        return _resource_error_response(exc, request)
     realm = _realm(request)
     try:
         slot = _validate_model(body)
     except _BadRequest as exc:
+        # 「请求缺少 messages」曾把 `MemoryError` 伪装成客户端错误整整一轮排查
+        # （见 `_ResourceUnavailable`）。现在解析失败已经不会再走到这里，但如果
+        # 还有别的路径产出空 body，这行日志要能直接指出是**哪一种**：
+        # 真的空 body、只剩 model、还是 body 解析成非 dict。
+        if exc.code == "invalid_request":
+            logger.warning(
+                "Marvis 空 messages 已拒绝 path=%s content_length=%s "
+                "parsed_keys=%s messages_type=%s stream=%s",
+                getattr(request.url, "path", "-"),
+                request.headers.get("content-length") or "-",
+                sorted(body.keys())[:12] if isinstance(body, dict) else type(body).__name__,
+                type((body or {}).get("messages")).__name__ if isinstance(body, dict) else "-",
+                bool((body or {}).get("stream")) if isinstance(body, dict) else "-")
         return JSONResponse({"error": {"type": exc.code, "message": exc.message,
                                        "code": exc.code}},
                             status_code=404 if exc.code == "model_not_found" else 400)
@@ -3092,58 +3624,67 @@ async def chat_completions(request: Request):
 
 
 def _anthropic_to_openai(body: dict) -> dict:
-    messages: list[dict] = []
-    system = body.get("system")
-    if isinstance(system, str) and system.strip():
-        messages.append({"role": "system", "content": system})
-    elif isinstance(system, list):
-        text = "".join(str(part.get("text") or "") for part in system
-                       if isinstance(part, dict))
-        if text.strip():
-            messages.append({"role": "system", "content": text})
+    """Anthropic Messages 请求 → OpenAI chat 请求（**复用 protocol_bridge**）。
 
-    for item in (body.get("messages") or []):
-        if not isinstance(item, dict):
-            continue
-        role = str(item.get("role") or "user")
-        content = item.get("content")
-        if isinstance(content, list):
-            # `/v1/messages` 的图片块：以前这里只收 type==text，
-            # 图片在**转换层**就被扔了，下游再想救也看不到。
-            normalized = _normalize_parts(content)
-            if normalized is not None:
-                content = normalized
-            else:
-                parts = []
-                for block in content:
-                    if isinstance(block, dict) and block.get("type") == "text":
-                        parts.append(str(block.get("text") or ""))
-                content = "".join(parts)
-        messages.append({"role": role, "content": content or ""})
+    ## 为什么不再自己手写一份（2026-12-12，issue #194）
 
-    out = {
-        "model": body.get("model") or endpoints.DEFAULT_MODEL,
-        "messages": messages,
-        "stream": bool(body.get("stream")),
-    }
-    if body.get("max_tokens"):
-        out["max_tokens"] = body["max_tokens"]
-    if body.get("temperature") is not None:
-        out["temperature"] = body["temperature"]
-    if isinstance(body.get("tools"), list):
-        tools = []
-        for tool in body["tools"]:
-            if not isinstance(tool, dict):
-                continue
-            name = tool.get("name")
-            if not name:
-                continue
-            tools.append({"type": "function",
-                          "function": {"name": name,
-                                       "description": tool.get("description") or "",
-                                       "parameters": tool.get("input_schema") or {}}})
-        if tools:
-            out["tools"] = tools
+    上一版这里自己写了一套转换，只保留 `type == "text"` 的块，于是：
+
+        assistant + [{"type": "tool_use", ...}]     -> {"role": "assistant", "content": ""}
+        user      + [{"type": "tool_result", ...}]  -> {"role": "user",      "content": ""}
+
+    工具名、参数、调用 id、结果正文**全部凭空消失**，而请求本身照样回
+    200、照样记 token、照样扣费。客户端看到的就是：模型像从没收到过工具
+    结果，于是反复调同一个工具（现场 154 次 ToolSearch 空转），或者直接
+    回一句「无可见输出」（24 次），而网关日志里没有任何异常 —— HTTP 200
+    根本证明不了这轮工具交互成功。
+
+    现在与豆包 / Loomy / Qoder 等平台共用 `bridge.anthropic_to_openai`：
+    `tool_use` → `tool_calls`、`tool_result` → `role=tool`（同一 id 配对）、
+    `input_schema` → `parameters`、`stop_sequences` → `stop`，`tool_choice`
+    按语义映射；形状再由 `repair_tool_pairing` 修一遍。
+
+    ## 工具 id 为什么会撞（同一次排查发现）
+
+    上游每轮都从 `call_0` 数起，多轮历史里必然重复。`repair_tool_pairing`
+    里的 `_renumber_tool_ids` 会按出现顺序改写成 `<原 id>_dup<n>`
+    （确定性命名，不破坏上游前缀缓存），并把对应的 `role=tool` 结果一起
+    改到新 id 上 —— 保证「调用 id 与结果 id 始终一致」。
+
+    ## 仍要保留的 Marvis 专有差异
+
+    · `metadata`：上游严格实例不认这个键，留着就是一条 `3000101`。共享实现
+      会原样透传，所以在这里摘掉（`_DEGRADE_FIELDS` 里也有它，但那是撞了
+      400 之后的补救，不该让它先白撞一次、还占一条失败记录）。
+    · 客户端没给 `max_tokens` 时**不补默认值**：共享实现默认补 4096，会把
+      输出长度凭空钉死在 4096，比客户端要的短。
+    · `tool_choice == "auto"` 省略（等价上游缺省）；`none` / `required` /
+      指定工具的语义必须原样保留 —— 摘掉它们等于替客户端改了意图。
+    · 消息级 `reasoning_content` 摘掉：上游只认顶层 `reasoning_effort` 档位。
+    """
+    from admin.platform import protocol_bridge as bridge
+
+    out = dict(bridge.anthropic_to_openai(body) or {})
+    out["model"] = body.get("model") or endpoints.DEFAULT_MODEL
+    if not body.get("max_tokens"):
+        # Anthropic 的 `max_tokens` 是必填，这里基本走不到；真走到了就说明
+        # 客户端没提长度要求，别替他钉一个 4096 上去。
+        out.pop("max_tokens", None)
+    out.pop("metadata", None)
+    if out.get("tool_choice") == "auto":
+        out.pop("tool_choice", None)
+    messages = out.get("messages")
+    if isinstance(messages, list):
+        out["messages"] = [
+            ({k: v for k, v in item.items() if k != "reasoning_content"}
+             if isinstance(item, dict) and "reasoning_content" in item else item)
+            for item in messages
+        ]
+        stats: dict = {}
+        out["messages"] = bridge.repair_tool_pairing(out["messages"], stats)
+        if stats:
+            # 只记计数，不记正文：工具结果里可能有文件内容 / 路径 / 密钥。
+            logger.debug("Marvis 工具配对修复 | %s", stats)
     return out
 
 
@@ -3238,7 +3779,10 @@ async def messages(request: Request):
     oversized = await _reject_oversized(request)
     if oversized is not None:
         return oversized
-    body = await _body_of(request)
+    try:
+        body = await _body_of(request)
+    except _ResourceUnavailable as exc:
+        return _resource_error_response(exc, request)
     normalized = _anthropic_to_openai(body)
     return await _run_normalized(request, normalized, protocol="anthropic")
 
@@ -3249,7 +3793,10 @@ async def responses(request: Request):
     oversized = await _reject_oversized(request)
     if oversized is not None:
         return oversized
-    body = await _body_of(request)
+    try:
+        body = await _body_of(request)
+    except _ResourceUnavailable as exc:
+        return _resource_error_response(exc, request)
     normalized = _responses_to_openai(body)
     return await _run_normalized(request, normalized, protocol="responses")
 
@@ -3261,7 +3808,10 @@ async def count_tokens(request: Request):
     函数永远走不到，`dispatch()` 调 `count_tokens(request)` 时直接
     `NameError` → 500。测试从不打这个路径，所以一直没人发现。
     """
-    body = await _body_of(request)
+    try:
+        body = await _body_of(request)
+    except _ResourceUnavailable as exc:
+        return _resource_error_response(exc, request)
     parts: list[str] = []
     if isinstance(body.get("system"), str):
         parts.append(body["system"])

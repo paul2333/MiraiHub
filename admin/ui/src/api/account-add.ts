@@ -7,12 +7,14 @@
  * /scan-local）与各平台 /api/<平台>/auth/*（krowork / loomy / marvis / raccoon / wps-lingxi）。
  *
  * 设计原则（P6）：**按平台能力声明显示，不在页面里散落 if (platform === 'xxx')**。
- * 平台特有的授权流程集中在本文件的 PLATFORM_AUTH_FLOWS 表里，页面只问 addMethodsFor()。
+ * 平台特有的授权流程**不在前端**：声明在 admin/platform/auth_flows.py，
+ * `/api/platforms` 的 `auth` 字段返回，这里只负责编译（`compileFlow()`）。
+ * 页面只问 `addMethodsFor()` / `flowOf()`。
  */
 import { http, type Query } from './http'
 import { fmtTime } from '@/utils/format'
 import { t as defaultTranslate, type Translate } from '@/i18n'
-import { parseXingchiImportText } from './xingchi-import'
+import { entriesOf, parseXingchiImportText } from './xingchi-import'
 
 /* ------------------------------------------------------------------ *
  * 类型
@@ -34,6 +36,10 @@ export interface PlatformAddSpec {
   label?: string
   storage_platform?: string
   auth_mode?: string
+  /** 后端声明的授权流程（唯一来源：admin/platform/auth_flows.py）。 */
+  auth?: Record<string, unknown>
+  /** 同一份声明反推出的方式清单：phone / authorize / manual / import。 */
+  auth_methods?: string[]
   supports_local_scan?: boolean
   actions?: string[]
   notes?: string
@@ -145,10 +151,36 @@ export interface ScanPreviewRow extends Record<string, unknown> {
 
 export interface AuthFlowSpec {
   kind: 'phone' | 'browser'
+  /**
+   * 这个平台的授权会产出二维码。
+   *
+   * 只给**真的扫码**的平台打开（codar / raccoon / marvis）：抽屉在二维码还没
+   * 出来时用它决定要不要占一块「正在生成二维码…」的位置。像 AStudio 这种
+   * 「手机号 + 验证码」的流程，占位框只会误导（截图见过：用户以为要扫码）。
+   */
+  qr?: boolean
+  /**
+   * 步骤条文案（三个 i18n key）。缺省用通用三步「打开授权地址 / 等待确认 / 入池」；
+   * 免浏览器流程要换成自己的说法，否则第一步就写着「打开授权地址」而根本没有地址。
+   */
+  steps?: [string, string, string]
   /** 手机号登录：先准备会话（krowork 需要先 begin 拿 auth_id）。 */
   prepare?: { path: string; body?: (form: PhoneForm) => Record<string, unknown> }
-  /** 发送验证码。 */
-  send?: { path: string; body: (form: PhoneForm, session: Record<string, unknown>) => Record<string, unknown> }
+  /**
+   * 发送验证码。
+   *
+   * 第三个参数是**人机验证结果**（目前只有阿里云 Captcha4 用到）：
+   * 前端在控制台里拖完滑块，把四元组透传给 `body`，由它拼进请求体。
+   * 没有 captcha 声明的平台仍然只收两个参数。
+   */
+  send?: {
+    path: string
+    body: (
+      form: PhoneForm,
+      session: Record<string, unknown>,
+      captcha?: Record<string, unknown>,
+    ) => Record<string, unknown>
+  }
   /** 提交验证码（成功后账号入池）。 */
   verify?: { path: string; body: (form: PhoneForm, session: Record<string, unknown>) => Record<string, unknown> }
   /**
@@ -173,8 +205,26 @@ export interface AuthFlowSpec {
     path: string
     query?: (session: Record<string, unknown>) => Query
   }
+  /**
+   * 手机号流程的人机验证。
+   *
+   * 缺省 = 极验 v3（`SmsCaptchaButton`，astudio 那套，两个接口写死在里面）。
+   * 声明 `aliyun4` 时抽屉改用 `AliyunCaptcha4Button`：在**控制台页面内**
+   * 加载阿里云验证码，用户自己拖一次，拿到
+   * `lot_number/captcha_output/pass_token/gen_time` 四元组再发码 ——
+   * 不弹外部浏览器、不唤起任何客户端。
+   */
+  captcha?: {
+    kind: 'aliyun4'
+    /** 服务端给出 captchaId / sdkUrl 的路径。 */
+    configPath: string
+  }
   fallback?: {
-    kind: 'callback' | 'cookie' | 'password'
+    /**
+     * `sms` = 手机号 + 短信验证码（服务器直接换会话，不开浏览器）。
+     * 与 `password` 共用抽屉里的两组输入框，只是标签换成手机号 / 验证码。
+     */
+    kind: 'callback' | 'cookie' | 'password' | 'sms'
     path: string
     body: (form: AuthFallbackForm, session: Record<string, unknown>) => Record<string, unknown>
     /** 兜底入口的说明文案 key（缺省按 kind 取 i18n 里的通用文案）。 */
@@ -211,6 +261,15 @@ export interface AuthFlowSpec {
    */
   authorizeLabelKey?: string
   /**
+   * 发起授权后，前端要不要自己 `window.open` 那个登录地址。
+   *
+   * 默认 `true`（历史行为）。**服务端已经起了独立浏览器窗口的平台必须设 `false`**：
+   * 再开一个标签页等于「同一个登录页开两遍」，而且 `window.open` 在
+   * 抽屉 `await` 之后已经丢了用户手势，会被拦或落在错误窗口里 —— 用户看到
+   * 一个多余的页面 + 一条无关报错，而他真正该去的是那个独立窗口。
+   */
+  autoOpenUrl?: boolean
+  /**
    * 这个平台的授权有几种登录方式（QQ / 微信…）。
    *
    * 声明了抽屉就渲染选择器，并把选中的 `value` 通过 `AuthOptions.loginType`
@@ -237,158 +296,177 @@ export interface AuthFallbackForm {
  *
  * 没收录的平台不会出现对应的添加方式 —— 宁可不显示，也不给一个点了 404 的按钮。
  */
-export const PLATFORM_AUTH_FLOWS: Record<string, AuthFlowSpec> = {
-  // WorkBuddy：手机号验证码登录（接口位于 admin/routers/login.py）。
-  workbuddy: {
-    kind: 'phone',
-    prepare: { path: '/api/login/start' },
-    send: {
-      path: '/api/login/send',
-      body: (form, session) => ({
-        sid: String(session.sid || ''),
-        mobile: form.phone,
-        country_code: String(form.country || '+86').replace(/\D/g, '') || '86',
-      }),
-    },
-    verify: {
-      path: '/api/login/verify',
-      body: (form, session) => ({ sid: String(session.sid || ''), code: form.code }),
-    },
-    // 多账号（个人号 + 企业号）时必须让用户选，不能吃上游默认的第一个。
-    select: {
-      path: '/api/login/select',
-      body: (_form, session, index) => ({ sid: String(session.sid || ''), index }),
-    },
-    // 官方页接力（免验证码）：打开腾讯自己的授权页，用户在里面登完，
-    // 前端轮询 `/official/poll` 把号收进池子。
-    //
-    // 与手机号那条**同源**（都落到 `wb_login.start_login` →
-    // `fetch_credential_by_state` → `_store_verified_credential`），
-    // 区别只是不发短信、不占「每 IP 每小时 10 条」的发码配额。
-    begin: { path: '/api/login/official/start' },
-    poll: {
-      path: '/api/login/official/poll',
-      query: (session) => ({ sid: String(session.sid || session.auth_id || session.id || '') }),
-    },
-    // 关抽屉 / 换方式时立刻放掉服务端会话（它攥着一个 httpx 连接池）
-    cancel: {
-      path: '/api/login/official/cancel',
-      query: (session) => ({ sid: String(session.sid || session.auth_id || session.id || '') }),
-    },
-    // 「浏览器授权登录」这个名字对 WorkBuddy 不贴切：它不是扫码，是跳官方页
-    authorizeLabelKey: 'add.method.official',
-  },
-  // Loomy：手机号 + 验证码（老号直接登录、新号需要补密码）
-  loomy: {
-    kind: 'phone',
-    send: { path: '/api/loomy/auth/sms', body: (form) => ({ phone: form.phone }) },
-    verify: {
-      path: '/api/loomy/auth/verify',
-      body: (form, session) => ({
-        phone: form.phone,
-        code: form.code,
-        msgid: session.msgid || session.id || '',
-        ...(form.password ? { password: form.password } : {}),
-        ...(form.name ? { name: form.name } : {}),
-      }),
-    },
-  },
-  // krowork：先 begin 拿 auth_id，再发码 / 提交（登录态只有 30 分钟）
-  krowork: {
-    kind: 'phone',
-    prepare: { path: '/api/krowork/auth/begin', body: () => ({ realm: 'cn' }) },
-    send: {
-      path: '/api/krowork/auth/send-code',
-      body: (form, session) => ({
-        auth_id: session.auth_id || session.id || '',
-        phone: form.phone,
-        country: form.country || '+86',
-      }),
-    },
-    verify: {
-      path: '/api/krowork/auth/submit',
-      body: (form, session) => ({
-        auth_id: session.auth_id || session.id || '',
-        phone: form.phone,
-        code: form.code,
-        country: form.country || '+86',
-      }),
-    },
-  },
-  // 二维码 / 设备授权（打开授权地址 → 轮询 → 入池）
-  marvis: {
-    kind: 'browser',
-    // QQ 与微信**都能登**，而且两条都走服务端无头浏览器扫码：
-    // 页面里的二维码直接从 DOM 读出来（见 services/webauth.py），
-    // 用户不用复制任何地址。早期这里只有 QQ，微信被挡在门外。
-    loginTypes: [
-      { value: 'QC', labelKey: 'page.accounts.authLoginQq' },
-      { value: 'WX', labelKey: 'page.accounts.authLoginWx' },
-    ],
-    begin: {
-      path: '/api/marvis/auth/begin',
-      body: (_id, options) => ({ login_type: options?.loginType || 'QC' }),
-    },
-    poll: { path: '/api/marvis/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
-    // 手机端（APK）与没有 Edge/Chrome 的部署：`begin` 会自己回落成
-    // `mode=manual`（授权页 + 粘贴回调）。这个入口给「begin 走了浏览器但
-    // 无头浏览器起不来」的情况留一条手动切换的路。
-    manual: {
-      path: '/api/marvis/auth/start',
-      body: (options) => ({ login_type: options?.loginType || 'QC' }),
-    },
-    fallback: {
-      kind: 'callback',
-      path: '/api/marvis/auth/submit',
-      body: (form, session) => ({ auth_id: String(session.auth_id || ''), callback: form.value.trim() }),
-      hintKey: 'page.accounts.authFallback.marvis',
-    },
-    // 关抽屉 / 换登录方式时收掉会话：服务端那边是一个 headless 浏览器进程，
-    // 只靠 TTL 回收会攒出一堆 msedge（实测残留几十个之后新会话直接出不了码）。
-    cancel: {
-      path: '/api/marvis/auth/cancel',
-      query: (session) => ({ auth_id: String(session.auth_id || '') }),
-    },
-  },
-  raccoon: {
-    kind: 'browser',
-    begin: { path: '/api/raccoon/auth/begin' },
-    poll: { path: '/api/raccoon/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
-  },
-  'wps-lingxi': {
-    kind: 'browser',
-    begin: { path: '/api/wps-lingxi/auth/start' },
-    poll: { path: '/api/wps-lingxi/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
-  },
-  trae: {
-    kind: 'browser',
-    begin: { path: '/api/trae/device/start', query: (id) => ({ realm: id.endsWith('-intl') ? 'intl' : 'cn' }) },
-    poll: { path: '/api/trae/device/poll', query: (session) => ({ nonce: String(session.nonce || session.auth_id || session.id || '') }) },
-    fallback: {
-      kind: 'callback', path: '/api/trae/device/callback',
-      body: (form, session) => ({ nonce: String(session.nonce || ''), callback_url: form.value.trim() }),
-    },
-  },
-  minimax: {
-    kind: 'browser',
-    begin: { path: '/api/minimax/device/start', query: (id) => ({ realm: id.endsWith('-intl') ? 'intl' : 'cn' }) },
-    poll: { path: '/api/minimax/device/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
-  },
-  astudio: {
-    kind: 'browser',
-    begin: { path: '/api/astudio/auth/begin' },
-    poll: { path: '/api/astudio/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
-    fallback: { kind: 'cookie', path: '/api/astudio/auth/cookie', body: (form) => ({ cookie: form.value.trim() }) },
-  },
-  codar: {
-    kind: 'browser',
-    begin: { path: '/api/codar/auth/begin' },
-    poll: { path: '/api/codar/auth/poll', query: (session) => ({ auth_id: String(session.auth_id || session.id || '') }) },
-    fallback: { kind: 'password', path: '/api/codar/auth/password', body: (form) => ({ username: form.username.trim(), password: form.password }) },
-  },
+/* ------------------------------------------------------------------ *
+ * 平台授权流程：声明只存在后端（admin/platform/auth_flows.py）
+ * ------------------------------------------------------------------ */
+
+interface ResolveCtx {
+  form: Record<string, unknown>
+  session: Record<string, unknown>
+  captcha?: Record<string, unknown>
+  index?: number
+  options?: AuthOptions
+  platformId: string
 }
 
-/** 平台 id 归一：trae-cn → trae（授权流程按落库平台登记）。 */
+/** 解析一个字段值；`session.a|b` 是回退链，`x|=默认值` 给缺省。 */
+function tokenValue(token: string, ctx: ResolveCtx): unknown {
+  const defIdx = token.indexOf('|=')
+  const core = defIdx >= 0 ? token.slice(0, defIdx) : token
+  const preset = defIdx >= 0 ? token.slice(defIdx + 2) : undefined
+  let value: unknown
+  if (core.startsWith('=')) value = core.slice(1)
+  else if (core === '@captcha') value = ctx.captcha || {}
+  else if (core === '$realm') value = /-intl$/i.test(ctx.platformId) ? 'intl' : 'cn'
+  else if (core === 'index') value = ctx.index ?? 0
+  else if (core === 'form.countryDigits') value = String(ctx.form.country || '+86').replace(/\D/g, '') || '86'
+  else if (core.startsWith('form.')) value = ctx.form[core.slice(5)] ?? ''
+  else if (core.startsWith('options.')) {
+    const opt = ctx.options as Record<string, unknown> | undefined
+    value = opt?.[core.slice(8)] ?? ''
+  } else if (core.startsWith('session.')) {
+    value = ''
+    for (const key of core.slice(8).split('|')) {
+      const hit = ctx.session?.[key]
+      if (hit !== undefined && hit !== null && String(hit) !== '') {
+        value = hit
+        break
+      }
+    }
+  } else value = core
+  if (typeof value === 'string') value = value.trim()
+  if ((value === '' || value === undefined || value === null) && preset !== undefined) return preset
+  return value
+}
+
+function payloadOf(
+  map: Record<string, string> | undefined,
+  ctx: ResolveCtx,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  if (!map) return out
+  for (const [rawKey, token] of Object.entries(map)) {
+    const optional = rawKey.startsWith('?')
+    const key = optional ? rawKey.slice(1) : rawKey
+    const value = tokenValue(token, ctx)
+    if (token === '@captcha') {
+      if (value && typeof value === 'object') Object.assign(out, value as Record<string, unknown>)
+      continue
+    }
+    if (optional && (value === '' || value === undefined || value === null)) continue
+    out[key] = value
+  }
+  return out
+}
+
+/**
+ * 把后端声明编译成抽屉用的运行时描述。
+ *
+ * 为什么前端不再留一张表：改造前这里有一份 `PLATFORM_AUTH_FLOWS`，平台侧又有
+ * 一份 `auth_mode`，两份各写各的 —— 同一个平台在平台卡片和「添加账号」抽屉里
+ * 给出的方式能对不上（codar 卡片说只能扫本机、抽屉却给手机号；还有平台抽屉
+ * 给了二维码，它根本没有扫码入口）。现在唯一声明在
+ * `admin/platform/auth_flows.py`，`/api/platforms` 原样返回，这里只做解析。
+ */
+export function compileFlow(
+  auth: Record<string, unknown> | null | undefined,
+  platformId?: string,
+): AuthFlowSpec | null {
+  if (!auth || typeof auth !== 'object') return null
+  const raw = auth as Record<string, any>
+  if (!raw.kind) return null
+  const pid = platformId || ''
+  const flow: AuthFlowSpec = { kind: raw.kind === 'phone' ? 'phone' : 'browser' }
+  if (raw.qr === true) flow.qr = true
+  if (Array.isArray(raw.steps)) flow.steps = raw.steps as [string, string, string]
+  if (raw.captcha?.kind) flow.captcha = raw.captcha
+  if (Array.isArray(raw.loginTypes)) flow.loginTypes = raw.loginTypes
+  if (raw.authorizeLabelKey) flow.authorizeLabelKey = String(raw.authorizeLabelKey)
+  if (raw.autoOpenUrl === false) flow.autoOpenUrl = false
+
+  if (raw.prepare?.path) {
+    flow.prepare = {
+      path: raw.prepare.path,
+      body: raw.prepare.body
+        ? (form) => payloadOf(raw.prepare.body, { form: form as unknown as Record<string, unknown>, session: {}, platformId: pid })
+        : undefined,
+    }
+  }
+  if (raw.send?.path) {
+    flow.send = {
+      path: raw.send.path,
+      body: (form, session, captcha) => payloadOf(raw.send.body, {
+        form: form as unknown as Record<string, unknown>, session, captcha, platformId: pid,
+      }),
+    }
+  }
+  if (raw.verify?.path) {
+    flow.verify = {
+      path: raw.verify.path,
+      body: (form, session) => payloadOf(raw.verify.body, {
+        form: form as unknown as Record<string, unknown>, session, platformId: pid,
+      }),
+    }
+  }
+  if (raw.select?.path) {
+    flow.select = {
+      path: raw.select.path,
+      body: (form, session, index) => payloadOf(raw.select.body, {
+        form: form as unknown as Record<string, unknown>, session, index, platformId: pid,
+      }),
+    }
+  }
+  if (raw.begin?.path) {
+    flow.begin = {
+      path: raw.begin.path,
+      body: raw.begin.body
+        ? (_id, options) => payloadOf(raw.begin.body, { form: {}, session: {}, options, platformId: pid })
+        : undefined,
+      query: raw.begin.query
+        ? () => payloadOf(raw.begin.query, { form: {}, session: {}, platformId: pid }) as Query
+        : undefined,
+    }
+  }
+  if (raw.poll?.path) {
+    flow.poll = {
+      path: raw.poll.path,
+      query: raw.poll.query
+        ? (session) => payloadOf(raw.poll.query, { form: {}, session, platformId: pid }) as Query
+        : undefined,
+    }
+  }
+  if (raw.cancel?.path) {
+    flow.cancel = {
+      path: raw.cancel.path,
+      query: raw.cancel.query
+        ? (session) => payloadOf(raw.cancel.query, { form: {}, session, platformId: pid }) as Query
+        : undefined,
+      body: raw.cancel.body
+        ? (session) => payloadOf(raw.cancel.body, { form: {}, session, platformId: pid })
+        : undefined,
+    }
+  }
+  if (raw.manual?.path) {
+    flow.manual = {
+      path: raw.manual.path,
+      body: raw.manual.body
+        ? (options) => payloadOf(raw.manual.body, { form: {}, session: {}, options, platformId: pid })
+        : undefined,
+    }
+  }
+  if (raw.fallback?.path) {
+    flow.fallback = {
+      kind: raw.fallback.kind,
+      path: raw.fallback.path,
+      body: (form, session) => payloadOf(raw.fallback.body, {
+        form: form as unknown as Record<string, unknown>, session, platformId: pid,
+      }),
+      hintKey: raw.fallback.hintKey,
+    }
+  }
+  return flow
+}
+
 export function storageOf(spec: PlatformAddSpec | null | undefined): string {
   const raw = String(spec?.storage_platform || spec?.id || '').toLowerCase()
   if (!raw) return ''
@@ -398,7 +476,8 @@ export function storageOf(spec: PlatformAddSpec | null | undefined): string {
 export function flowOf(spec: PlatformAddSpec | null | undefined): AuthFlowSpec | null {
   const storage = storageOf(spec)
   if (!storage) return null
-  return PLATFORM_AUTH_FLOWS[storage] || null
+  // 声明只来一处：后端 `/api/platforms` 的 auth 字段（admin/platform/auth_flows.py）。
+  return compileFlow(spec?.auth, spec?.id)
 }
 
 /**
@@ -424,6 +503,9 @@ export function flowOf(spec: PlatformAddSpec | null | undefined): AuthFlowSpec |
 export interface AddMethodContext {
   localScanAllowed?: boolean
   localScanReason?: string
+  /** 服务端能不能开人工浏览器登录窗口（星驰登录抓取 / 随机注册）。false 时禁用并给原因。 */
+  browserLoginAllowed?: boolean
+  browserLoginReason?: string
 }
 
 export function addMethodsFor(
@@ -436,13 +518,22 @@ export function addMethodsFor(
   const flow = flowOf(spec)
   const authMode = String(spec?.auth_mode || '').toLowerCase()
   const importOnly = authMode === 'import-only'
-  if (flow?.kind === 'phone' && flow.send && flow.verify && !importOnly) {
+  // 方式清单优先用后端同一份声明反推出来的 `auth_methods`：这样「平台卡片」
+  // 与「添加账号抽屉」看到的是同一个答案，不会一边说只能扫本机、另一边给手机号。
+  const declared = Array.isArray(spec?.auth_methods) ? spec!.auth_methods! : null
+  const allowPhone = declared
+    ? declared.includes('phone')
+    : Boolean(flow?.kind === 'phone' && flow.send && flow.verify)
+  const allowAuthorize = declared
+    ? declared.includes('authorize')
+    : Boolean(flow?.begin && flow.poll)
+  if (allowPhone && !importOnly) {
     methods.push({ key: 'phone', label: tr('add.method.phone') })
   }
   // 有 `begin` + `poll` 就给「授权登录」入口 —— 不再要求 `kind === 'browser'`：
   // WorkBuddy 的 `kind` 是 phone（主路径是验证码），但它同时有一条
   // 「官方页接力」的轮询链路，两条都该出现在下拉里。
-  if (flow?.begin && flow.poll && !importOnly) {
+  if (allowAuthorize && !importOnly) {
     const labelKey = (flow.authorizeLabelKey || 'add.method.authorize') as Parameters<Translate>[0]
     methods.push({ key: 'authorize', label: tr(labelKey) })
   }
@@ -454,10 +545,22 @@ export function addMethodsFor(
     ? ((spec as unknown as { actions: string[] }).actions)
     : []
   if (declaredActions.includes('browser-login')) {
-    methods.push({ key: 'browser-login', label: tr('add.method.browserLogin') })
+    methods.push({
+      key: 'browser-login',
+      label: tr('add.method.browserLogin'),
+      disabledReason: context?.browserLoginAllowed === false
+        ? (context.browserLoginReason || tr('add.method.browserLoginBlocked'))
+        : undefined,
+    })
   }
   if (declaredActions.includes('random-register')) {
-    methods.push({ key: 'random-register', label: tr('add.method.randomRegister') })
+    methods.push({
+      key: 'random-register',
+      label: tr('add.method.randomRegister'),
+      disabledReason: context?.browserLoginAllowed === false
+        ? (context.browserLoginReason || tr('add.method.browserLoginBlocked'))
+        : undefined,
+    })
   }
   if (declaredActions.includes('batch-register') && !importOnly) {
     methods.push({ key: 'batch-register', label: tr('add.method.batchRegister') })
@@ -668,11 +771,12 @@ export function sendPhoneCode(
   form: PhoneForm,
   session: Record<string, unknown>,
   translate?: Translate,
+  captcha?: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const tr = translate ?? defaultTranslate
   const flow = flowOf(spec)
   if (!flow?.send) return Promise.reject(new Error(tr('add.phone.noSms')))
-  return http('POST', flow.send.path, { body: flow.send.body(form, session) })
+  return http('POST', flow.send.path, { body: flow.send.body(form, session, captcha) })
 }
 
 export function verifyPhoneCode(
@@ -804,20 +908,21 @@ export function parseImportText(text: string, translate?: Translate): ImportPars
   const raw = String(text || '').trim()
   if (!raw) return { rows: [], items: [], text: '', valid: 0, invalid: 0 }
 
-  const records: unknown[] = []
+  const records: Array<{ value: unknown; raw: string }> = []
   const errors: string[] = []
   try {
     const parsed = JSON.parse(raw) as unknown
-    if (Array.isArray(parsed)) records.push(...parsed)
-    else records.push(parsed)
+    if (Array.isArray(parsed)) {
+      for (const value of entriesOf(raw)) records.push({ value: JSON.parse(value), raw: value })
+    } else records.push({ value: parsed, raw })
   } catch {
     for (const line of raw.split(/\r?\n/)) {
       const item = line.trim().replace(/,$/, '')
       if (!item) continue
       try {
-        records.push(JSON.parse(item))
+        records.push({ value: JSON.parse(item), raw: item })
       } catch {
-        errors.push(item.slice(0, 60))
+        errors.push('invalid_json')
       }
     }
   }
@@ -825,9 +930,10 @@ export function parseImportText(text: string, translate?: Translate): ImportPars
   const rows: ImportPreviewRow[] = []
   const items: Array<{ name: string; auth_json: string }> = []
   let index = 0
-  for (const record of records) {
+  for (const entry of records) {
+    const record = entry.value
     index += 1
-    if (!record || typeof record !== 'object') {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) {
       rows.push({
         index,
         name: '',
@@ -841,11 +947,11 @@ export function parseImportText(text: string, translate?: Translate): ImportPars
     }
     const object = record as Record<string, unknown>
     const explicit = typeof object.auth_json === 'string' ? object.auth_json : ''
-    const authJson = explicit || JSON.stringify(object)
+    const authJson = explicit || entry.raw
     const credential = explicit ? safeParse(explicit) : object
     const name = pickString(object, ['name', 'nickname', 'display_name'])
     const uid = pickString(credential || {}, ['uid', 'account_id', 'id']) || pickString(object, ['uid'])
-    const valid = Boolean(authJson) && Boolean(credential && typeof credential === 'object')
+    const valid = Boolean(authJson) && Boolean(credential && typeof credential === 'object' && !Array.isArray(credential))
     rows.push({
       index,
       name,
@@ -914,7 +1020,7 @@ export function parseImportSources(
   return { rows, items: [], text: '', valid, invalid: rows.length - valid }
 }
 
-/** 预览中的选择就是星驰 text 的完整范围；其它平台保留既有 API 分支。 */
+/** 所有平台只提交预览中勾选的记录；保留原始凭证中的大整数。 */
 export function buildImportSubmission(
   spec: PlatformAddSpec | null | undefined,
   previewRows: ImportPreviewRow[],
@@ -923,7 +1029,8 @@ export function buildImportSubmission(
   fromFiles: boolean,
   verify: boolean,
 ): ImportAsyncInput | null {
-  const rows = previewRows.filter((row) => row.valid && selected.includes(row.index))
+  const selectedSet = new Set(selected)
+  const rows = previewRows.filter((row) => row.valid && selectedSet.has(row.index))
   if (!rows.length) return null
   const storage = importStorageOf(spec)
   const mode = importModeOf(spec)
@@ -931,9 +1038,7 @@ export function buildImportSubmission(
     storage,
     items: mode === 'items' ? rows.map((row) => ({ name: row.name, auth_json: row.authJson })) : [],
     // 包成一个 JSON 数组，保留每条原文及大整数，兼容多行格式化对象。
-    text: mode !== 'text' ? '' : storage === 'xingchi'
-      ? '[' + rows.map((row) => row.authJson).join(',\n') + ']'
-      : fromFiles ? rows.map((row) => row.authJson || '').filter(Boolean).join('\n') : originalText,
+    text: mode !== 'text' ? '' : '[' + rows.map((row) => row.authJson).join(',\n') + ']',
     verify,
   }
 }
@@ -1063,6 +1168,7 @@ export function manualHint(
   const tr = translate ?? defaultTranslate
   const storage = storageOf(spec)
   if (storage === 'workbuddy' || storage === 'codebuddy') return tr('add.manual.hintWorkbuddy')
+  if (storage === 'xingchi') return tr('add.manual.hintXingchi')
   return tr('add.manual.hintOther')
 }
 

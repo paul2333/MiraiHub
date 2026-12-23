@@ -17,7 +17,8 @@ from sqlalchemy import case, func, or_, select, union_all
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from admin.db import get_db
+from admin.db import get_stats_db as get_db
+from admin.observation import ObservationRoute
 from admin.ip_access import invalidate_ip_cache
 from admin.models import BlockedIP, IPRequestBucket, UsageLog, ClientIdentity, ClientIdentitySeen, RequestAudit
 from admin.client_ip import normalize_ip, request_ip
@@ -26,7 +27,7 @@ from admin.money import money_avg
 from admin.security import audit_secret_access, require_admin
 
 
-router = APIRouter(prefix="/api/ip", tags=["ip-management"])
+router = APIRouter(route_class=ObservationRoute, prefix="/api/ip", tags=["ip-management"])
 _logger = logging.getLogger("admin.ip_management")
 _OK_KINDS = ("", "success")
 

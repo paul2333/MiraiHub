@@ -41,7 +41,7 @@ const STATE: LogFilterState = {
   model: 'glm-5.2',
   key: '生产 Key',
   result: 'error',
-  ip: '203.0.113.7',
+  ip: '127.0.0.1',
   range: 'today',
   start: '',
   end: '',
@@ -63,7 +63,7 @@ const ROW: UsageLogRow = {
   completion_tokens: 300,
   total_tokens: 1500,
   cached_tokens: 960,
-  client_ip: '203.0.113.7',
+  client_ip: '127.0.0.1',
   use_case: 'trae-chat-completions',
   reasoning_effort: 'medium',
   seq: 42,
@@ -120,7 +120,7 @@ describe('buildLogQuery（keyset 优先，第一页且非快速模式才统计�
       account_id: 12,
       model: 'glm-5.2',
       key: '生产 Key',
-      client_ip: '203.0.113.7',
+      client_ip: '127.0.0.1',
       result: 'error',
       start: TODAY_START,
       with_total: true,
@@ -128,10 +128,11 @@ describe('buildLogQuery（keyset 优先，第一页且非快速模式才统计�
   })
 
   it('快速翻页不统计总数；第 2 页带 before_id 时也不统计', () => {
-    expect(buildLogQuery({ ...STATE, fast: '1' }, { page: 1, pageSize: 50, now: NOW }).query.with_total).toBeUndefined()
+    expect(buildLogQuery({ ...STATE, fast: '1' }, { page: 1, pageSize: 50, now: NOW }).query.with_total).toBe(false)
     const second = buildLogQuery(STATE, { page: 2, pageSize: 20, beforeId: 118200, now: NOW }).query
     expect(second.before_id).toBe(118200)
-    expect(second.with_total).toBeUndefined()
+    expect(second.with_total).toBe(false)
+    expect(buildLogQuery(STATE, { page: 2000, pageSize: 20, now: NOW }).query.with_total).toBe(false)
     expect(second.page).toBe(2)
   })
 

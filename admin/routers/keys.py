@@ -33,7 +33,7 @@ class KeyIn(BaseModel):
     account_ids: list[int] | None = None
     #: 独占平台（空 = 不限制）。配合 `aggregate=False` 使用。
     platform: str | None = None
-    #: 是否走聚合模型路由（None = 不改；创建时默认 True）
+    #: 是否走聚合模型路由（None = 不改；创建时默认 False）
     aggregate: bool | None = None
     # 该 Key 并发上限：None=跟随全局；0=不限；N=最多 N 路在途
     max_concurrent: int | None = None
@@ -315,7 +315,7 @@ def create_key(body: KeyIn, _: bool = Depends(require_admin), db: Session = Depe
         account_id=aid,
         account_ids=json.dumps(aids) if aids else "",
         platform=_normalize_platform(body.platform),
-        aggregate=(True if body.aggregate is None else bool(body.aggregate)),
+        aggregate=(False if body.aggregate is None else bool(body.aggregate)),
     )
     db.add(k)
     _commit_key(db)

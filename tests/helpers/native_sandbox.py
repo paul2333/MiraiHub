@@ -139,6 +139,13 @@ def isolated_admin(monkeypatch, tmp_path):
             if name.startswith('XINGCHI_') or name == 'WB_LIFECYCLE_INSTANCE_ID':
                 patch.delenv(name)
         patch.setenv('XINGCHI_OBSERVE_DIR', str(tmp_path / 'observe'))
+        # 合成响应对象不能被首字节闸提前读走。
+        #
+        # `tests/conftest.py` 在会话级把 `XINGCHI_FIRST_BYTE_SECONDS` 设成 0，
+        # 但上面这轮 `delenv` 会把它一起清掉 —— 闸门于是回到默认 75 秒并真的
+        # 预读首块，`_relay`/`_drain` 的读写次数断言全部错位（表现为
+        # `AssertionError: read after terminal`）。这里显式补回来。
+        patch.setenv('XINGCHI_FIRST_BYTE_SECONDS', '0')
         modules = Modules(patch)
         modules.package('admin', 'admin')
         modules.package('admin.platform', 'admin/platform')

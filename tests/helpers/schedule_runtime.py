@@ -108,7 +108,13 @@ def install(tree):
     rewards = selected(module('admin.platform.xingchi.services.rewards'),
         'admin/platform/xingchi/services/rewards.py', {'_STARTUP_LOCK', '_STARTUP_STATE',
         'STARTUP_DELAY_SECONDS', 'STARTUP_DEDUPE_SECONDS', 'start_startup_catchup',
-        'stop_startup_catchup'}, threading=threading, time=time,
+        'stop_startup_catchup',
+        # `start_startup_catchup` 会先问「上一轮是不是刚跑过」，那个判断在这两个
+        # 函数里；少提取它们，函数体执行时 NameError，报错点却在 start 里。
+        '_recent_round_within', '_startup_skip_seconds'},
+        threading=threading, time=time,
+        # `_startup_skip_seconds` 读 os.environ：沙箱里没注入 os 会 AttributeError。
+        os=SimpleNamespace(getenv=lambda _key, default=None: default, environ={}),
         logger=logging.getLogger('synthetic.rewards'), run_all=lambda *_: {},
         task_summary=lambda result: result)
 
@@ -122,7 +128,10 @@ def install(tree):
         pass
     server = selected(module('admin.server'), 'admin/server.py', {'graceful_shutdown'},
         get_lifecycle=lifecycle.get_lifecycle, _DEGRADED_PROBE=None,
-        _shutdown_drain_timeout=lambda: 3.0, _flush_ip_activity=noop,
+        _shutdown_drain_timeout=lambda: 3.0,
+        # 超时日志要摊开未释放的租约；不注入这一项，关闭流程会 NameError。
+        _describe_leases=lambda lifecycle: 'synthetic-leases',
+        _flush_ip_activity=noop,
         _stop_upstream_connections=noop, _stop_loop_watch=noop,
         logger=logging.getLogger('synthetic.server'))
     platform_gateway = selected(module('admin.platform.xingchi.platform_gateway'),

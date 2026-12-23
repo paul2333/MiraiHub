@@ -70,7 +70,7 @@ import asyncio as _asyncio  # noqa: E402
 import queue as _queue_mod  # noqa: E402
 
 _QUEUE_ENABLED = (os.getenv("ADMIN_TRAFFIC_QUEUE", "1") or "1").strip() != "0"
-_write_queue: "_queue_mod.Queue" = _queue_mod.Queue(maxsize=20000)
+_write_queue: "_queue_mod.Queue" = _queue_mod.Queue(maxsize=2048)
 _writer_thread = None
 _pending = 0
 _pending_cond = threading.Condition()
@@ -85,9 +85,9 @@ def _on_event_loop() -> bool:
 
 
 def _offload(fn, *args, **kwargs) -> bool:
-    """能排队就排队（返回 True）；否则调用方同步执行。"""
+    """Never fall back to network I/O on the event loop, even at capacity."""
     global _writer_thread, _pending
-    if not (_QUEUE_ENABLED and _redis_ready and _redis is not None and _on_event_loop()):
+    if not (_QUEUE_ENABLED and _on_event_loop()):
         return False
     with _pending_cond:
         if _writer_thread is None or not _writer_thread.is_alive():
@@ -102,7 +102,7 @@ def _offload(fn, *args, **kwargs) -> bool:
         with _pending_cond:
             _pending -= 1
             _pending_cond.notify_all()
-        return False
+        return True  # Shed observation work instead of stalling inference.
 
 
 def _writer_loop() -> None:
@@ -703,29 +703,61 @@ def _snapshot_now(window: int = 3600) -> dict:
     client = _client()
     rows: list[dict] = []
     recent: list[dict] = []
+    #: 「进行中」的记录（只存在 RUNNING_KEY 哈希里，不占 RECENT_KEY）。
+    running: list[dict] = []
 
     if client is not None:
         try:
-            for platform_id, label in _platform_ids():
-                data = client.hgetall("%s%s:%s" % (PREFIX, day, platform_id))
-                rows.append(_row(platform_id, label, data))
-            # 未登记过的平台（历史 / 手写 platform）也展示，避免数据凭空消失
-            known = {row["platform"] for row in rows}
-            for key in client.scan_iter(match=PREFIX + day + ":*", count=100):
-                platform_id = key.rsplit(":", 1)[-1]
-                if platform_id in known:
-                    continue
-                rows.append(_row(platform_id, platform_id, client.hgetall(key)))
+            # ## 一次 pipeline 拿完（2026-12-09）
+            #
+            # 原来是「N 个平台各一次 hgetall + scan_iter + zrangebyscore +
+            # hvals」，15 个平台就是 18 次往返；按 1 ms/次算，一次快照光
+            # 网络就 18 ms。而这里读的全是互不依赖的键，没有任何理由串行。
+            #
+            # 现在：登记平台的 hgetall 全排进一条 pipeline，顺带把
+            # zrangebyscore + hvals 也塞进去 —— 1 次往返。
+            # 未登记平台必须等 SCAN 结果，所以在 SCAN 之后再补一条
+            # pipeline（通常为空，不产生额外往返）。
+            specs = _platform_ids()
+            pipe = client.pipeline(transaction=False)
+            for platform_id, _label in specs:
+                pipe.hgetall("%s%s:%s" % (PREFIX, day, platform_id))
             # redis-py 的 withscores 返回 `(member, score)`；别把 score 当 JSON。
-            for raw, _score in client.zrangebyscore(
-                    RECENT_KEY, since, "+inf", withscores=True, start=0, num=RECENT_MAX):
+            pipe.zrangebyscore(RECENT_KEY, since, "+inf", withscores=True,
+                               start=0, num=RECENT_MAX)
+            pipe.hvals(RUNNING_KEY)
+            answers = list(pipe.execute())
+            width = len(specs)
+            for (platform_id, label), data in zip(specs, answers[:width]):
+                rows.append(_row(platform_id, label, data or {}))
+            for entry in answers[width] or []:
+                raw = entry[0] if isinstance(entry, (tuple, list)) else entry
                 try:
                     recent.append(json.loads(raw))
                 except Exception:  # noqa: BLE001
                     continue
+            for raw in answers[width + 1] or []:
+                try:
+                    running.append(json.loads(raw))
+                except Exception:  # noqa: BLE001
+                    continue
+            # 未登记过的平台（历史 / 手写 platform）也展示，避免数据凭空消失
+            known = {row["platform"] for row in rows}
+            unknown = []
+            for key in client.scan_iter(match=PREFIX + day + ":*", count=100):
+                platform_id = key.rsplit(":", 1)[-1]
+                if platform_id not in known:
+                    unknown.append(key)
+            if unknown:
+                pipe = client.pipeline(transaction=False)
+                for key in unknown:
+                    pipe.hgetall(key)
+                for key, data in zip(unknown, pipe.execute()):
+                    platform_id = key.rsplit(":", 1)[-1]
+                    rows.append(_row(platform_id, platform_id, data or {}))
         except Exception:  # noqa: BLE001
             logger.debug("流量统计读 Redis 失败，回退内存", exc_info=True)
-            rows, recent = [], []
+            rows, recent, running = [], [], []
 
     if not rows and not recent:
         with _lock:
@@ -755,10 +787,15 @@ def _snapshot_now(window: int = 3600) -> dict:
     for row in rows:
         for field in totals:
             totals[field] += int(row.get(field) or 0)
-    # **把「进行中」的请求合并进来**（它们只存在 RUNNING_KEY 哈希里，
-    # 不占 RECENT_KEY）。放最前面，因为面板按时间倒序读，进行中的最新。
-    running: list[dict] = []
-    if client is not None:
+    # **把「进行中」的请求合并进来**。放最前面，因为面板按时间倒序读，
+    # 进行中的最新。Redis 侧已经在同一条 pipeline 里取到了；只有客户端
+    # 全都是内存态（没接 Redis）时才读内存表。
+    if client is None:
+        with _lock:
+            running = list(_memory_running.values())
+    elif not running:
+        # pipeline 失败（异常分支把 running 清空）时补一次，保持老行为：
+        # 最近记录读不到不代表「进行中」也读不到。
         try:
             for raw in client.hvals(RUNNING_KEY):
                 try:
@@ -767,9 +804,6 @@ def _snapshot_now(window: int = 3600) -> dict:
                     continue
         except Exception:  # noqa: BLE001
             logger.debug("读 running 失败", exc_info=True)
-    else:
-        with _lock:
-            running = list(_memory_running.values())
 
     # **清僵尸**：早该结束却还挂在 running 里的记录（进程被 kill、任务被取消、
     # 生成器没关……）会永久占着面板的「进行中」并虚增计数。这里就地清掉，

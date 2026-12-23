@@ -27,8 +27,8 @@ from __future__ import annotations
 import json
 import logging
 import math
-import os
 import threading
+import time
 import weakref
 from datetime import datetime, timedelta, timezone
 
@@ -56,13 +56,40 @@ INFLIGHT_SETTING_KEY = "xingchi:concurrency"
 # 并发槽（进程内）。MiraiHub 是单进程单 worker，进程内计数就是全局真相；
 # 重启归零可以接受 —— 槽只活在一次请求的生命周期内。
 _INFLIGHT: dict[int, int] = {}
+# 每个账号的在途租约时间戳，用于诊断和回收取消/异常路径遗留的槽位。
+_INFLIGHT_LEASE: dict[int, list[tuple[object, float]]] = {}
 #: 读-改-写必须原子：hold/release 会被多个线程（流式收尾、批处理）调用，
 #: 不加锁会丢计数 —— 槽漏放或漏占，单号并发上限就被绕过。
 _INFLIGHT_LOCK = threading.Lock()
 _INFLIGHT_REVISION = 0
 # 会话粘性：sessionKey -> (account_id, monotonic 时间)
 _STICKY: dict[str, tuple[int, float]] = {}
-_STICKY_TTL_S = 1800.0
+#: 同一会话在多长时间内继续落在同一个号上。
+#:
+#: 为什么从 30 分钟提到 2 小时（2026-12-09）：站点有**前缀缓存**，命中率取决于
+#: 「同一个 key + 同样的前缀」。粘性一过期就换号，缓存立刻归零（实测命中率
+#: 51% → 3%）。用户这边的会话经常停一小时以上再回来，30 分钟等于每次都冷启动。
+#:
+#: 换号不会因为这条变慢：号被冷却/余额耗尽时 `usable()` 会把它踢出候选，
+#: 粘性只是「还有得选时优先选原来那个」。
+_STICKY_TTL_S = 7200.0
+_STICKY_TTL_ENV = "XINGCHI_STICKY_TTL"
+
+
+def sticky_ttl() -> float:
+    """生效的粘性窗口（秒）。环境变量可覆盖，坏值退回默认。"""
+    import os as _os
+
+    raw = (_os.environ.get(_STICKY_TTL_ENV) or "").strip()
+    if not raw:
+        return _STICKY_TTL_S
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _STICKY_TTL_S
+    return value if 60.0 <= value <= 86400.0 else _STICKY_TTL_S
+
+
 _STICKY_MAX = 10000
 _STICKY_LOCK = threading.RLock()
 _STICKY_ACTIVE: dict[tuple[str, int], int] = {}
@@ -78,6 +105,11 @@ _ACCOUNT_IDENTITY_SEQUENCE = 0
 _BALANCE_UNAVAILABLE: set[int] = set()
 _BALANCE_PENDING: dict[int, set[int]] = {}
 _BALANCE_PENDING_SEQUENCE = 0
+# Explicit model-side depletion reports are counted per retired identity. The
+# first report closes admission immediately; deeper confirmation is deferred
+# until repeated independent evidence reaches the threshold.
+_BALANCE_FAILURE_STRIKES: dict[int, tuple[int, int]] = {}
+BALANCE_DEEP_CONFIRMATION_STRIKES = 2
 
 # Defaults apply only when no persisted value or environment override exists.
 BASE_INFLIGHT = 10
@@ -85,14 +117,7 @@ MAX_INFLIGHT = 10
 DEFAULT_ACCOUNT_INFLIGHT = MAX_INFLIGHT
 XINGCHI_BASE_INFLIGHT = "XINGCHI_BASE_INFLIGHT"
 XINGCHI_MAX_INFLIGHT = "XINGCHI_MAX_INFLIGHT"
-XINGCHI_CONCENTRATE = "XINGCHI_CONCENTRATE"
-XINGCHI_STICKY_INFLIGHT = "XINGCHI_STICKY_INFLIGHT"
-#: 同一会话的并发亲和上限：owner 已跑到这个路数，后续并行请求借号。
-#: 默认 1 = 同会话完全摊开（星驰上游无状态，网关每次还原全量历史，换号不改变语义）。
-STICKY_INFLIGHT_DEFAULT = 1
-XINGCHI_PRIMARY_ACCOUNT_ID = "XINGCHI_PRIMARY_ACCOUNT_ID"
 _base_cache: dict = {"value": None, "at": 0.0}
-_CONCENTRATE_FOCUS_ID: int | None = None
 
 
 #: 每个账号一把 RLock。**所有 auth_json 的读改写都必须拿它**：
@@ -146,7 +171,6 @@ _inflight_cache: dict = {"value": None, "at": 0.0}
 _INFLIGHT_CACHE_S = 5.0
 # Serialize settings and both cache publication paths.
 _CONCURRENCY_LOCK = threading.RLock()
-_CONCENTRATE_CACHE: dict = {"value": None, "primary": None, "at": 0.0}
 
 
 def _read_setting(db, key: str) -> dict:
@@ -253,17 +277,8 @@ def _concurrency_receipt(cfg: dict) -> dict:
                      "valid": value is not None, "value": value}
         selected[name] = fallback if value is None else value
     ceiling = selected["max_inflight"]
-    concentrate_cfg = True if "concentrate" not in cfg else bool(cfg.get("concentrate"))
-    raw_primary = cfg.get("primary_account_id")
-    try:
-        primary_cfg = int(raw_primary) if raw_primary is not None and int(raw_primary) > 0 else None
-    except (TypeError, ValueError):
-        primary_cfg = None
     return {
         **configured,
-        "concentrate": concentrate_enabled(cfg_override=concentrate_cfg),
-        "primary_account_id": primary_account_id(cfg_override=primary_cfg),
-        "focus_account_id": focus_account_id(),
         "configured": configured,
         "persisted": {name: cfg.get(name) for name in defaults},
         "account_effective": min(selected["account_inflight"], ceiling),
@@ -294,26 +309,15 @@ def configured_concurrency() -> dict:
 
 
 def set_configured_concurrency(*, base_inflight: int | None = None,
-                               account_inflight: int | None = None,
-                               concentrate: bool | None = None,
-                               primary_account_id: int | None = None,
-                               clear_primary: bool = False) -> dict:
+                               account_inflight: int | None = None) -> dict:
     """只合入本次提供的字段；HTTP 字段已按原模型转换并限制为 1..50。"""
-    changes: dict = {name: value for name, value in (
+    changes = {name: value for name, value in (
         ("base_inflight", base_inflight), ("account_inflight", account_inflight)
     ) if value is not None}
-    if any(type(value) is not int or not 1 <= value <= 50 for value in changes.values()):
-        raise ValueError("并发配置必须是 1 到 50 的整数")
-    if concentrate is not None:
-        changes["concentrate"] = bool(concentrate)
-    if clear_primary:
-        changes["primary_account_id"] = None
-    elif primary_account_id is not None:
-        if type(primary_account_id) is not int or primary_account_id < 1:
-            raise ValueError("primary_account_id 必须是正整数")
-        changes["primary_account_id"] = primary_account_id
     if not changes:
         raise ValueError("至少提供一个并发配置字段")
+    if any(type(value) is not int or not 1 <= value <= 50 for value in changes.values()):
+        raise ValueError("并发配置必须是 1 到 50 的整数")
     return _write_configured_concurrency(changes)
 
 
@@ -329,7 +333,6 @@ def _write_configured_concurrency(changes: dict) -> dict:
             _write_setting(db, INFLIGHT_SETTING_KEY, cfg)
             _inflight_cache.update(value=None, at=0.0)
             _base_cache.update(value=None, at=0.0)
-            _CONCENTRATE_CACHE.update(value=None, primary=None, at=0.0)
             return _concurrency_receipt(cfg)
         finally:
             db.close()
@@ -386,6 +389,52 @@ def inflight_of(account_id: int) -> int:
         return _INFLIGHT.get(account_id, 0)
 
 
+def inflight_age_s(account_id: int) -> float:
+    """返回该账号最老在途租约年龄；没有租约时返回 0。"""
+    now = time.monotonic()
+    with _INFLIGHT_LOCK:
+        leases = _INFLIGHT_LEASE.get(account_id) or []
+        stamps = [lease[1] if isinstance(lease, tuple) and len(lease) == 2 else lease
+                  for lease in leases]
+        return max(0.0, now - min(stamps)) if stamps else 0.0
+
+
+def reap_stale_inflight(max_age_s: float = 15 * 60) -> list[tuple[int, float]]:
+    """回收超过上限的在途租约，返回 (account_id, age_seconds)。"""
+    try:
+        limit = float(max_age_s)
+    except (TypeError, ValueError, OverflowError):
+        limit = 15 * 60.0
+    limit = max(1.0, limit)
+    now = time.monotonic()
+    dropped: list[tuple[int, float]] = []
+    global _INFLIGHT_REVISION
+    with _INFLIGHT_LOCK:
+        for account_id, leases in list(_INFLIGHT_LEASE.items()):
+            fresh = []
+            for lease in leases:
+                if isinstance(lease, tuple) and len(lease) == 2:
+                    token, stamp = lease
+                else:  # accept legacy/test counters that stored timestamps only
+                    token, stamp = None, lease
+                age = max(0.0, now - stamp)
+                if age > limit:
+                    dropped.append((account_id, age))
+                else:
+                    fresh.append((token, stamp))
+            if fresh:
+                _INFLIGHT_LEASE[account_id] = fresh
+                _INFLIGHT[account_id] = len(fresh)
+            else:
+                _INFLIGHT_LEASE.pop(account_id, None)
+                _INFLIGHT.pop(account_id, None)
+        if dropped:
+            _INFLIGHT_REVISION += len(dropped)
+    if dropped:
+        INFLIGHT_EVENTS.notify()
+    return dropped
+
+
 def inflight_snapshot() -> dict:
     """Copy the process-local sparse counts and revision atomically."""
     with _INFLIGHT_LOCK:
@@ -393,28 +442,49 @@ def inflight_snapshot() -> dict:
                 "counts": {str(aid): int(n) for aid, n in _INFLIGHT.items() if n > 0}}
 
 
-def hold(account_id: int) -> int:
-    """占用一个并发槽，返回占用后的在途数。"""
+def hold_with_token(account_id: int) -> tuple[int, object]:
+    """占用一个槽并返回不可复用的租约 token。"""
     global _INFLIGHT_REVISION
+    token = object()
     with _INFLIGHT_LOCK:
         n = _INFLIGHT.get(account_id, 0) + 1
         _INFLIGHT[account_id] = n
+        _INFLIGHT_LEASE.setdefault(account_id, []).append((token, time.monotonic()))
         _INFLIGHT_REVISION += 1
     INFLIGHT_EVENTS.notify()
-    return n
+    return n, token
 
 
-def release(account_id: int) -> None:
+def hold(account_id: int) -> int:
+    """占用一个并发槽，返回占用后的在途数（兼容计数接口）。"""
+    return hold_with_token(account_id)[0]
+
+
+def release(account_id: int, token: object | None = None) -> None:
     global _INFLIGHT_REVISION
     with _INFLIGHT_LOCK:
         current = _INFLIGHT.get(account_id, 0)
         if current <= 0:
             return
+        leases = _INFLIGHT_LEASE.get(account_id) or []
+        if token is None:
+            if not leases:
+                return
+            leases.pop(0)
+        else:
+            index = next((i for i, (lease_token, _stamp) in enumerate(leases)
+                          if lease_token is token), None)
+            # A reaped lease may finish later. It must not release a newer slot.
+            if index is None:
+                return
+            leases.pop(index)
         n = current - 1
         if n <= 0:
             _INFLIGHT.pop(account_id, None)
+            _INFLIGHT_LEASE.pop(account_id, None)
         else:
             _INFLIGHT[account_id] = n
+            _INFLIGHT_LEASE[account_id] = leases
         _INFLIGHT_REVISION += 1
     INFLIGHT_EVENTS.notify()
 
@@ -434,7 +504,7 @@ def sticky_set(key: str, account_id: int) -> None:
             # 先清过期项；仍满就丢最旧的一项，保证有界。
             now = time.monotonic()
             expired = [k for k, (_a, ts) in _STICKY.items()
-                       if now - ts > _STICKY_TTL_S]
+                       if now - ts > sticky_ttl()]
             for k in expired:
                 _STICKY.pop(k, None)
             if len(_STICKY) >= _STICKY_MAX:
@@ -466,7 +536,8 @@ def account_identity_of(account_id: int) -> int:
         return _ACCOUNT_IDENTITIES.get(account_lock(account_id), 0)
 
 
-def queue_balance_hint_if_current(account_id: int, expected_identity: int, queue_hint) -> bool:
+def queue_balance_hint_if_current(account_id: int, expected_identity: int, queue_hint,
+                                  *, minimum_failure_strikes: int = 0) -> bool:
     """Atomically validate and call only a prepared, nonblocking queue hint.
 
     The caller must resolve the metadata-only enqueue entry before this call.
@@ -475,6 +546,10 @@ def queue_balance_hint_if_current(account_id: int, expected_identity: int, queue
     with _STICKY_LOCK:
         if (type(expected_identity) is not int or expected_identity < 0
                 or account_identity_of(account_id) != expected_identity):
+            return False
+        if (minimum_failure_strikes > 0
+                and balance_failure_strikes(account_id, expected_identity=expected_identity)
+                < minimum_failure_strikes):
             return False
         queue_hint(account_id)
         return True
@@ -488,15 +563,14 @@ def _retire_identity_locked(account_id: int) -> int:
     and let a test-visible drop run outside the batch order. Callers that do
     not own the lock must use `retire_account_identity`.
     """
-    global _ACCOUNT_IDENTITY_SEQUENCE, _CONCENTRATE_FOCUS_ID
+    global _ACCOUNT_IDENTITY_SEQUENCE
     with _STICKY_LOCK:
         _ACCOUNT_IDENTITY_SEQUENCE += 1
         identity = _ACCOUNT_IDENTITY_SEQUENCE
         _ACCOUNT_IDENTITIES[account_lock(account_id)] = identity
         _BALANCE_PENDING.pop(account_id, None)
         _BALANCE_UNAVAILABLE.discard(account_id)
-        if _CONCENTRATE_FOCUS_ID == account_id:
-            _CONCENTRATE_FOCUS_ID = None
+        _BALANCE_FAILURE_STRIKES.pop(account_id, None)
         sticky_drop_account(account_id)
         return identity
 
@@ -508,16 +582,46 @@ def retire_account_identity(account_id: int) -> int:
 
 
 def begin_balance_unavailable(account_id: int, *, expected_identity: int | None = None) -> int | None:
-    """Gate admission immediately without waiting for an account writer."""
+    """Gate immediately and record a strike for this account identity."""
     global _BALANCE_PENDING_SEQUENCE
     with _STICKY_LOCK:
         if expected_identity is not None and (type(expected_identity) is not int or expected_identity < 0
                 or account_identity_of(account_id) != expected_identity):
             return None
+        identity = account_identity_of(account_id)
+        old_identity, count = _BALANCE_FAILURE_STRIKES.get(account_id, (identity, 0))
+        if old_identity != identity:
+            count = 0
+        _BALANCE_FAILURE_STRIKES[account_id] = (identity, count + 1)
         _BALANCE_PENDING_SEQUENCE += 1
         token = _BALANCE_PENDING_SEQUENCE
         _BALANCE_PENDING.setdefault(account_id, set()).add(token)
         return token
+
+
+def balance_failure_strikes(account_id: int, *, expected_identity: int | None = None) -> int:
+    """Return strikes only for the current account identity."""
+    with _STICKY_LOCK:
+        identity = account_identity_of(account_id)
+        if (expected_identity is not None
+                and (type(expected_identity) is not int or expected_identity < 0
+                     or identity != expected_identity)):
+            return 0
+        strike_identity, count = _BALANCE_FAILURE_STRIKES.get(account_id, (identity, 0))
+        return count if strike_identity == identity else 0
+
+
+def clear_balance_failure_strikes(account_id: int, *, expected_identity: int) -> bool:
+    """Clear only the current identity's strikes after a valid success terminal."""
+    with account_lock(account_id):
+        with _STICKY_LOCK:
+            if (type(expected_identity) is not int or expected_identity < 0
+                    or account_identity_of(account_id) != expected_identity):
+                return False
+            current = _BALANCE_FAILURE_STRIKES.get(account_id)
+            if current is not None and current[0] == expected_identity:
+                _BALANCE_FAILURE_STRIKES.pop(account_id, None)
+            return True
 
 
 def balance_unavailable(account_id: int) -> bool:
@@ -532,7 +636,6 @@ def note_balance_unavailable(account_id: int, *, pending_token: int | None = Non
     Every distinct failure advances the generation, including when already
     unavailable, so a refresh opened before that failure cannot restore it.
     """
-    global _CONCENTRATE_FOCUS_ID
     with account_lock(account_id):
         with _STICKY_LOCK:
             if expected_identity is not None and (type(expected_identity) is not int or expected_identity < 0
@@ -542,8 +645,6 @@ def note_balance_unavailable(account_id: int, *, pending_token: int | None = Non
             if pending_token is not None and (not pending or pending_token not in pending):
                 return False
             _BALANCE_UNAVAILABLE.add(account_id)
-            if _CONCENTRATE_FOCUS_ID == account_id:
-                _CONCENTRATE_FOCUS_ID = None
             sticky_drop_account(account_id)
             if pending_token is not None:
                 pending.remove(pending_token)
@@ -611,131 +712,6 @@ def usable(db, key=None) -> list[Account]:
             if inflight_of(acc.id) < hard_cap(acc)]
 
 
-def has_eligible_accounts(db, *, exclude: set[int] | None = None, key=None) -> bool:
-    """True when at least one active, non-cooled, funded account exists (even if busy at hard_cap)."""
-    excluded = exclude or set()
-    return any(acc.id not in excluded for acc in _eligible(db, key=key))
-
-
-def _load_concentrate_settings() -> tuple[bool, int | None]:
-    import time
-
-    with _CONCURRENCY_LOCK:
-        if (_CONCENTRATE_CACHE["value"] is not None
-                and time.monotonic() - _CONCENTRATE_CACHE["at"] < _INFLIGHT_CACHE_S):
-            return bool(_CONCENTRATE_CACHE["value"]), _CONCENTRATE_CACHE["primary"]
-        concentrate_val = True
-        primary_val = None
-        try:
-            from admin.db import SessionLocal
-
-            db = SessionLocal()
-            try:
-                cfg = _read_setting(db, INFLIGHT_SETTING_KEY)
-                if "concentrate" in cfg:
-                    concentrate_val = bool(cfg.get("concentrate"))
-                raw_primary = cfg.get("primary_account_id")
-                if raw_primary is not None and int(raw_primary) > 0:
-                    primary_val = int(raw_primary)
-            finally:
-                db.close()
-        except Exception:  # noqa: BLE001
-            pass
-        _CONCENTRATE_CACHE.update(value=concentrate_val, primary=primary_val, at=time.monotonic())
-        return concentrate_val, primary_val
-
-
-def sticky_inflight_limit() -> int:
-    """同一会话允许压在同一个号上的并发路数（默认 1 = 完全分散）。
-
-    为什么要这道闸：会话亲和本意是「同一段对话别乱换号」，但原来的判据是
-    「owner 没到 hard_cap 就直接复用」，而 hard_cap 默认就是上游的单号并发上限
-    （10）。于是同一会话的并行请求会一路堆到 10 路，正好顶死上游限额，
-    表现为上游流内 rate_limit_exceeded —— 号池里还有几十个号一个没用上。
-
-    星驰上游是无状态的（网关每次把 stateful 历史还原成全量 input 再发），
-    同会话换号不改变语义，所以这里按「水位」而不是「硬上限」复用：
-    超过这个路数就借号，借号不迁移原绑定。
-    """
-    import os
-
-    raw = (os.environ.get(XINGCHI_STICKY_INFLIGHT) or "").strip()
-    if raw:
-        try:
-            return max(1, int(raw))
-        except (TypeError, ValueError):
-            pass
-    return STICKY_INFLIGHT_DEFAULT
-
-
-def concentrate_enabled(*, cfg_override: bool | None = None) -> bool:
-    """Whether pack-first single-account concentration is active (default True)."""
-    import os
-
-    raw = (os.environ.get(XINGCHI_CONCENTRATE) or "").strip().lower()
-    if raw in ("0", "false", "no", "off"):
-        return False
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if cfg_override is not None:
-        return bool(cfg_override)
-    return _load_concentrate_settings()[0]
-
-
-def primary_account_id(*, cfg_override: int | None = None) -> int | None:
-    """Optional explicitly pinned primary account ID (env or concurrency setting)."""
-    import os
-
-    raw = (os.environ.get(XINGCHI_PRIMARY_ACCOUNT_ID) or "").strip()
-    if raw:
-        try:
-            val = int(raw)
-            if val > 0:
-                return val
-        except (TypeError, ValueError):
-            pass
-    if cfg_override is not None:
-        return cfg_override if cfg_override > 0 else None
-    return _load_concentrate_settings()[1]
-
-
-def focus_account_id() -> int | None:
-    with _STICKY_LOCK:
-        return _CONCENTRATE_FOCUS_ID
-
-
-def set_focus_account(account_id: int | None) -> None:
-    global _CONCENTRATE_FOCUS_ID
-    with _STICKY_LOCK:
-        _CONCENTRATE_FOCUS_ID = int(account_id) if account_id else None
-
-
-def clear_focus_if(account_id: int) -> None:
-    global _CONCENTRATE_FOCUS_ID
-    with _STICKY_LOCK:
-        if _CONCENTRATE_FOCUS_ID == account_id:
-            _CONCENTRATE_FOCUS_ID = None
-
-
-def ensure_focus_account(db, selected: Account) -> None:
-    """Promote selected account as focus when none is active or current focus is globally unusable."""
-    if not concentrate_enabled():
-        return
-    pinned = primary_account_id()
-    if pinned is not None:
-        set_focus_account(pinned)
-        return
-    cur = focus_account_id()
-    if cur == selected.id:
-        return
-    if cur is None:
-        set_focus_account(selected.id)
-        return
-    cur_acc = next((a for a in list_accounts(db, key=None) if a.id == cur), None)
-    if cur_acc is None or not _focus_viable(cur_acc):
-        set_focus_account(selected.id)
-
-
 def pick(db, *, exclude: set[int] | None = None, session_key: str = "",
          key=None, selection_state: dict | None = None, reuse_owner: bool = True) -> Account | None:
     """选号：上下文接续可复用绑定，新分配按余额和动态水位排序。
@@ -785,60 +761,29 @@ def pick(db, *, exclude: set[int] | None = None, session_key: str = "",
     sticky_id = binding_token[0] if binding_token is not None and reuse_owner else None
     if not reuse_owner and selection_state is not None:
         selection_state.update(selection_reason="cold", owner_account_id=None)
-    # 水位提前算：会话亲和的复用判据要用它，而不是 hard_cap。
+    if sticky_id is not None:
+        bound = next((a for a in cands if a.id == sticky_id), None)
+        if bound is not None:
+            if selection_state is not None:
+                selection_state.update(selection_reason="sticky_owner",
+                                       selected_account_id=bound.id)
+            return bound
+        if selection_state is not None:
+            borrowed = any(a.id == sticky_id for a in eligible)
+            selection_state.update(borrowed=borrowed,
+                                   selection_reason=("borrow_hard_full" if borrowed
+                                                     else "owner_invalid"))
     target = dynamic_target(cands)
     if target <= 0:
         if selection_state is not None:
             selection_state["selection_reason"] = "no_capacity"
         return None
-    if sticky_id is not None:
-        bound = next((a for a in cands if a.id == sticky_id), None)
-        if bound is not None:
-            # 复用绑定号的判据是「已经压在它上面的路数 < 亲和上限」，不是
-            # 「没到硬上限」。hard_cap 默认等于上游单号并发上限（10），
-            # 用它当判据等于允许同一会话把单号铺满，正好撞上游的限额 ——
-            # 号池里其余几十个号一个不参与。亲和只保证「不随随便便换号」，
-            # 并发该摊还是要摊：星驰上游无状态，换号不影响语义。
-            bound_cap = min(max(1, target), hard_cap(bound), sticky_inflight_limit())
-            if inflight_of(bound.id) < bound_cap:
-                if selection_state is not None:
-                    selection_state.update(selection_reason="sticky_owner",
-                                           selected_account_id=bound.id)
-                return bound
-            if selection_state is not None:
-                # 借号：保留 owner 绑定（不迁移），只是这一路去别的号跑。
-                selection_state.update(borrowed=True,
-                                       selection_reason="borrow_sticky_busy")
-            # 「借号」必须是**别的**号。只把 owner 排在后面是不够的：
-            # 水位 target 是整池口径（默认 10），owner 只跑了 1 路时仍然
-            # 「有容量」，concentrate 排序又会把它拉回第一位 —— 实测借号
-            # 分支走了，选出来还是 owner。这里直接把它摘出候选。
-            cands = [a for a in cands if a.id != sticky_id]
-            if not cands:
-                if selection_state is not None:
-                    selection_state["selection_reason"] = "no_capacity"
-                return None
-            # 候选变了，水位要按新集合重算，否则溢出判据还按旧池算。
-            target = dynamic_target(cands)
-            if target <= 0:
-                if selection_state is not None:
-                    selection_state["selection_reason"] = "no_capacity"
-                return None
-        elif selection_state is not None:
-            borrowed = any(a.id == sticky_id for a in eligible)
-            selection_state.update(borrowed=borrowed,
-                                   selection_reason=("borrow_hard_full" if borrowed
-                                                     else "owner_invalid"))
     ready = [a for a in cands if inflight_of(a.id) < min(target, hard_cap(a))]
     if not ready:
         if selection_state is not None:
             selection_state["selection_reason"] = "no_capacity"
         return None
-    if concentrate_enabled():
-        focus_id = primary_account_id() or focus_account_id()
-        ready.sort(key=lambda acc: _concentrate_rank(acc, focus_id))
-    else:
-        ready.sort(key=_pick_rank)
+    ready.sort(key=_pick_rank)
     if selection_state is not None:
         selection_state["selected_account_id"] = ready[0].id
     return ready[0]
@@ -883,7 +828,6 @@ def reactivate(db, acc: Account) -> Account:
 
 
 def reset_all_rounds(db) -> int:
-    global _CONCENTRATE_FOCUS_ID
     n = 0
     for acc in list_accounts(db):
         info = _load(acc)
@@ -893,42 +837,34 @@ def reset_all_rounds(db) -> int:
             n += 1
     with _STICKY_LOCK:
         _STICKY.clear()
-        _CONCENTRATE_FOCUS_ID = None
     return n
 
 
-def cooldown_seconds(db, acc: Account, seconds: float, reason: str = "", *,
-                     drop_sticky: bool = True, clear_focus: bool = False) -> None:
-    acc.cool_until = _now() + timedelta(seconds=max(0.5, float(seconds)))
+def cooldown(db, acc: Account, minutes: int, reason: str = "") -> None:
+    acc.cool_until = _now() + timedelta(minutes=max(1, minutes))
     acc.cool_kind = "soft_rate"
     acc.last_err_at = _now()
     acc.last_err_msg = (reason or "")[:250]
     db.add(acc)
     db.commit()
-    if drop_sticky:
-        sticky_drop_account(acc.id)
-    if clear_focus:
-        clear_focus_if(acc.id)
+    sticky_drop_account(acc.id)
 
 
-def cooldown(db, acc: Account, minutes: int, reason: str = "") -> None:
-    cooldown_seconds(db, acc, max(1, minutes) * 60, reason,
-                     drop_sticky=True, clear_focus=True)
-
-
-def disable_banned(db, acc: Account, reason: str = "") -> None:
-    """Mark an upstream-banned account disabled and retire its process-local identity."""
-    with account_lock(acc.id):
-        fresh = _fresh(db, acc)
-        fresh.status = "disabled"
-        fresh.last_err_at = _now()
-        fresh.last_err_msg = (reason or "USER_INACTIVE 站点已禁用该账号")[:250]
-        info = _load(fresh)
-        info["site_status"] = "banned"
-        fresh.auth_json = json.dumps(info, ensure_ascii=False)
-        db.add(fresh)
-        db.commit()
-        _retire_identity_locked(fresh.id)
+def cooldown_seconds(db, acc: Account, seconds: float, reason: str = "") -> int:
+    """Apply a bounded second-grained soft cooldown and return its duration."""
+    try:
+        value = float(seconds)
+    except (TypeError, ValueError, OverflowError):
+        value = 1.0
+    value = max(0.0, min(600.0, value))
+    acc.cool_until = _now() + timedelta(seconds=value)
+    acc.cool_kind = "soft_rate"
+    acc.last_err_at = _now()
+    acc.last_err_msg = (reason or "")[:250]
+    db.add(acc)
+    db.commit()
+    sticky_drop_account(acc.id)
+    return int(value)
 
 
 def kill(db, acc: Account, reason: str = "") -> None:
@@ -937,7 +873,6 @@ def kill(db, acc: Account, reason: str = "") -> None:
     db.add(acc)
     db.commit()
     sticky_drop_account(acc.id)
-    clear_focus_if(acc.id)
 
 
 class _ImportRecordError(ValueError):
@@ -1265,7 +1200,7 @@ def _sticky_token(key: str) -> tuple[int, float] | None:
         if hit is None:
             return None
         acc_id, ts = hit
-        if (time.monotonic() - ts > _STICKY_TTL_S
+        if (time.monotonic() - ts > sticky_ttl()
                 and not _STICKY_ACTIVE.get((key, acc_id), 0)):
             _STICKY.pop(key, None)
             return None
@@ -1369,31 +1304,12 @@ def _epoch(value) -> float:
         return 0.0
 
 def _pick_rank(acc: Account) -> tuple:
-    """新分配排序键：**最空优先** → 余额降序 → 最久没被选 → id。
-
-    首键为什么是 in-flight 而不是余额：星驰上游限的是**单号并发**，而余额在
-    一个批次里基本不动，只看余额会让所有请求一路压在余额最高的那个号上 ——
-    号池里其它号一个不参与，撞上游限额就报 rate_limit_exceeded。
-    最空优先让负载在整池摊平；余额作次级，余额高的仍会被优先消耗。
-    """
+    """新分配排序键：先铺开低负载账号，再按余额和新鲜度排序。"""
     return (
         inflight_of(acc.id),
         -balance_of(acc),
         _epoch(getattr(acc, "last_picked_at", None)),
         int(acc.id or 0),
-    )
-
-
-def _concentrate_rank(acc: Account, focus_id: int | None) -> tuple:
-    """Pack-first ranking: keep concentrating consumption on focus account, then pack spillover."""
-    aid = int(acc.id or 0)
-    is_focus = 0 if (focus_id is not None and aid == focus_id) else 1
-    return (
-        is_focus,
-        -balance_of(acc),
-        -inflight_of(aid),
-        _epoch(getattr(acc, "last_picked_at", None)),
-        aid,
     )
 
 def dynamic_target(accounts) -> int:
@@ -1431,20 +1347,6 @@ def dynamic_target(accounts) -> int:
     return min(ceiling, low + 1)
 
 
-def _focus_viable(acc: Account) -> bool:
-    """True if account can remain the concentration focus across brief cooldowns/cap bursts."""
-    if acc.status != "active":
-        return False
-    if acc.max_in_flight is not None and acc.max_in_flight < 0:
-        return False
-    if not _load(acc).get("key"):
-        return False
-    if balance_unavailable(acc.id):
-        return False
-    balance = known_balance_of(acc)
-    return balance is None or balance > 0
-
-
 def _dispatch_eligible(acc: Account, now: datetime) -> bool:
     if acc.status != "active":
         return False
@@ -1477,6 +1379,54 @@ def _eligible(db, key=None) -> list[Account]:
     """当前 Key 可用的健康账号；未知余额不等于已确认耗尽。"""
     now = _now()
     return [acc for acc in list_accounts(db, key=key) if _dispatch_eligible(acc, now)]
+
+
+def _exclusion_reason(acc: Account, *, now: datetime | None = None,
+                      limit: int | None = None) -> str:
+    """Explain why one account is absent from the dispatch candidate set."""
+    now = now or _now()
+    if getattr(acc, "status", "") != "active":
+        return "状态不是 active"
+    if getattr(acc, "cool_until", None) and acc.cool_until > now:
+        return "冷却中（还剩 %.0f 秒）" % max(0.0, (acc.cool_until - now).total_seconds())
+    if getattr(acc, "breaker_until", None) and acc.breaker_until > now:
+        return "熔断中（还剩 %.0f 秒）" % max(0.0, (acc.breaker_until - now).total_seconds())
+    if not _load(acc).get("key"):
+        return "还没有 API Key（注册后没建成功，去「补建 API Key」）"
+    if balance_unavailable(getattr(acc, "id", 0)):
+        return "余额已确认不可用"
+    info = _load(acc)
+    try:
+        if limit is not None and int(info.get("round_used") or 0) >= int(limit):
+            return "本轮轮次用完了（%s/%s）" % (int(info.get("round_used") or 0), int(limit))
+    except (TypeError, ValueError):
+        pass
+    cap = hard_cap(acc)
+    current = inflight_of(getattr(acc, "id", 0))
+    if current >= cap:
+        return "并发槽满（%d/%d，最久已占 %.0f 秒）" % (
+            current, cap, inflight_age_s(getattr(acc, "id", 0)))
+    known = known_balance_of(acc)
+    if known is not None and known <= 0:
+        return "余额已用尽（%.2f）" % known
+    return ""
+
+
+def pool_report(db, key=None) -> dict:
+    """Return bounded per-account eligibility diagnostics for admin/API use."""
+    accounts = list_accounts(db, key=key)
+    limit = round_limit()
+    items = []
+    for acc in accounts:
+        reason = _exclusion_reason(acc, now=_now(), limit=limit)
+        items.append({"id": acc.id, "usable": not bool(reason),
+                      "blocked_by": reason, "inflight": inflight_of(acc.id),
+                      "inflight_age_s": round(inflight_age_s(acc.id), 1)})
+    return {"total": len(accounts),
+            "usable": sum(1 for item in items if item["usable"]),
+            "inflight_total": sum(item["inflight"] for item in items),
+            "inflight_cap": sum(hard_cap(acc) for acc in accounts),
+            "round_limit": limit, "items": items}
 # ---------------------------------------------------------------------------
 # 边封边蹬（自动补号）
 # ---------------------------------------------------------------------------
@@ -1545,96 +1495,30 @@ def touch_autofill_register_at(db) -> None:
     _write_setting(db, AUTOFILL_SETTING_KEY, cfg)
 
 
-def _probe_real_request_enabled() -> bool:
-    """真实请求探活开关，默认开。"""
-    raw = (os.environ.get("XINGCHI_PROBE_REAL_REQUEST") or "").strip().lower()
-    return raw not in {"0", "false", "off", "no"}
-
-
-def _classify_probe_error(text: str) -> str:
-    """把上游错误归类成补号逻辑认得的标签。"""
-    low = text.lower()
-    if "USER_INACTIVE" in text or "account is not active" in low:
-        return "inactive"
-    if "session_turn_limit" in low or "已回复" in text:
-        # 会话轮次上限与号无关，账号本身是活的
-        return "ok"
-    if "not supported" in low and "model" in low:
-        return "model_unsupported"
-    if "余额" in text or "insufficient" in low or "quota" in low:
-        return "no_balance"
-    if "401" in text or "unauthorized" in low:
-        return "inactive"
-    if "403" in text:
-        return "forbidden"
-    return f"error:{text[:60]}"
-
-
 def probe_usability(db, *, timeout: float = 12.0, workers: int = 3) -> dict:
-    """真实探活：拿每个 active 号的 key 打上游，确认它**真能出活**。
-
-    为什么不能只打 `/v1/models`（2026-12-14 实测）：
-    `/v1/models` 只要 key 没被停用就回 200，但**不代表这个号能发请求**。
-    实测 40 个号：`/v1/models` 全部 200，而用固定模型 `gpt-6.1-sol` 打真实
-    `/v1/responses` 全部 404「Model is not supported」—— 这些号的分组只支持
-    `gpt-6.3-astra`。旧探测把这种号算作存活，补号逻辑永远不会触发。
-
-    所以现在分两步：
-      1. `/v1/models` 拿这个 key **实际支持**的模型（拿不到就是 key 废了）；
-      2. 用那个模型发一条最小真实请求，'hi' 一个字，stream 起来就关。
+    """真实探活：拿每个 active 号的 key 打一次上游 `/v1/models`。
 
     `usable()` 只看 DB 字段（status / cool_until / round_used / inflight）——
     账号被上游标成 `USER_INACTIVE` 时它**依然算可用**。补号判断必须用这个函数，
     否则号全废了池子还显示「满员」，永远不会触发补号。
-
-    只在批量探活时跑（手动/定时触发），**不在每个业务请求前多打一跳**。
     """
     from concurrent.futures import ThreadPoolExecutor
 
     from admin.platform.xingchi.core import client as xclient
 
     accs = [a for a in list_accounts(db) if a.status == "active"]
-    use_real = _probe_real_request_enabled()
 
     def _one(acc):
         info = _load(acc)
         key = info.get("key") or ""
         if not key:
             return acc.id, "no_key"
-        # 第一步：拿这个 key 实际支持的模型
         try:
-            models = xclient.list_models(key, timeout=timeout)
-        except Exception as exc:  # noqa: BLE001
-            return acc.id, _classify_probe_error(str(exc))
-        if not use_real:
-            return acc.id, "ok"
-        model = str((models[0] or {}).get("id") or "") if models else ""
-        if not model:
-            return acc.id, "no_model"
-        # 第二步：用它自己的模型发一条最小真实请求
-        try:
-            resp = xclient.open_stream("/v1/responses", {
-                "model": model,
-                "input": [{"role": "user",
-                           "content": [{"type": "input_text", "text": "hi"}]}],
-                "stream": True, "store": False,
-                "tools": [], "tool_choice": "auto",
-            }, key)
-            try:
-                for _ in range(12):
-                    line = resp.readline()
-                    if not line:
-                        break
-                    if b"response.created" in line or b"response.failed" in line:
-                        break
-            finally:
-                try:
-                    resp.close()
-                except Exception:  # noqa: BLE001
-                    pass
+            xclient.list_models(key, timeout=timeout)
             return acc.id, "ok"
         except Exception as exc:  # noqa: BLE001
-            return acc.id, _classify_probe_error(str(exc))
+            text = str(exc)
+            return acc.id, "inactive" if "USER_INACTIVE" in text else f"error:{text[:60]}"
 
     if not accs:
         return {"total": 0, "usable": 0, "inactive": 0, "details": {},

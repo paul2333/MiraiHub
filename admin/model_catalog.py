@@ -22,9 +22,17 @@ def get_models(auth_json, backend_url, fetch):
             _cache.move_to_end(key)
             return cached[1]
     rows = fetch()
-    if not rows:
+    if rows is None:
+        # 拿不到（上游失败/无凭证）：**不缓存**，下次必须重试。
         return rows
     with _lock:
+        # 空列表是**有效结果**（这个后端确实没有模型），必须缓存。
+        #
+        # 原来的写法是 `if not rows: return rows` —— 于是「合法的空目录」
+        # 等于「永不缓存」，每个请求都要重查一次库/上游（实测 292 µs/次，
+        # 且是串行 SQL）。空目录很常见：新建的 Key 还没同步模型清单、
+        # 某个后端临时下架全部模型。区分「空」与「没加载」靠的不是真假值，
+        # 而是这个 `_cache` 里到底有没有这条 key。
         _cache[key] = (time.monotonic() + TTL_SECONDS, rows)
         _cache.move_to_end(key)
         while len(_cache) > _CACHE_MAX:

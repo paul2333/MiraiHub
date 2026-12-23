@@ -168,40 +168,23 @@ def _fail(exc: client.UpstreamError) -> JSONResponse:
                        str(getattr(exc, "detail", ""))[:600])
     except Exception:  # noqa: BLE001
         pass
-    # ---- 额度耗尽：**不要**把上游的 400 + 业务码原样透传 ----
-    #
-    # 上游对积分耗尽是 `HTTP 400 + {"code": 1000007, "msg": "积分余额不足"}`。
-    # 直接透传有两个问题：
-    #   1. 客户端看到的是 400「请求有错」，会去改请求体，而真正的解法是
-    #      换平台 / 换模型（这个平台的积分没了，换号也没用）；
-    #   2. 401/400 这类状态还会触发客户端自己的重试风暴。
-    #
-    # 所以统一表达成 402 + `quota_exhausted`，并带 `scope` 说明到底是谁的额度：
-    #   scope=platform:<平台名>  上游平台积分耗尽（换号无效，应该换平台/换模型）
-    #   scope=account            账号级额度耗尽
+    # 额度耗尽也保留上游状态 / code / message；scope 与建议放 gateway_hint。
     if getattr(exc, "kind", "") == "quota":
         scope = str(getattr(exc, "quota_scope", "") or "") or "account"
-        detail = {"type": "quota_exhausted", "code": "quota_exhausted",
-                  "message": exc.message, "scope": scope}
+        extra = {"scope": scope}
         if scope.startswith("platform:"):
-            detail["platform"] = scope.split(":", 1)[1]
-            detail["message"] = (
-                "上游平台 %s 的积分已耗尽（换号无效，请改用其它平台或模型）"
-                % detail["platform"])
+            extra["platform"] = scope.split(":", 1)[1]
+            hint = ("上游平台 %s 的积分已耗尽，换号无效；请改用其它平台或模型。"
+                    % extra["platform"])
         else:
-            detail["message"] = "账号额度已耗尽（%s）" % PUBLIC
-        # 上游业务码保留在单独字段里，供排障对齐（不作为对外 code）。
+            hint = "小浣熊账号额度已耗尽。"
+        # 上游业务码同时保留在 upstream_code，兼容按旧字段排障的调用方。
         if exc.code not in (None, "") and not isinstance(exc.code, bool):
-            detail["upstream_code"] = exc.code
-        return JSONResponse({"error": detail}, status_code=402)
+            extra["upstream_code"] = exc.code
+        return shared.upstream_error_response(
+            exc, platform=PUBLIC, hint=hint, extra=extra)
 
-    status = exc.status or 502
-    if status < 400 or status > 599:
-        status = 502
-    return JSONResponse(
-        {"error": {"type": exc.kind, "code": exc.code or "upstream_error",
-                   "message": exc.message}},
-        status_code=status)
+    return shared.upstream_error_response(exc, platform=PUBLIC)
 
 
 async def _body_of(request) -> dict:
@@ -328,6 +311,20 @@ def normalize_messages(raw) -> list[dict]:
 def prepare_body(body: dict) -> dict:
     """请求体预处理：角色归一 + 补齐参数。
 
+    ## 为什么必须把 `reasoning_effort` 翻译成 `raccoon_thinking_level`
+
+    小浣熊的思考开关**不是** OpenAI 的 `reasoning_effort`，而是它自己的
+    五档私有字段 `raccoon_thinking_level`（`off` / `level_1` … `level_5`）。
+    官方客户端的模型目录里就写着（`params.raccoon_thinking`：
+    `managed=true, supported=true, default_level=off`），客户端把用户选的
+    档位原样放进这个字段。
+
+    我们的网关以前只把下游的 `reasoning_effort` 透传上去 —— 上游不认识，
+    于是**所有请求都停在 `off`**：模型不思考、`reasoning_content` 恒空，
+    用户看到的就是「明明开了 max，模型一点没想」（2026-12-19 实测：
+    传 `reasoning_effort=max` 推理 0 字；改传 `raccoon_thinking_level=level_5`
+    后 reasoning_content 5518 字 / reasoning_tokens 1500）。
+
     ## 为什么要塞 `stream_options.include_usage`
 
     OpenAI 协议的流式响应**默认不返回 usage**（末帧只有 finish_reason）。
@@ -338,7 +335,11 @@ def prepare_body(body: dict) -> dict:
     上游若不认这个字段，多传一个未知参数通常无害（多数实现会忽略）。
     """
     out = dict(body)
+    level = thinking_level_of(out)
+    if level:
+        out["raccoon_thinking_level"] = level
     out["messages"] = normalize_messages(body.get("messages"))
+    _trace_cache_prefix(out.get("messages"))
     if not out["messages"]:
         # ⚠️ 不要静默塞一句 "hi"。
         #
@@ -357,6 +358,114 @@ def prepare_body(body: dict) -> dict:
         options.setdefault("include_usage", True)
         out["stream_options"] = options
     return out
+
+
+def _trace_cache_prefix(messages) -> None:
+    """记一条「前缀指纹」，用来解释命中率为什么是 0（`RACCOON_CACHE_TRACE=1` 时）。
+
+    ## 为什么需要它
+
+    上游只在**命中**时才回 `cached_tokens`，没命中就是 0 —— 于是控制台上
+    一个 0.00% 无法区分「上游不支持」和「你的前缀每轮都在变」。
+    2026-12-19 实测：同样的 system + 追加一轮对话，第二次命中 7168/7550；
+    但真实会话里若首条 system 就带时间戳，整段前缀每轮都不同，永远命不中。
+
+    日志里给出整段 messages 的 sha1 与各条消息的开头：
+    相邻两次请求的 `sha1` 相同 → 前缀稳定（命不中就是上游的问题）；
+    不同 → 客户端在改前缀（时间戳 / 工具顺序 / 系统提示重排），一眼能看出来。
+    """
+    import hashlib
+    import os
+
+    if not str(os.getenv("RACCOON_CACHE_TRACE") or "").strip("0 "):
+        return
+    try:
+        raw = json.dumps(messages or [], ensure_ascii=False, sort_keys=True)
+        digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+        heads = []
+        for item in list(messages or [])[:2]:
+            text = str((item or {}).get("content") or "")[:60].replace("\n", " ")
+            heads.append(text)
+        logger.info("小浣熊缓存指纹 | sha1=%s 字符=%d 条数=%d 起始=%r",
+                    digest, len(raw), len(messages or []), heads)
+    except Exception:  # noqa: BLE001 - 观测失败绝不打扰请求
+        logger.debug("缓存指纹记录失败", exc_info=True)
+
+
+#: 小浣熊的合法档位（与官方客户端 `raccoonThinkingLevels` 一致）
+RACCOON_THINKING_LEVELS = frozenset(
+    {"off", "level_1", "level_2", "level_3", "level_4", "level_5"})
+
+#: 下游档位 -> 小浣熊档位。
+#:
+#: 映射按「语义最接近」而不是「数值直接搬」：官方五个档位的标签是
+#: Minimal / Low / Medium / High / Max，正好一一对应。
+_LEVEL_BY_EFFORT = {
+    "off": "off", "none": "off", "disabled": "off",
+    "minimal": "level_1",
+    "low": "level_2",
+    "medium": "level_3",
+    "high": "level_4",
+    "xhigh": "level_5",
+    "max": "level_5",
+    "ultra": "level_5",
+    # `auto` 不翻译：上游不认这个词，落到它的 `default_level` 更安全
+}
+
+
+def _level_of_budget(budget: int) -> str:
+    """Anthropic 式 `thinking.budget_tokens` -> 五档（按思考预算分桶）。"""
+    if budget <= 0:
+        return "off"
+    if budget < 2048:
+        return "level_1"
+    if budget < 8192:
+        return "level_2"
+    if budget < 16384:
+        return "level_3"
+    if budget < 32768:
+        return "level_4"
+    return "level_5"
+
+
+def thinking_level_of(body: dict) -> str:
+    """从下游请求体推导小浣熊的思考档位（推导不出返回空串 = 不改写）。
+
+    认四种写法：
+
+      * 小浣熊原生：`raccoon_thinking_level: "level_5"`（客户端直连时就是它，
+        也可能塞在 `metadata` / `_meta` 里）；
+      * OpenAI：`reasoning_effort: "high"`；
+      * Responses：`reasoning: {"effort": "high"}`；
+      * Anthropic：`thinking: {"type": "enabled", "budget_tokens": 8192}`。
+
+    解析不出来就返回空串 —— **绝不**替用户开思考（那是计费和延迟的坑），
+    让上游用它自己的 `default_level`。
+    """
+    if not isinstance(body, dict):
+        return ""
+    for holder in (body, body.get("metadata"), body.get("_meta")):
+        if not isinstance(holder, dict):
+            continue
+        raw = holder.get("raccoon_thinking_level") or holder.get("raccoonThinkingLevel")
+        if isinstance(raw, str) and raw.strip().lower() in RACCOON_THINKING_LEVELS:
+            return raw.strip().lower()
+    effort = body.get("reasoning_effort") or body.get("reasoningEffort")
+    if not effort:
+        reasoning = body.get("reasoning")
+        effort = reasoning.get("effort") if isinstance(reasoning, dict) else reasoning
+    if isinstance(effort, str):
+        mapped = _LEVEL_BY_EFFORT.get(effort.strip().lower())
+        if mapped:
+            return mapped
+    thinking = body.get("thinking")
+    if isinstance(thinking, dict):
+        if thinking.get("type") == "disabled":
+            return "off"
+        budget = thinking.get("budget_tokens")
+        if isinstance(budget, int) and not isinstance(budget, bool):
+            return _level_of_budget(budget)
+    return ""
 
 
 # ---------------------------------------------------------------------------

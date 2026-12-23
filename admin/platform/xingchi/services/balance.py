@@ -15,6 +15,7 @@ import time
 
 from admin.db import SessionLocal
 from admin.models import Account, XingchiRewardState
+from admin.platform.xingchi import switch as xswitch
 from admin.platform.xingchi.services import accounts as xaccounts
 from admin.platform.xingchi.services import rewards
 
@@ -24,6 +25,12 @@ REFRESH_TTL_SECONDS = 60.0
 LOW_REWARD_INTERVAL_SECONDS = 300.0
 ACCOUNT_BUDGET_SECONDS = 30.0
 BATCH_BUDGET_SECONDS = 300.0
+#: 一轮里「一个成功都没有」时的下次等待。默认的 60 秒是为了追余额变化；
+#: 但当 47 个号全失败（上游连不上 / 被熔断）时，60 秒后又把 47 个号重打
+#: 一遍毫无意义 —— 2026-12-09 13:51 那次熔断的「一直在请求」就是这么来的。
+FAILURE_IDLE_SECONDS = 180.0
+#: 闸门要求等待的上限（比这更久就用闸门自己的 retry_after）
+MAX_IDLE_SECONDS = 600.0
 # Indirection so tests (and any future budget test) can replace the clock
 # without patching the global `time` module, which every thread shares.
 _monotonic = time.monotonic
@@ -328,7 +335,17 @@ def run_account(account_id, *, cancelled=None, deadline_monotonic=None) -> dict:
 
 
 def run_all(*, cancelled=None, budget_seconds=BATCH_BUDGET_SECONDS) -> dict:
-    """Visit a rotating active-account batch; a large pool resumes next tick."""
+    """Visit a rotating active-account batch; a large pool resumes next tick.
+
+    ## 闸门命中就整轮退出（2026-12-09）
+
+    余额巡检每秒/每分钟一轮地遍历全部账号。站点限流或控制面熔断时，
+    `_req` 会把每个请求都就地拦下 —— 一次上游都不打，但 47 个账号仍然
+    会被挨个「走一遍」，每个再吃一次 0.6 秒重试退避、刷两条日志。
+    表现就是日志里那串 `account=494/495/…`，看着像在狂打，其实全是空转。
+
+    所以每处理一个账号前先问一次闸门，命中就停，剩下的留给下一轮。
+    """
     global _CURSOR
     cancelled = cancelled or (lambda: False)
     deadline = _monotonic() + max(0.0, min(BATCH_BUDGET_SECONDS, float(budget_seconds)))
@@ -342,8 +359,12 @@ def run_all(*, cancelled=None, budget_seconds=BATCH_BUDGET_SECONDS) -> dict:
         cursor = _CURSOR
     ids = [aid for aid in ids if aid > cursor] + [aid for aid in ids if aid <= cursor]
     results = []
+    paused = None
     for aid in ids:
         if cancelled() or _monotonic() >= deadline:
+            break
+        paused = _gate_paused()
+        if paused:
             break
         results.append(run_account(aid, cancelled=cancelled, deadline_monotonic=deadline))
         with _LOCK:
@@ -353,7 +374,45 @@ def run_all(*, cancelled=None, budget_seconds=BATCH_BUDGET_SECONDS) -> dict:
     return {'ok': sum(item['ok'] for item in results),
             'failed': sum(not item['ok'] and item['skipped'] not in ignored
                           for item in results),
-            'total': len(ids), 'deferred': max(0, len(ids) - len(results)), 'results': results}
+            'total': len(ids), 'deferred': max(0, len(ids) - len(results)),
+            'skipped': (paused or {}).get('reason', ''),
+            'retry_after': (paused or {}).get('retry_after'),
+            'results': results}
+
+
+def _gate_paused() -> dict | None:
+    """站点闸门是否生效；抽成函数便于测试 monkeypatch。"""
+    try:
+        from admin.platform.xingchi.services import site_gate
+        return site_gate.paused()
+    except Exception:  # noqa: BLE001 - 闸门故障不能挡住正常巡检
+        return None
+
+
+def _idle_seconds(batch: dict) -> float:
+    """这一轮跑完之后该等多久再下一轮（纯函数，便于测试）。
+
+    | 情况 | 等待 |
+    |---|---|
+    | 闸门命中（限流 / 控制面熔断） | 按闸门给的 `retry_after`，封顶 600s |
+    | 整轮零成功、且有真失败（连不上） | 180s —— 别拿同一个出口接着撞 |
+    | 其余 | 60s（追余额变化的默认节奏） |
+    """
+    base = REFRESH_TTL_SECONDS
+    if batch.get('skipped'):
+        try:
+            wait = float(batch.get('retry_after') or 0.0)
+        except (TypeError, ValueError):
+            wait = 0.0
+        return max(base, min(MAX_IDLE_SECONDS, wait or base))
+    try:
+        ok = int(batch.get('ok') or 0)
+        failed = int(batch.get('failed') or 0)
+    except (TypeError, ValueError):
+        return base
+    if ok == 0 and failed > 0:
+        return max(base, FAILURE_IDLE_SECONDS)
+    return base
 
 
 def _can_start(lifecycle, token):
@@ -383,16 +442,25 @@ def _launch_worker(lifecycle, token):
                 lease = lifecycle.try_admit('job')
                 if lease is None:
                     return
+                batch = {}
                 try:
                     if not stopped():
-                        run_all(cancelled=stopped)
+                        batch = run_all(cancelled=stopped) or {}
                 except Exception as exc:  # noqa: BLE001 - retry on the next bounded tick
                     logger.warning('星驰余额维护批次失败：%s', type(exc).__name__)
                 finally:
                     lifecycle.finish(lease)
                 if cancel.is_set():
                     return
-                _WAKE.wait(REFRESH_TTL_SECONDS)
+                # 等多久取决于这一轮的结果：默认 60 秒追余额；被闸门拦下或
+                # 整轮零成功（上游连不上）时要退得更久，否则就是「每分钟把
+                # 47 个号重打一遍」——看起来像在狂请求，实际全是失败。
+                idle = _idle_seconds(batch)
+                if idle > REFRESH_TTL_SECONDS:
+                    logger.info('星驰余额巡检下一轮延后 %.0fs（%s）',
+                                idle, batch.get('skipped') or '本轮无成功')
+                if cancel.wait(idle):
+                    return
                 _WAKE.clear()
         finally:
             with _LOCK:
@@ -420,6 +488,10 @@ def start() -> bool:
     """Start or queue the latest generation without overlapping worker batches."""
     from admin.lifecycle import get_lifecycle
 
+    if xswitch.disabled():
+        # 总闸关着就别起线程：否则它会先把 61 个号摸一遍再逐个撞 45 秒超时。
+        logger.info("星驰余额维护未启动：平台已关闭（switch）")
+        return False
     lifecycle = get_lifecycle()
     token = lifecycle._readiness_token()
 

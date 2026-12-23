@@ -3,7 +3,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { defineComponent, nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { RouterView, createMemoryHistory, createRouter } from 'vue-router'
-import { NConfigProvider, NDialogProvider, NDropdown, NMessageProvider } from 'naive-ui'
+import { NConfigProvider, NDialogProvider, NDropdown, NMessageProvider, NInputNumber, NSelect } from 'naive-ui'
 import AccountsPage from '@/pages/AccountsPage.vue'
 import * as request from '@/api/http'
 import * as accounts from '@/api/accounts'
@@ -19,7 +19,7 @@ const toast = vi.hoisted(() => ({ success: vi.fn(), warning: vi.fn(), error: vi.
 vi.mock('@/composables', async (original) => ({ ...await original<typeof import('@/composables')>(), useToast: () => toast }))
 let wrapper: VueWrapper | null = null
 const originalMedia = window.matchMedia
-const Host = defineComponent({ components: { RouterView, NConfigProvider, NDialogProvider, NMessageProvider },
+const Host = defineComponent({ components: { RouterView, NConfigProvider, NDialogProvider, NMessageProvider, NInputNumber, NSelect },
   template: '<n-config-provider><n-message-provider><n-dialog-provider><router-view /></n-dialog-provider></n-message-provider></n-config-provider>' })
 const receipt = { configured: { account_inflight: 10, base_inflight: 4 },
   persisted: { account_inflight: 10, base_inflight: 4 }, account_effective: 10, base_effective: 4,
@@ -63,6 +63,18 @@ afterEach(() => { wrapper?.unmount(); wrapper = null; document.body.innerHTML = 
   vi.restoreAllMocks(); vi.unstubAllGlobals(); localStorage.clear() })
 
 describe('账号页设置菜单与独立动作', () => {
+  it('清理方式使用系统下拉组件，选择结果进入保存请求', async () => {
+    const view = await mountPage()
+    expect(view.find('select').exists()).toBe(false)
+    const select = view.findAllComponents(NSelect).find((item) =>
+      (item.props('options') as Array<{ value: string }>).some((option) => option.value === 'delete'))!
+    expect(select.props('value')).toBe('disable')
+    select.vm.$emit('update:value', 'delete'); await nextTick()
+    await view.findAll('button').find((button) => button.text() === '保存')!.trigger('click')
+    await settle()
+    const write = vi.mocked(request.http).mock.calls.find((call) => call[0] === 'PUT' && call[1] === '/api/xingchi/autofill')
+    expect(write?.[2]?.body).toMatchObject({ cleanup_mode: 'delete' })
+  })
   it.each([
     { key: 'base-concurrency', body: { base_inflight: 4 } },
     { key: 'concurrency', body: { account_inflight: 4, apply_to_all: true } },
@@ -71,6 +83,10 @@ describe('账号页设置菜单与独立动作', () => {
     expect((menu.props('options') as Array<{ key?: string }>).map((item) => item.key)).toEqual(expect.arrayContaining(['concurrency', 'base-concurrency']))
     const reads = vi.mocked(request.http).mock.calls.filter((call) => call[1] === '/api/xingchi/reward-status').length
     menu.vm.$emit('select', key); await settle()
+    expect(window.prompt).not.toHaveBeenCalled()
+    view.findComponent(NInputNumber).vm.$emit('update:value', 4); await nextTick()
+    const confirm = Array.from(document.querySelectorAll('.n-dialog button')).find((button) => button.textContent?.trim() === '确定') as HTMLButtonElement
+    confirm.click(); await settle()
     const writes = vi.mocked(request.http).mock.calls.filter((call) => call[0] === 'PUT' && call[1] === '/api/xingchi/concurrency')
     expect(writes).toHaveLength(1); expect(writes[0]?.[2]?.body).toEqual(body)
     expect(accounts.listAccounts).toHaveBeenCalledTimes(1)
@@ -88,7 +104,9 @@ describe('账号页设置菜单与独立动作', () => {
     expect(options.filter((item) => ['concurrency', 'base-concurrency'].includes(item.key || '')).every((item) => item.disabled)).toBe(true)
     menu.vm.$emit('select', 'concurrency'); await nextTick()
     expect(vi.mocked(request.http).mock.calls.filter((call) => call[1] === '/api/xingchi/concurrency')).toHaveLength(1)
-    vi.mocked(window.prompt).mockReturnValue(null); finish(receipt); await settle()
+    finish(receipt); await settle()
+    const cancel = Array.from(document.querySelectorAll('.n-dialog button')).find((button) => button.textContent?.trim() === '取消') as HTMLButtonElement
+    cancel.click(); await settle()
     expect((menu.props('options') as Array<{ key?: string; disabled?: boolean }>).find((item) => item.key === 'base-concurrency')?.disabled).toBe(false)
   })
   it('其它平台不显示星驰设置，伪造选择也不读写该接口', async () => {

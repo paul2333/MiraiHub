@@ -21,6 +21,8 @@ from tests.helpers.native_sandbox import isolated_admin
 @pytest.fixture(autouse=True)
 def native_lease_modules(monkeypatch, tmp_path):
     with isolated_admin(monkeypatch, tmp_path) as modules:
+        from admin.platform.xingchi.services import site_gate
+        site_gate.reset()
         for name, relative in (
             ('admin.platform.xingchi', 'admin/platform/xingchi'),
             ('admin.platform.xingchi.services', 'admin/platform/xingchi/services'),
@@ -45,7 +47,10 @@ def native_lease_modules(monkeypatch, tmp_path):
             modules.native(name)
         for name, value in bindings.items():
             monkeypatch.setitem(globals(), name, value)
-        yield
+        try:
+            yield
+        finally:
+            site_gate.reset()
 
 
 
@@ -54,6 +59,17 @@ def event(status='completed', **overrides):
                     usage=dict(input_tokens=7, output_tokens=3, total_tokens=10))
     response.update(overrides)
     return dict(type='response.' + status, response=response)
+
+
+def seed_balance_failure_strike(account_id=1):
+    """Model one prior real failure followed by a positive eligibility read."""
+    identity = xa.account_identity_of(account_id)
+    token = xa.begin_balance_unavailable(account_id, expected_identity=identity)
+    assert token is not None
+    assert xa.note_balance_unavailable(account_id, pending_token=token,
+                                       expected_identity=identity)
+    xa.clear_balance_unavailable(account_id)
+    return identity
 
 
 def wire(*events):
@@ -171,8 +187,8 @@ class Harness:
             xa._ACCOUNT_DROP_GENERATIONS.clear()
             xa._BALANCE_UNAVAILABLE.clear()
             xa._BALANCE_PENDING.clear()
+            xa._BALANCE_FAILURE_STRIKES.clear()
             xa._STICKY_INVALIDATION_GENERATION = 0
-            xa._CONCENTRATE_FOCUS_ID = None
         self.clear_cache()
 
     def clear_cache(self):
@@ -257,9 +273,7 @@ class Harness:
 @pytest.fixture
 def h(monkeypatch, tmp_path, native_lease_modules):
     for name in ('XINGCHI_ACCOUNT_INFLIGHT', 'XINGCHI_BASE_INFLIGHT', 'XINGCHI_MAX_INFLIGHT',
-                 'XINGCHI_COMPACT_MODE', 'XINGCHI_COMPACT_MODE_FILE', 'XINGCHI_COMPACT_TURNS',
-                 'XINGCHI_CONCENTRATE', 'XINGCHI_PRIMARY_ACCOUNT_ID',
-                 'XINGCHI_MAX_ATTEMPTS', 'XINGCHI_SLOT_WAIT_SECONDS'):
+                 'XINGCHI_COMPACT_MODE', 'XINGCHI_COMPACT_MODE_FILE', 'XINGCHI_COMPACT_TURNS'):
         monkeypatch.delenv(name, raising=False)
     harness = Harness(monkeypatch, tmp_path / 'accounts.sqlite3')
     harness.output = tmp_path
@@ -351,8 +365,9 @@ def test_soft_start_controls_real_ranked_admission(h, setting, env, override, ex
             assert lease is not None
             selected.append(acc.id)
             leases.append(lease)
-        assert selected == [1] * expected + [2]
-        assert xa.inflight_snapshot()['counts'] == {'1': expected, '2': 1}
+        assert selected[:2] == [1, 2]
+        assert xa.inflight_snapshot()['counts'] == {
+            '1': (expected + 2) // 2, '2': (expected + 1) // 2}
         assert h.opens == []
     finally:
         for lease in leases:
@@ -360,20 +375,16 @@ def test_soft_start_controls_real_ranked_admission(h, setting, env, override, ex
 
 
 def test_healthy_owner_precedence(h):
-    """空闲的绑定 owner 优先于余额更高的号：亲和 > 余额排序。
-
-    2026-12-10 起口径变更：亲和只保证「不随随便便换号」，并发超过亲和上限
-    （XINGCHI_STICKY_INFLIGHT，默认 1 路）就借号 —— 原来「铺到 hard_cap
-    （= 上游单号并发上限 10）才借」会让同一会话把单号顶死，号池其余号闲置。
-    忙时的借号语义由 tests/test_xingchi_sticky_spread.py 覆盖；这里只钉
-    「owner 空闲时不会被余额更高的号抢走」。
-    """
     h.reset_pool([dict(auth=dict(key='synthetic-a', balance=1, round_used=100000)),
                   dict(auth=dict(key='synthetic-b', balance=1000))])
     xa.sticky_set('owner', 1)
+    for _ in range(4):
+        xa.hold(1)
     state = {}
     assert h.pick('owner', selection_state=state).id == 1
     assert state['selection_reason'] == 'sticky_owner'
+    for _ in range(4):
+        xa.release(1)
 
 
 def test_atomic_admission_24_threads(h):
@@ -394,7 +405,6 @@ def test_atomic_admission_24_threads(h):
 
 
 def test_full_pool_blocks_forward_and_models(h):
-    h.mp.setenv('XINGCHI_SLOT_WAIT_SECONDS', '0')
     h.update(max_in_flight=1)
     xa.sticky_set('unchanged', 1)
     before = dict(xa._STICKY)
@@ -408,6 +418,22 @@ def test_full_pool_blocks_forward_and_models(h):
     h.run(check())
     assert h.opens == h.model_calls == []
     lease.release()
+
+
+def test_late_reaped_lease_release_does_not_consume_replacement(h):
+    stale = gw._AccountLease(1, None)
+    with xa._INFLIGHT_LOCK:
+        token, stamp = xa._INFLIGHT_LEASE[1][0]
+        xa._INFLIGHT_LEASE[1][0] = (token, stamp - 20.0)
+    dropped = xa.reap_stale_inflight(max_age_s=10.0)
+    assert len(dropped) == 1 and dropped[0][0] == 1
+    assert xa.inflight_of(1) == 0
+
+    current = gw._AccountLease(1, None)
+    stale.release()
+    assert xa.inflight_of(1) == 1
+    current.release()
+    assert xa.inflight_of(1) == 0
 
 
 def test_selection_failure_ownership(h):
@@ -860,10 +886,13 @@ def test_bounded_preopen_retry_and_send_guards(h):
             raise gw.client.UpstreamError(429, 'synthetic capacity error')
         h.transport = switch
         out = await h.forward()
-        assert out.status_code == 503 and json.loads(out.body)['error']['code'] == 'no_account'
-        assert len(h.opens) == gw.MAX_ATTEMPTS == 4
-        assert len({row['key'] for row in h.opens}) == 4
+        assert out.status_code == 429 and json.loads(out.body)['error']['code'] == 'rate_limit_exceeded'
+        assert 15 <= int(out.headers['Retry-After']) <= 16
+        assert len(h.opens) == 1
         assert xa.inflight_snapshot()['counts'] == {}
+        # Clear the synthetic site-wide gate before unrelated transport checks.
+        from admin.platform.xingchi.services import site_gate
+        site_gate.reset()
         h.reset_pool([{}])
         h.opens.clear()
         h.transport = None
@@ -880,7 +909,9 @@ def test_bounded_preopen_retry_and_send_guards(h):
         assert 1 < len(h.opens) <= gw.MAX_TIGHTEN + 1
         assert len({row['key'] for row in h.opens}) == 1
         counts = [gw._count_model_turns(row['body']) for row in h.opens]
-        assert counts[1] < counts[0] and counts[1] <= 6
+        # 收紧必须真降，且落进上游报的 12 轮以内；具体降到 6 还是 7 取决于预算口径
+        # （旧实现 reported//2，新实现 reported-5），不是这条用例要守的契约。
+        assert counts[1] < counts[0] and counts[1] < 12
         before = len(h.opens)
         with pytest.raises(gw.CompactionBlocked):
             await gw._open_upstream('synthetic-key', dict(input=[dict(role='user', content='value')], previous_response_id='synthetic-ref'))
@@ -918,7 +949,7 @@ def test_explicit_identity_priority_and_outbound_preservation(h, headers, expect
                 return source
         with h.mp.context() as patch:
             patch.setattr(gw.client, 'open_stream', h.native_open_stream)
-            patch.setattr(gw.client, '_opener', lambda: Opener())
+            patch.setattr(gw.client, '_opener', lambda *args, **kwargs: Opener())
             out = await gw._forward(request(headers), '/v1/responses', value,
                                     mode='responses', api_key=h.key)
         assert out.status_code == 200
@@ -1020,7 +1051,7 @@ def test_request_trace_actual_callers_and_writer_capture(h):
         def retry(path, body, key, **kwargs):
             attempt[0] += 1
             if attempt[0] == 1:
-                raise gw.client.UpstreamError(429, 'synthetic retry')
+                raise gw.client.UpstreamError(401, 'synthetic account failure')
             return Source(wire(event()))
         h.transport = retry
         out = await h.forward(sid='trace-retry')
