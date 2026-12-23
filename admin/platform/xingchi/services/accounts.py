@@ -24,6 +24,7 @@ round_used 保留累计用量观察，不再作为健康账号的资格门禁。
 """
 from __future__ import annotations
 
+import os
 import json
 import logging
 import math
@@ -1496,9 +1497,13 @@ def touch_autofill_register_at(db) -> None:
 
 
 def _probe_real_request_enabled() -> bool:
-    """真实请求探活开关，默认开（XINGCHI_PROBE_REAL_REQUEST=0 关闭）。"""
+    """真实请求探活开关，默认关（XINGCHI_PROBE_REAL_REQUEST=1 打开）。
+
+    打开后探活会多打一条最小真实 /v1/responses（只打 /v1/models 证明不了号能出活）；
+    默认关是为了不改变上游既有探活口径，生产在 compose 里显式打开。
+    """
     raw = (os.environ.get("XINGCHI_PROBE_REAL_REQUEST") or "").strip().lower()
-    return raw not in {"0", "false", "off", "no"}
+    return raw in {"1", "true", "yes", "on"}
 
 
 def _classify_probe_error(text: str) -> str:

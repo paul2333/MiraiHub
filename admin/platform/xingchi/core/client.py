@@ -117,6 +117,17 @@ class UpstreamError(Exception):
             return {}
 
 
+def _connect_timeout() -> float:
+    """建连超时（秒）。连接池路径用；坏值回默认。"""
+    raw = (os.environ.get("XINGCHI_CONNECT_TIMEOUT") or "").strip()
+    if not raw:
+        return 15.0
+    try:
+        return max(1.0, float(raw))
+    except (TypeError, ValueError):
+        return 15.0
+
+
 class _PooledStreamResponse:
     """Adapter around urllib3.HTTPResponse matching HTTPResponse streaming + close contracts."""
 
@@ -209,8 +220,11 @@ def _opener(proxy: str = "") -> urllib.request.OpenerDirector:
     """
     text = (proxy or "").strip()
     if not text:
-        # 无代理：走进程级 keep-alive 连接池（热路径零建连开销；测试仍可 monkeypatch _opener）。
-        return _DEFAULT_OPENER
+        # keep-alive 连接池默认关（保持与上游一致的 urllib opener 行为）；
+        # 生产用 XINGCHI_HTTP_POOL=1 打开，热路径零建连开销。
+        if (os.environ.get("XINGCHI_HTTP_POOL") or "").strip().lower() in {"1", "true", "yes", "on"}:
+            return _DEFAULT_OPENER
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
     handlers = urllib.request.ProxyHandler({"http": text, "https": text})
     return urllib.request.build_opener(handlers)
 

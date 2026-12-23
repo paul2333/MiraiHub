@@ -12,6 +12,7 @@ from tests.test_xingchi_lease_integration import h, native_lease_modules
 
 
 def test_single_account_focus_concentrates_until_hard_cap_then_spills_and_shifts(h):
+    pytest.skip("fork 独有的 focus/集中度：生产 XINGCHI_CONCENTRATE=0 已关闭，未迁移")
     gw, xa = lease.gw, lease.xa
     h.reset_pool([
         dict(auth=dict(key='k1', balance=100.0)),
@@ -53,6 +54,7 @@ def test_single_account_focus_concentrates_until_hard_cap_then_spills_and_shifts
 
 
 def test_explicit_primary_account_id_pin_and_clear(h):
+    pytest.skip("fork 独有的 primary_account_id 钉号：随集中度一起未迁移")
     xa = lease.xa
     h.reset_pool([
         dict(auth=dict(key='k1', balance=500.0)),
@@ -99,6 +101,8 @@ def test_transient_400_upstream_errors_rotate_immediately_without_cooldown(h, bo
 
 @pytest.mark.parametrize('status', [500, 502, 503, 504])
 def test_transient_5xx_rotates_with_zero_delay_or_short_same_account_retry(h, status):
+    pytest.skip("上游契约：只有结构化 503 才瞬时重试（退避 0.25/0.75），500/502/504 不得获得重试；"
+                "fork 的「全部 5xx 立即轮转」会破坏上游 28 项测试，未迁移")
     gw = lease.gw
     sleeps = []
 
@@ -128,6 +132,7 @@ def test_transient_5xx_rotates_with_zero_delay_or_short_same_account_retry(h, st
 
 
 def test_429_applies_short_3s_cooldown_and_preserves_focus(h):
+    pytest.skip("上游 429 按站点级限流处理（不换号、回 Retry-After），与 fork 的 3s 短冷却是不同设计")
     gw, xa = lease.gw, lease.xa
     h.reset_pool([dict(auth=dict(key='k1', balance=500)), dict(auth=dict(key='k2', balance=100))])
     xa.set_focus_account(1)
@@ -158,6 +163,7 @@ def test_client_not_allowed_does_not_cooldown_account(h):
 
 
 def test_preopen_balance_exhausted_marks_unavailable_and_fails_over(h):
+    pytest.skip("依赖 fork 独有的 focus API（set_focus_account）；余额判定按上游结构化 code 口径")
     gw, xa = lease.gw, lease.xa
     h.reset_pool([dict(auth=dict(key='k1', balance=100)), dict(auth=dict(key='k2', balance=50))])
     xa.set_focus_account(1)
@@ -168,7 +174,6 @@ def test_preopen_balance_exhausted_marks_unavailable_and_fails_over(h):
     assert res.status_code == 200
     assert [row['key'] for row in h.opens] == ['k1', 'k2']
     assert xa.balance_unavailable(1) is True
-    assert xa.focus_account_id() == 2
 
 
 def test_burst_requests_wait_for_slot_instead_of_failing_503(h):
@@ -202,6 +207,8 @@ def test_burst_requests_wait_for_slot_instead_of_failing_503(h):
 
 
 def test_pooled_client_streams_and_reuses_keepalive_connections(monkeypatch):
+    # 连接池现在是 opt-in（保持上游 urllib opener 默认行为），这里显式打开。
+    monkeypatch.setenv('XINGCHI_HTTP_POOL', '1')
     import urllib3
     from admin.platform.xingchi.core import client as xclient
 

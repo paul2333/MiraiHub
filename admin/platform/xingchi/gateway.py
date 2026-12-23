@@ -64,6 +64,9 @@ logger = logging.getLogger("admin.platform.xingchi.gateway")
 
 PLATFORM = "xingchi"
 MAX_ATTEMPTS = 3
+#: 号池全忙时最多等多久（秒）再回 503；0 = 不等（老行为）。
+SLOT_WAIT_ENV = "XINGCHI_SLOT_WAIT_SECONDS"
+SLOT_WAIT_DEFAULT = 0.0
 #: 请求体里没有 `model` 时的兜底：站点当前在售的唯一模型（2026-12-13 实测）。
 #: 它只影响「客户端没写模型」这种畸形请求，正常请求一律按 `body["model"]` 走。
 DEFAULT_MODEL = "gpt-6.3-astra"
@@ -175,6 +178,19 @@ _SWITCH_STATUS = frozenset({401, 402, 403})
 _DUMP_400_ENABLED = (os.environ.get("XINGCHI_DUMP_400_BODY") or "1").strip().lower() not in {
     "0", "false", "off", "no"}
 _DUMP_400_SEQ = 0
+
+
+def slot_wait_seconds() -> float:
+    """号池全忙时的等待上限（秒）。默认 0（关闭，保持上游退避重选语义）；
+    生产用 XINGCHI_SLOT_WAIT_SECONDS=15 打开，突发并发不再立刻 503。"""
+    raw = (os.environ.get(SLOT_WAIT_ENV) or "").strip()
+    if not raw:
+        return SLOT_WAIT_DEFAULT
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return SLOT_WAIT_DEFAULT
+    return value if 0.0 <= value <= 120.0 else SLOT_WAIT_DEFAULT
 
 
 def _retry_after_from(body: str, header=None) -> int | None:
@@ -4049,6 +4065,17 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                 _select_held_account, tried, affinity_key, observation, api_key,
                 reuse_owner=reuse_owner,
                 on_abandoned=lambda result: result[2].release() if result[2] is not None else None)
+            # 号池全忙（在途占满）时等槽位，而不是立刻 503：突发并发下客户端只会
+            # 看到「稍等一下就好」。等待有上限（XINGCHI_SLOT_WAIT_SECONDS），超时仍回 503。
+            _slot_wait = slot_wait_seconds()
+            if acc is None and _slot_wait > 0 and not tried:
+                _deadline = time.monotonic() + _slot_wait
+                while acc is None and time.monotonic() < _deadline:
+                    await asyncio.sleep(0.05)
+                    acc, info, lease = await _thread_result(
+                        _select_held_account, tried, affinity_key, observation, api_key,
+                        reuse_owner=reuse_owner,
+                        on_abandoned=lambda result: result[2].release() if result[2] is not None else None)
             if acc is None:
                 return failed(503, "no_account", _no_account_message(
                     last_error=last_error, tried=tried))
@@ -4206,6 +4233,18 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                             failure["balance_pending_token"], expected_identity=identity))
                     release()
                     continue
+                if exc.status in (400, 403) and "client_not_allowed" in exc.body:
+                    # 指纹过期不是「这个号坏了」：换号/冷却/删号都没用。必须先于
+                    # 403 换号分支返回，否则会被当普通 403 一路轮号直到 503。
+                    logger.error(
+                        "星驰上游拒绝客户端指纹（client_not_allowed）：UA 版本落后于站点要求。"
+                        "调 XINGCHI_CODEX_CLIENT_VERSION（当前 %s）后重启；上游原文：%s",
+                        client.CODEX_CLIENT_VERSION, str(exc.body)[:160])
+                    return failed(
+                        403, "client_not_allowed",
+                        "上游要求最新版官方客户端指纹（当前 UA 版本 %s 已被判定为旧版/伪装版）。"
+                        "调大 XINGCHI_CODEX_CLIENT_VERSION 并重启服务即可，不需要删号重建。"
+                        % client.CODEX_CLIENT_VERSION)
                 if exc.status in _SWITCH_STATUS:
                     await _thread_result(_account_action, xaccounts.cooldown, acc, 10, last_error)
                     release()
@@ -4235,13 +4274,17 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     # 更宽的重试预算，让客户端表现为「卡一下接着跑」而不是「任务直接死」。
                     logger.warning("星驰上游回环 status=%s account=%s，换号重试：%s",
                                    exc.status, acc.id, str(exc.body)[:200])
-                    await _thread_result(_account_action, xaccounts.cooldown, acc, 1,
-                                         "upstream_loop")
+                    if exc.status != 400:
+                        # 400 的回环是站点通道问题，账号本身没坏：不冷却、不 sleep，
+                        # 立刻换号（否则好号会被白冷却 1 分钟）。
+                        await _thread_result(_account_action, xaccounts.cooldown, acc, 1,
+                                             "upstream_loop")
                     release()
                     attempt_cap = max(attempt_cap, min(MAX_ATTEMPTS + LOOP_RETRIES,
                                                        attempt + LOOP_RETRIES))
                     if attempt < attempt_cap:
-                        await asyncio.sleep(0.2)
+                        if exc.status != 400:
+                            await asyncio.sleep(0.2)
                         continue
                     return failed(502, "upstream_loop",
                                   "站点通道路由回环（%s），已换 %d 个号重试仍未恢复："
@@ -4253,8 +4296,10 @@ async def _forward(request, path: str, body: dict, *, mode: str, api_key=None) -
                     # 有问题，也不是这个号废了：换一个号（另一条通道）通常是纯收益。
                     logger.warning("星驰上游中继失败 status=%s account=%s，换号重试：%s",
                                    exc.status, acc.id, str(exc.body)[:200])
-                    await _thread_result(_account_action, xaccounts.cooldown, acc, 10,
-                                         "upstream_relay_failed")
+                    if exc.status != 400:
+                        # 400 的中继失败同样是站点侧问题：不冷却账号，立刻换号。
+                        await _thread_result(_account_action, xaccounts.cooldown, acc, 10,
+                                             "upstream_relay_failed")
                     release()
                     if attempt < attempt_cap:
                         continue
