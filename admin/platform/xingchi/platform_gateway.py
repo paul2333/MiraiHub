@@ -918,6 +918,8 @@ class XingchiGateway(Gateway):
             af = xaccounts.get_autofill_config(db)
             af_usable = len(xaccounts.usable(db))
             af_gap = max(0, int(af["target"]) - af_usable)
+            from admin.platform.xingchi.services import registration_gate as _reg_gate
+            af_enabled = bool(af["enabled"]) and _reg_gate.enabled()
             return [
                 {"key": "accounts", "label": "账号总数", "value": total,
                  "sub": f"启用 {active} · 本轮可调度 {usable}", "icon": "fa-users", "tone": ""},
@@ -931,10 +933,11 @@ class XingchiGateway(Gateway):
                     "label": "边封边蹬",
                     "value": af_usable,
                     "sub": (f"目标 {af['target']}"
-                            + (" · 已启用" if af["enabled"] else " · 未启用")
+                            + (" · 已启用" if af_enabled else " · 未启用")
+                            + (" · 自动注册已停用" if not _reg_gate.enabled() else "")
                             + (f" · 缺 {af_gap}" if af_gap else "")),
                     "icon": "fa-recycle",
-                    "tone": ("danger" if (af["enabled"] and af_gap)
+                    "tone": ("danger" if (af_enabled and af_gap)
                              else ("warn" if af_gap else "ok")),
                 },
             ]

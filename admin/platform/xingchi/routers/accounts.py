@@ -54,6 +54,7 @@ from admin.platform.xingchi.services import browser as xbrowser
 from admin.platform.xingchi.services import login_capture as xlogin
 from admin.platform.xingchi.services import open_site as xopen
 from admin.platform.xingchi.services import register_jobs
+from admin.platform.xingchi.services import registration_gate as reg_gate
 from admin.platform.xingchi.services import rewards as xrewards
 from admin.platform.xingchi.routers.inflight import router as inflight_router
 from admin.security import require_admin
@@ -225,6 +226,8 @@ def autofill_get(probe: bool = False, _=Depends(require_admin)):
         db_usable = len(xaccounts.usable(db))
         out = {
             "ok": True,
+            "auto_register": reg_gate.enabled(),
+            "auto_register_reason": reg_gate.disabled_message(),
             "config": cfg,
             "usable_db": db_usable,
             "accounts": len(xaccounts.list_accounts(db)),
@@ -246,6 +249,8 @@ def autofill_get(probe: bool = False, _=Depends(require_admin)):
 @router.put("/autofill")
 def autofill_put(body: AutofillBody, _=Depends(require_admin)):
     """改「边封边蹬」配置（开关 / 目标数 / 单次上限 / 最小间隔 / 清理策略）。改完立刻生效。"""
+    if not reg_gate.enabled():
+        raise HTTPException(status_code=410, detail=reg_gate.disabled_message())
     db = SessionLocal()
     try:
         cfg = xaccounts.set_autofill_config(db, body.model_dump(exclude_none=True))
@@ -257,6 +262,8 @@ def autofill_put(body: AutofillBody, _=Depends(require_admin)):
 @router.post("/autofill/run")
 def autofill_run(_=Depends(require_admin)):
     """立刻跑一轮边封边蹬（同步）：探活 → 清死号 → 不够就建号 → 再探活。"""
+    if not reg_gate.enabled():
+        raise HTTPException(status_code=410, detail=reg_gate.disabled_message())
     return {"ok": True, **_run_autofill()}
 
 
@@ -731,7 +738,13 @@ def _run_autofill() -> dict:
     控制台配置见 `xingchi:autofill`（`GET/PUT /api/xingchi/autofill`）。
     定时跑（`xingchi_autofill`）与手动跑（`POST /api/xingchi/autofill/run`）
     走同一套逻辑。
+
+    自动注册总闸关闭时**整轮不做**：不探活、不清号、不建号，任务照常被调度器
+    调到但只回一个 skipped —— 既有定时任务行不用删，也不会报「未知任务」。
     """
+    if not reg_gate.enabled():
+        return {"skipped": "auto_register_disabled", "reason": reg_gate.disabled_message()}
+
     import time as _time
 
     gap = 0
@@ -806,6 +819,8 @@ def _run_autofill() -> dict:
 
 @router.post("/batch-register")
 def batch_register(body: BatchRegisterBody, _=Depends(require_admin)):
+    if not reg_gate.enabled():
+        raise HTTPException(status_code=410, detail=reg_gate.disabled_message())
     title = "批量注册账号（星驰公益站）"
     key = f"xingchi-register-{uuid.uuid4().hex[:8]}"
 
@@ -826,6 +841,8 @@ def batch_register(body: BatchRegisterBody, _=Depends(require_admin)):
 def login_capture(body: LoginCaptureBody | None = None, _=Depends(require_admin)):
     """打开独立无痕浏览器：手动登录，或单次随机注册，成功后抓取账号并建 key。"""
     body = body or LoginCaptureBody()
+    if body.mode == "register" and not reg_gate.enabled():
+        raise HTTPException(status_code=410, detail=reg_gate.disabled_message())
     key = f"xingchi-login-{uuid.uuid4().hex[:8]}"
 
     def worker(job: jobrunner.Job) -> dict:

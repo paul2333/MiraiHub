@@ -45,6 +45,27 @@ def _task_runners() -> dict:
     }
 
 
+def _auto_register_enabled() -> bool:
+    from admin.platform.xingchi.services import registration_gate as _gate
+
+    return _gate.enabled()
+
+
+def _auto_register_disabled_reason() -> str:
+    from admin.platform.xingchi.services import registration_gate as _gate
+
+    return _gate.disabled_message()
+
+
+def _declared_actions() -> list:
+    """控制台可见的加号入口。总闸关闭时不再声明注册类动作，前端入口随之消失。"""
+    actions = ["batch-register", "browser-login", "random-register",
+               "checkin", "refresh-quota", "import", "export"]
+    if not _auto_register_enabled():
+        actions = [a for a in actions if a not in ("batch-register", "random-register")]
+    return actions
+
+
 def install() -> None:
     """登记 PlatformSpec（幂等）。"""
     from admin.platform import registry as _registry
@@ -78,16 +99,14 @@ def install() -> None:
               "账号按轮次用量轮换，到线自动换下一个号",
         extra={
             "task_runners": list(_task_runners().keys()),
-            # batch-register 会拉起服务器本机的 Chromium 过 Turnstile 建号；
-            # browser-login / random-register 是交互式与单次入口，两者并存。
-            # auth_mode 必须不是 import-only：前端对 batch-register 的判定是
-            # `declaredActions.includes("batch-register") && !importOnly`，
-            # import-only 会把入口整体藏掉（后端 API 其实一直在）。
-            "actions": ["batch-register", "browser-login", "random-register",
-                        "checkin", "refresh-quota", "import", "export"],
+            # 自动注册总闸（services/registration_gate.py，默认关）：站点注册已要求
+            # 邮箱验证码，batch-register / random-register 不再声明，前端入口整体消失；
+            # 人工登录（browser-login）与导入凭据照旧。
+            "actions": _declared_actions(),
             "quota_unit": "round",
             "quota_unit_label": "轮次",
-            "batch_register": True,
+            "batch_register": _auto_register_enabled(),
+            "auto_register_reason": _auto_register_disabled_reason(),
         },
     ))
     logger.debug("星驰公益站平台已登记：%s", PLATFORM)
