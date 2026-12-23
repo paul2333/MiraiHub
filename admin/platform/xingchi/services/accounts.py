@@ -1495,6 +1495,31 @@ def touch_autofill_register_at(db) -> None:
     _write_setting(db, AUTOFILL_SETTING_KEY, cfg)
 
 
+def _probe_real_request_enabled() -> bool:
+    """真实请求探活开关，默认开（XINGCHI_PROBE_REAL_REQUEST=0 关闭）。"""
+    raw = (os.environ.get("XINGCHI_PROBE_REAL_REQUEST") or "").strip().lower()
+    return raw not in {"0", "false", "off", "no"}
+
+
+def _classify_probe_error(text: str) -> str:
+    """把上游错误归类成补号逻辑认得的标签。"""
+    low = text.lower()
+    if "USER_INACTIVE" in text or "account is not active" in low:
+        return "inactive"
+    if "session_turn_limit" in low or "已回复" in text:
+        # 会话轮次上限与号无关，账号本身是活的
+        return "ok"
+    if "not supported" in low and "model" in low:
+        return "model_unsupported"
+    if "余额" in text or "insufficient" in low or "quota" in low:
+        return "no_balance"
+    if "401" in text or "unauthorized" in low:
+        return "inactive"
+    if "403" in text:
+        return "forbidden"
+    return f"error:{text[:60]}"
+
+
 def probe_usability(db, *, timeout: float = 12.0, workers: int = 3) -> dict:
     """真实探活：拿每个 active 号的 key 打一次上游 `/v1/models`。
 
@@ -1507,18 +1532,51 @@ def probe_usability(db, *, timeout: float = 12.0, workers: int = 3) -> dict:
     from admin.platform.xingchi.core import client as xclient
 
     accs = [a for a in list_accounts(db) if a.status == "active"]
+    use_real = _probe_real_request_enabled()
 
     def _one(acc):
         info = _load(acc)
         key = info.get("key") or ""
         if not key:
             return acc.id, "no_key"
+        # 第一步：/v1/models 只证明 key 没被停用，不代表这个号真能出活。
         try:
-            xclient.list_models(key, timeout=timeout)
+            models = xclient.list_models(key, timeout=timeout)
+        except Exception as exc:  # noqa: BLE001
+            return acc.id, _classify_probe_error(str(exc))
+        if not use_real:
+            return acc.id, "ok"
+        model = str((models[0] or {}).get("id") or "") if models else ""
+        if not model:
+            return acc.id, "no_model"
+        opener = getattr(xclient, "open_stream", None)
+        if opener is None:
+            return acc.id, "ok"
+        # 第二步：用它自己支持的模型发一条最小真实请求，起来就关。
+        try:
+            resp = opener("/v1/responses", {
+                "model": model,
+                "input": [{"role": "user",
+                           "content": [{"type": "input_text", "text": "hi"}]}],
+                "stream": True, "store": False, "tools": [], "tool_choice": "auto",
+            }, key)
+            try:
+                for _ in range(12):
+                    line = resp.readline()
+                    if not line:
+                        break
+                    if b"response.failed" in line:
+                        return acc.id, _classify_probe_error(line.decode("utf-8", "replace"))
+                    if b"response.created" in line:
+                        break
+            finally:
+                try:
+                    resp.close()
+                except Exception:  # noqa: BLE001
+                    pass
             return acc.id, "ok"
         except Exception as exc:  # noqa: BLE001
-            text = str(exc)
-            return acc.id, "inactive" if "USER_INACTIVE" in text else f"error:{text[:60]}"
+            return acc.id, _classify_probe_error(str(exc))
 
     if not accs:
         return {"total": 0, "usable": 0, "inactive": 0, "details": {},

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import gzip
 import contextvars
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -169,6 +170,12 @@ PATHS = frozenset({
 
 #: 这些上游状态表示「这个号不能用了」，换号重试没有副作用。
 _SWITCH_STATUS = frozenset({401, 402, 403})
+
+#: 上游 400 时把完整出站 body 落到 /tmp（默认开），供线下重放比对。
+_DUMP_400_ENABLED = (os.environ.get("XINGCHI_DUMP_400_BODY") or "1").strip().lower() not in {
+    "0", "false", "off", "no"}
+_DUMP_400_SEQ = 0
+
 
 def _retry_after_from(body: str, header=None) -> int | None:
     if isinstance(header, str) and len(header) <= 128:
@@ -2766,6 +2773,19 @@ async def _open_upstream_compaction(key: str, body: dict, turn_limit: int, *,
             return resp, packed
         except client.UpstreamError as exc:
             code = _http_upstream_error(exc.body).get("code")
+            # 400 时把**完整出站 body** 落到 /tmp（默认开），供线下重放比对：
+            # 本地构造的同形状 body 全部 200，线上被拒时只有真实 body 能定位差异。
+            if exc.status == 400 and _DUMP_400_ENABLED:
+                try:
+                    global _DUMP_400_SEQ
+                    _n = _DUMP_400_SEQ = _DUMP_400_SEQ + 1
+                    _path = "/tmp/xingchi-400-%d-%d.json.gz" % (int(time.time()), _n)
+                    with gzip.open(_path, "wt", encoding="utf-8") as _f:
+                        json.dump({"packed": packed, "upstream_error": str(exc.body)[:2000]},
+                                  _f, ensure_ascii=False, default=str)
+                    logger.warning("星驰 400 body 已落盘：%s", _path)
+                except Exception:  # noqa: BLE001
+                    logger.debug("400 body 落盘失败", exc_info=True)
             if exc.status == 400 and code == "session_turn_limit_exceeded":
                 if attempt or compact_mode != "fold":
                     raise

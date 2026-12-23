@@ -17,6 +17,9 @@
 from __future__ import annotations
 
 import json
+import urllib3
+import io
+import email
 import os
 import urllib.error
 import urllib.request
@@ -114,6 +117,88 @@ class UpstreamError(Exception):
             return {}
 
 
+class _PooledStreamResponse:
+    """Adapter around urllib3.HTTPResponse matching HTTPResponse streaming + close contracts."""
+
+    def __init__(self, raw_resp):
+        self._resp = raw_resp
+        self.status = raw_resp.status
+        self.headers = raw_resp.headers
+
+    @property
+    def fp(self):
+        return getattr(getattr(self._resp, "_fp", None), "fp", None)
+
+    def read(self, amt=None):
+        return self._resp.read(amt, decode_content=True)
+
+    def read1(self, amt=65536):
+        return self._resp.read1(amt, decode_content=True)
+
+    def readline(self, limit=-1):
+        if hasattr(self._resp, "readline"):
+            return self._resp.readline(limit)
+        return self._resp.read(65536, decode_content=True)
+
+    def close(self):
+        try:
+            if not self._resp.isclosed():
+                self._resp.close()
+        finally:
+            try:
+                self._resp.release_conn()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+
+class _PooledOpener:
+    """Thread-safe keep-alive connection pool bypassing env proxies."""
+
+    def __init__(self):
+        self._pool = urllib3.PoolManager(num_pools=8, maxsize=64, block=False, retries=False)
+
+    def open(self, req, *, timeout=30.0):
+        url = req.full_url
+        method = req.get_method()
+        headers = {k: v for k, v in req.header_items()}
+        body = req.data
+        conn_timeout = min(_connect_timeout(), max(1.0, float(timeout)))
+        try:
+            resp = self._pool.request(
+                method, url, body=body, headers=headers, preload_content=False,
+                decode_content=True, redirect=False,
+                timeout=urllib3.Timeout(connect=conn_timeout, read=float(timeout)))
+        except urllib3.exceptions.TimeoutError as exc:
+            raise TimeoutError(str(exc)) from exc
+        except urllib3.exceptions.HTTPError as exc:
+            raise OSError(str(exc)) from exc
+        if resp.status >= 400:
+            try:
+                raw = resp.read(decode_content=True) or b""
+            except Exception:  # noqa: BLE001
+                raw = b""
+            finally:
+                try:
+                    if not resp.isclosed():
+                        resp.close()
+                finally:
+                    resp.release_conn()
+            hdrs = email.message.Message()
+            for k, v in resp.headers.items():
+                hdrs[k] = v
+            raise urllib.error.HTTPError(url, resp.status, "", hdrs, io.BytesIO(raw))
+        return _PooledStreamResponse(resp)
+
+
+_DEFAULT_OPENER = _PooledOpener()
+
+
 def _opener(proxy: str = "") -> urllib.request.OpenerDirector:
     """构造 opener。`proxy` 为空时**显式禁用**系统代理（保持旧行为）。
 
@@ -124,7 +209,8 @@ def _opener(proxy: str = "") -> urllib.request.OpenerDirector:
     """
     text = (proxy or "").strip()
     if not text:
-        return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        # 无代理：走进程级 keep-alive 连接池（热路径零建连开销；测试仍可 monkeypatch _opener）。
+        return _DEFAULT_OPENER
     handlers = urllib.request.ProxyHandler({"http": text, "https": text})
     return urllib.request.build_opener(handlers)
 
